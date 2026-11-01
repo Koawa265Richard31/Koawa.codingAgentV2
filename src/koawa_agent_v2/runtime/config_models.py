@@ -707,6 +707,10 @@ class PolicyConfig:
     shell_decision: Decision = Decision.DENY
     shell_max_output_chars: int = 32_768
     shell_max_timeout_seconds: int = 60
+    # Issue #9: heuristic provider-model review.  "required" enables the
+    # second gate; without a wired judge every call is denied (fail-closed).
+    shell_review: str = "off"
+    shell_review_min_confidence: float = 0.6
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -775,6 +779,14 @@ class PolicyConfig:
             or not 1 <= self.shell_max_timeout_seconds <= 600
         ):
             raise RuntimeConfigError("invalid_shell_limits")
+        if self.shell_review not in ("off", "required"):
+            raise RuntimeConfigError("invalid_shell_review")
+        if not isinstance(self.shell_review_min_confidence, (int, float)) or (
+            isinstance(self.shell_review_min_confidence, bool)
+        ):
+            raise RuntimeConfigError("invalid_shell_review")
+        if not 0.0 <= float(self.shell_review_min_confidence) <= 1.0:
+            raise RuntimeConfigError("invalid_shell_review")
         if not isinstance(self.verification_protected_paths, tuple) or any(
             not isinstance(item, str) for item in self.verification_protected_paths
         ):

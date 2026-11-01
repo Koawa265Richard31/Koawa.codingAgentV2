@@ -772,6 +772,8 @@ def _parse_policy(value: Any) -> PolicyConfig:
         "shell_decision",
         "shell_max_output_chars",
         "shell_max_timeout_seconds",
+        "shell_review",
+        "shell_review_min_confidence",
         "verification_protected_paths",
         "approved_candidate_ids",
         "require_review",
@@ -812,6 +814,10 @@ def _parse_policy(value: Any) -> PolicyConfig:
             shell_max_output_chars=value.get("shell_max_output_chars", 32_768),
             shell_max_timeout_seconds=value.get(
                 "shell_max_timeout_seconds", 60
+            ),
+            shell_review=value.get("shell_review", "off"),
+            shell_review_min_confidence=value.get(
+                "shell_review_min_confidence", 0.6
             ),
             verification_protected_paths=tuple(
                 value.get("verification_protected_paths", ())
