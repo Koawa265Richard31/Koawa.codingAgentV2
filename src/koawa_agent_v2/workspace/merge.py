@@ -45,8 +45,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from ..editing.protocol import PatchError, TextDocument, decode_text_document
+from .identity import canonical_digest
 from .subprocesses import run_bounded
 
 
@@ -99,10 +100,7 @@ class MergeRequest:
 
 def canonical_patch_digest(document: dict) -> str:
     """对 patch 文档做排序键紧凑序列化后取 sha256 十六进制摘要。"""
-    canonical = json.dumps(
-        document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical_digest(document)
 
 
 def export_worktree_patch(
@@ -112,11 +110,13 @@ def export_worktree_patch(
     source_agent_id: UUID,
     run_id: UUID,
     limits: MergeLimits | None = None,
+    git_binary: str | None = None,
 ) -> MergeRequest:
     """导出 worktree 相对 base_commit 的补丁，并绑定来源身份。
 
     F8 合并边界：子代理只改自己的工作区、不提交；父级凭这份请求决定是否合入
-    候选。导出与校验共用 ``editing/protocol.py`` 的文档形状。
+    候选。导出与校验共用 ``editing/protocol.py`` 的文档形状。``git_binary``
+    允许装配层把 hermetic Git 选择贯穿到导出端，省略时按 PATH 解析。
     """
     if not isinstance(source_agent_id, UUID) or not isinstance(run_id, UUID):
         raise TypeError("source_agent_id and run_id must be UUID")
@@ -124,6 +124,7 @@ def export_worktree_patch(
         worktree=worktree,
         base_commit=base_commit,
         limits=limits or MergeLimits(),
+        git_binary=git_binary,
     )
     return MergeRequest(
         source_agent_id=source_agent_id,
@@ -142,16 +143,19 @@ class MergeExport:
     digest: str
 
 
-def export_patch(*, worktree_path: Path, base_commit: str) -> MergeExport:
+def export_patch(
+    *, worktree_path: Path, base_commit: str, git_binary: str | None = None,
+) -> MergeExport:
     """只导出文档与摘要，不绑定来源身份（工具与测试使用）。
 
     与 :func:`export_worktree_patch` 共用 ``_export_document``；两者唯一的区别
-    是是否携带 source_agent_id / run_id。
+    是是否携带 source_agent_id / run_id。``git_binary`` 省略时按 PATH 解析。
     """
     document, patch_json = _export_document(
         worktree=worktree_path,
         base_commit=base_commit,
         limits=MergeLimits(),
+        git_binary=git_binary,
     )
     return MergeExport(
         patch_json=patch_json, digest=canonical_patch_digest(document)
@@ -163,6 +167,7 @@ def _export_document(
     worktree: Path,
     base_commit: str,
     limits: MergeLimits,
+    git_binary: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """把 worktree 相对 base 的 A/M/D 变更导出成一份 patch 文档。
 
@@ -181,7 +186,7 @@ def _export_document(
         raise MergeError("merge_worktree_unavailable") from None
     if not root.is_dir():
         raise MergeError("merge_worktree_unavailable")
-    git_binary = _locate_git()
+    git_binary = _locate_git(git_binary)
     _verify_head(git_binary, root, base_commit)
     entries = _status_entries(git_binary, root)
 
@@ -416,10 +421,7 @@ def record_merge_effect(
     }
 
     def _doc_digest(document: dict) -> str:
-        payload = json.dumps(
-            document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return canonical_digest(document)
 
     semantic = uuid5(
         NAMESPACE_URL,
@@ -472,14 +474,18 @@ def record_merge_effect(
     ).record
 
 
-def _locate_git() -> str:
-    """解析可用的 git 可执行文件；与 WorktreeManager 同样的可用性判据。"""
-    candidate = shutil.which("git")
+def _locate_git(value: str | None = None) -> str:
+    """解析可用的 git 可执行文件；与 WorktreeManager 同样的可用性判据。
+
+    ``value`` 由装配层显式传入时优先使用，使导出与 worktree/摘要共用同一个
+    hermetic Git；省略时按 PATH 解析。
+    """
+    candidate = value or shutil.which("git")
     if not candidate:
         raise MergeError("merge_git_unavailable")
     try:
         resolved = Path(candidate).resolve()
-    except OSError:
+    except (OSError, TypeError, ValueError, RuntimeError):
         raise MergeError("merge_git_unavailable") from None
     if not resolved.is_file():
         raise MergeError("merge_git_unavailable")

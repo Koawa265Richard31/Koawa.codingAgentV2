@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from ..agents.graph import AgentError
 from ..authorization.approval_service import ApprovalService
+from ..errors import AgentError
 from ..control.models import TurnStatus
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
@@ -367,6 +367,10 @@ def main(argv: list[str] | None = None) -> int:
         "approve",
         "deny",
         "interactive",
+        "prepare-delivery",
+        "request-expansion",
+        "resolve-expansion",
+        "resolve-mcp-expansion",
         "export-legacy-store",
         "release-audit",
     }:
@@ -410,7 +414,7 @@ def _real_main(argv: list[str]) -> int:
     import argparse
 
     from .app import AppRuntime
-    from .config import RuntimeConfigError
+    from .config import RuntimeConfigError, WorkspaceMode
 
     parser = argparse.ArgumentParser(prog="koawa-agent-v2")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -455,6 +459,80 @@ def _real_main(argv: list[str]) -> int:
         default=None,
         help="override the configured repo (e.g. '.' for the current directory)",
     )
+    delivery_parser = subparsers.add_parser(
+        "prepare-delivery",
+        help="prepare one sandbox_write delivery request (no host write)",
+    )
+    delivery_parser.add_argument("--config", required=True)
+    delivery_parser.add_argument(
+        "--integration-receipt-ref", required=True,
+        help="opaque receipt reference issued by the integration test run",
+    )
+    delivery_parser.add_argument(
+        "--test-passed", action="store_true",
+        help="assert the required tests really passed for this candidate",
+    )
+    expansion_parser = subparsers.add_parser(
+        "request-expansion",
+        help="request one read expansion outside the current scope",
+    )
+    expansion_parser.add_argument("--config", required=True)
+    expansion_parser.add_argument("--path", required=True)
+    expansion_parser.add_argument(
+        "--kind", choices=("file", "directory"), default="file",
+    )
+    expansion_parser.add_argument(
+        "--purpose", default="approval requested",
+    )
+    resolve_parser = subparsers.add_parser(
+        "resolve-expansion",
+        help="approve or deny one exact read expansion",
+    )
+    resolve_parser.add_argument("--config", required=True)
+    resolve_parser.add_argument("--path", required=True)
+    resolve_parser.add_argument(
+        "--kind", choices=("file", "directory"), default="file",
+    )
+    resolve_parser.add_argument(
+        "--purpose", default="approval requested",
+    )
+    _resolve_group = resolve_parser.add_mutually_exclusive_group(required=True)
+    _resolve_group.add_argument(
+        "--approve", dest="approved", action="store_true",
+    )
+    _resolve_group.add_argument(
+        "--deny", dest="approved", action="store_false",
+    )
+    mcp_expansion_parser = subparsers.add_parser(
+        "resolve-mcp-expansion",
+        help="approve or deny one exact MCP authorization expansion",
+    )
+    mcp_expansion_parser.add_argument("--config", required=True)
+    mcp_expansion_parser.add_argument("--server-id", required=True)
+    mcp_expansion_parser.add_argument(
+        "--destination", action="append", default=[],
+    )
+    mcp_expansion_parser.add_argument(
+        "--operation", action="append", default=[],
+    )
+    mcp_expansion_parser.add_argument(
+        "--data-kind", action="append", default=[],
+    )
+    _mcp_group = mcp_expansion_parser.add_mutually_exclusive_group(required=True)
+    _mcp_group.add_argument("--approve", dest="approved", action="store_true")
+    _mcp_group.add_argument("--deny", dest="approved", action="store_false")
+    # D3: expose workspace mode selection without hiding it in the config
+    # file; the value is parsed here and validated by the config boundary.
+    _mode_choices = [mode.value for mode in WorkspaceMode]
+    for _name in (
+        "run", "resume", "cancel", "approvals", "approve", "deny",
+        "status", "doctor", "interactive", "prepare-delivery",
+        "request-expansion", "resolve-expansion", "resolve-mcp-expansion",
+    ):
+        subparsers.choices[_name].add_argument(
+            "--mode", "--workspace-mode", dest="mode",
+            choices=_mode_choices, default=None,
+        )
 
     arguments = parser.parse_args(argv[1:])
     if arguments.command == "export-legacy-store":
@@ -508,9 +586,15 @@ def _real_main(argv: list[str]) -> int:
     app = None
     try:
         thinking = _ThinkingDisplay()
+        selected_mode = getattr(arguments, "mode", None)
         app = AppRuntime.from_config_file(
             arguments.config,
             repo_override=getattr(arguments, "repo", None),
+            mode=(
+                None
+                if selected_mode is None
+                else WorkspaceMode(selected_mode)
+            ),
             reasoning_sink=(
                 thinking if arguments.command == "interactive" else None
             ),
@@ -539,6 +623,32 @@ def _real_main(argv: list[str]) -> int:
                 False,
                 expected_version=arguments.expected_version,
                 resume_after=False,
+            )
+        elif arguments.command == "prepare-delivery":
+            outcome = app.prepare_delivery(
+                integration_receipt_ref=arguments.integration_receipt_ref,
+                test_passed=bool(arguments.test_passed),
+            )
+        elif arguments.command == "request-expansion":
+            outcome = app.request_read_expansion(
+                arguments.path,
+                kind=arguments.kind,
+                purpose=arguments.purpose,
+            )
+        elif arguments.command == "resolve-expansion":
+            outcome = app.resolve_read_expansion(
+                arguments.path,
+                kind=arguments.kind,
+                purpose=arguments.purpose,
+                approved=bool(arguments.approved),
+            )
+        elif arguments.command == "resolve-mcp-expansion":
+            outcome = app.resolve_mcp_expansion(
+                server_id=arguments.server_id,
+                destinations=tuple(arguments.destination),
+                operations=tuple(arguments.operation),
+                data_kinds=tuple(arguments.data_kind),
+                approved=bool(arguments.approved),
             )
         elif arguments.command == "status":
             outcome = app.status()

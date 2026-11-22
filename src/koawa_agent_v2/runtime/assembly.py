@@ -12,10 +12,10 @@ import logging
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ..authorization.approval_service import ApprovalService
 from ..control.durable_json import CanonicalTextPolicy
@@ -56,7 +56,7 @@ from ..mcp.transport import TransportError
 from ..model.openai_client import OpenAICompatibleChatClient
 from ..security import SecurityGate
 from .config import resolve_canary_key
-from ..model.protocol import InstructionMessage, InstructionRole, ModelContextItem
+from ..model.protocol import ModelContextItem
 from ..model.stream import StreamLimits
 from ..authorization.policy import (
     ActionKind,
@@ -93,8 +93,10 @@ from .config import (
     RuntimeConfigError,
     SandboxRunner,
     TestProfileConfig,
+    WorkspaceMode,
     resolve_api_key,
 )
+from .modes.model_context import model_instructions, workspace_scope
 
 _logger = logging.getLogger(__name__)
 
@@ -154,6 +156,20 @@ class AssembledRuntime:
     # D24 W1: thread-lifetime plan board shared by the tool registry and the
     # session projection; durable journal binding happens per session.
     plan_board: object | None = None
+    # 工作区档位会话（未配置档位时全为 None，保持基线装配对象不变）。
+    read_only_mode: object | None = None
+    sandbox_write_mode: object | None = None
+    sandbox_private_root: object | None = None
+    workspace_write_session: object | None = None
+    workspace_write_candidate: object | None = None
+    workspace_write_agent_id: object | None = None
+    workspace_write_run_id: object | None = None
+    user_trust_mode: object | None = None
+    # user_trust 的挂载 gate 读取本字段指向的当前 mode；扩围批准后必须
+    # rebind，否则旧实例仍按旧授权放行（模式模块没有第二份状态）。
+    user_trust_gate: object | None = None
+    # 中性模式门面：app 只调用它，不再分支具体模式对象。
+    mode_facade: object | None = None
     # Idempotent teardown marker (frozen dataclass: mutated via object.__setattr__).
     _closed: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -210,15 +226,30 @@ class AssembledRuntime:
             loop,
             provider=self.config.provider.provider,
             model=self.config.provider.model,
-            instructions=(
-                InstructionMessage(InstructionRole.SYSTEM, self.config.system_prompt),
-            ),
+            instructions=model_instructions(self.config.system_prompt, self.config.workspace_mode),
             initial_context=tuple(initial_context),
             max_output_tokens=self.config.provider.max_output_tokens,
             checkpoint_store=self.checkpoint_store,
             owner_id=self.config.owner_id,
             lease_seconds=self.config.lease_seconds,
         )
+
+    def delegation_descriptor(self) -> dict[str, object] | None:
+        """Return the mode-owned delegation descriptor, when the mode has one.
+
+        F8 keeps the existing source-side/parent-side merge gates; the only
+        thing the assembly contributes is the *start* reference.  For
+        ``sandbox_write`` this is the candidate baseline
+        (``delegation_descriptor()["start_ref"]``), never ``config.repo``'s
+        current HEAD.
+        """
+        mode = self.sandbox_write_mode
+        if mode is None:
+            return None
+        describe = getattr(mode, "delegation_descriptor", None)
+        if not callable(describe):
+            return None
+        return describe()
 
     def close(self) -> None:
         """Idempotent teardown in reverse assembly order (doc 3.6).
@@ -232,6 +263,8 @@ class AssembledRuntime:
             return
         object.__setattr__(self, "_closed", True)
         _close_mcp_sessions([item[1] for item in self.mcp_sessions])
+        if self.config.workspace_mode is not None:
+            _close_mode_resources(self)
 
     def __enter__(self) -> "AssembledRuntime":
         return self
@@ -259,9 +292,20 @@ class ControlPlaneRuntime:
     trace_sink: TraceSink
     checkpoint_store: CheckpointStore
     correlation_id: object
-    activation: ActivationService
+    # None only for modes that never create or start MCP activation
+    # (read_only / sandbox_write).
+    activation: ActivationService | None
     staging_root: Path
-    git: GitFacade
+    # read_only/sandbox_write 不要求宿主是 Git 仓库，因此允许为 None。
+    git: GitFacade | None
+    read_only_mode: object | None = None
+    # True only when sandbox_write was explicitly selected; lets the app
+    # reject delivery commands before lazily assembling a non-sandbox plane.
+    sandbox_write_enabled: bool = False
+    # Mode-derived capability flags consumed by app command entry points so a
+    # wrong-mode command never has to assemble an execution plane first.
+    read_expansion_supported: bool = False
+    user_trust_enabled: bool = False
     _execution: object | None = field(
         default=None, init=False, repr=False, compare=False,
     )
@@ -367,6 +411,203 @@ def _close_mcp_sessions(sessions: Sequence[object]) -> None:
             _logger.warning("mcp session close failed: %r", exc)
 
 
+def _close_mode_resources(assembled: AssembledRuntime) -> None:
+    """Close非缺省档位的 registry/候选资源；失败只记录，不阻断 teardown。"""
+    registry = assembled.registry
+    close_registry = getattr(registry, "close", None)
+    if callable(close_registry):
+        try:
+            close_registry()
+        except Exception as exc:
+            _logger.warning("workspace mode registry close failed: %r", exc)
+    else:
+        # CompositeToolRegistry has no close(): release each delegate's
+        # resolver/root handle explicitly (MCP sessions close separately).
+        for delegate in getattr(registry, "_delegates", ()):
+            close_delegate = getattr(delegate, "close", None)
+            if callable(close_delegate):
+                try:
+                    close_delegate()
+                except Exception as exc:
+                    _logger.warning(
+                        "workspace mode delegate close failed: %r", exc,
+                    )
+    sandbox = assembled.sandbox_write_mode
+    if sandbox is not None:
+        try:
+            sandbox.discard()
+        except Exception as exc:
+            _logger.warning("sandbox_write discard failed: %r", exc)
+    private_root = assembled.sandbox_private_root
+    if private_root is not None:
+        # delivery.lock 缺省落在 candidate_root.parent；连同私有根父目录清理。
+        shutil.rmtree(str(private_root), ignore_errors=True)
+    session = assembled.workspace_write_session
+    if session is not None:
+        agent_id = assembled.workspace_write_agent_id
+        run_id = assembled.workspace_write_run_id
+        worktrees = getattr(session, "worktrees", None)
+        reap = getattr(worktrees, "reap", None)
+        if (
+            callable(reap)
+            and isinstance(agent_id, UUID)
+            and isinstance(run_id, UUID)
+        ):
+            try:
+                reap(agent_id, run_id, reason="runtime_closed")
+            except Exception as exc:
+                _logger.warning("workspace_write reap failed: %r", exc)
+        try:
+            session.close()
+        except Exception as exc:
+            _logger.warning("workspace_write session close failed: %r", exc)
+
+
+def _open_read_only_mode(root: Path):
+    """打开 read_only 档位会话；工作区错误统一映射为稳定装配错误。"""
+    from .modes import ReadOnlyMode, ReadOnlyModeError
+
+    try:
+        return ReadOnlyMode.open(root)
+    except ReadOnlyModeError as exc:
+        raise RuntimeAssemblyError(exc.code) from None
+
+
+def _mode_error_code(error: object) -> str:
+    """Map a mode-layer failure to a stable assembly error code."""
+    code = getattr(error, "code", None)
+    if isinstance(code, str) and _ASSEMBLY_ERROR.fullmatch(code):
+        return code
+    return "runtime_assembly_failed"
+class _UserTrustGateChannel:
+    """Deferred mount gates that always read the *current* user_trust mode.
+
+    ``build_verified_coding_tool_registry`` binds gate callables once, but the
+    mount model is replaced when a read expansion is approved.  The channel
+    therefore owns no authority itself: every call re-reads ``mode`` and
+    delegates to the stateless gate factories.  Unbound callers fail closed.
+    """
+
+    __slots__ = ("mode", "_read", "_directory", "_write")
+
+    def __init__(self) -> None:
+        self.mode = None
+        self._read = None
+        self._directory = None
+        self._write = None
+
+    def bind(self, mode: object) -> None:
+        from .modes import user_trust_tools
+
+        self.mode = mode
+        self._read = user_trust_tools.read_gate(mode)
+        self._directory = user_trust_tools.directory_gate(mode)
+        self._write = user_trust_tools.write_gate(mode)
+
+    def read_gate(self, path: str):
+        return self._call(self._read, path)
+
+    def directory_gate(self, path: str):
+        return self._call(self._directory, path)
+
+    def write_gate(self, path: str):
+        return self._call(self._write, path)
+
+    @staticmethod
+    def _call(gate, path: str):
+        if gate is None:
+            from ..tools.errors import tool_error_result
+
+            return tool_error_result("user_trust_mode_unavailable")
+        return gate(path)
+
+
+class _UserTrustRuntimeState:
+    """Mutable holder shared by the executor gate and the assembled runtime."""
+
+    __slots__ = ("channel", "mode", "assembled")
+
+    def __init__(self, channel: _UserTrustGateChannel) -> None:
+        self.channel = channel
+        self.mode = None
+        self.assembled = None
+
+    def current_mode(self):
+        assembled = self.assembled
+        if assembled is not None:
+            mode = getattr(assembled, "user_trust_mode", None)
+            if mode is not None:
+                self.mode = mode
+        return self.mode
+
+
+def _user_trust_mcp_gate(state: _UserTrustRuntimeState):
+    """Fail-closed adapter from one MCP call to ``authorize_mcp_call``.
+
+    Configuration only stores literal destination/operation/data declarations;
+    it does not describe how an arbitrary tool argument maps onto them.  A
+    call is therefore authorized only when the declaration leaves exactly one
+    destination and one data kind (unambiguous mapping) and the call's
+    operation is the bound tool name.  Everything else fails closed instead of
+    guessing an empty scope.
+    """
+
+    def gate(server_config: McpServerConfig, binding: McpBinding, call) -> None:
+        from ..errors import AgentError
+        from ..workspace.user_trust_session import McpCallScope
+
+        mode = state.current_mode()
+        if mode is None:
+            raise AgentError("user_trust_mode_unavailable")
+        grants = tuple(
+            grant
+            for grant in mode.mcp_grants
+            if grant.server_id == server_config.server_id
+        )
+        if not grants:
+            raise AgentError("user_trust_mcp_scope_unmapped")
+        destinations = tuple(
+            sorted({item for grant in grants for item in grant.destinations})
+        )
+        data_kinds = tuple(
+            sorted({item for grant in grants for item in grant.data_kinds})
+        )
+        if len(destinations) != 1 or len(data_kinds) != 1:
+            raise AgentError("user_trust_mcp_scope_unmapped")
+        try:
+            scope = McpCallScope(
+                tool_id=call.name,
+                server_id=server_config.server_id,
+                destination=destinations[0],
+                operation=binding.tool_name,
+                data_kinds=data_kinds,
+            )
+        except Exception:
+            raise AgentError("user_trust_mcp_scope_unmapped") from None
+        request = mode.authorize_mcp_call(scope)
+        if request is not None:
+            raise AgentError("user_trust_mcp_expansion_required")
+
+    return gate
+
+
+def _workspace_write_mcp_gate(session_getter):
+    """Require the task grant's tool dimension before an MCP call executes."""
+
+    def gate(server_config: McpServerConfig, binding: McpBinding, call) -> None:
+        from ..errors import AgentError
+
+        session = session_getter()
+        if session is None:
+            raise AgentError("workspace_write_session_unavailable")
+        grant = getattr(session, "grant", None)
+        if grant is None or not grant.authorizes_tool(call.name):
+            raise AgentError("workspace_write_tool_not_authorized")
+
+    return gate
+
+
+
 def assemble_control_plane(
     config: RuntimeConfig,
     *,
@@ -398,19 +639,34 @@ def assemble_control_plane(
         trace = TraceStore(store)
         trace_sink = BestEffortTraceSink(trace)
         correlation_id = uuid4()
-        activation = ActivationService(
-            store, approval_ttl_seconds=300,
+        mcp_disabled = config.workspace_mode in (
+            WorkspaceMode.READ_ONLY,
+            WorkspaceMode.SANDBOX_WRITE,
+        )
+        # read_only / sandbox_write never stage, request or start an MCP
+        # activation: the service itself is not constructed for those modes.
+        activation = (
+            None
+            if mcp_disabled
+            else ActivationService(store, approval_ttl_seconds=300)
         )
         staging_root = Path(tempfile.mkdtemp(prefix="koawa-mcp-staging-"))
         checkpoint_store = CheckpointStore(store)
-        # Same repo boundary the execution registry uses: construct the git
-        # facade so not_a_git_repository surfaces at control construction.
-        from ..tools.workspace import WorkspacePathResolver
+        # read_only 与 sandbox_write 不要求宿主是 Git 仓库：前者直接读文件，
+        # 后者在私有副本内 git init。其它档位保持基线的 git facade 边界。
+        read_only_mode = None
+        git: GitFacade | None = None
+        if config.workspace_mode is WorkspaceMode.READ_ONLY:
+            read_only_mode = _open_read_only_mode(config.repo)
+        elif config.workspace_mode is not WorkspaceMode.SANDBOX_WRITE:
+            # Same repo boundary the execution registry uses: construct the git
+            # facade so not_a_git_repository surfaces at control construction.
+            from ..tools.workspace import WorkspacePathResolver
 
-        git = GitFacade(
-            config.repo,
-            WorkspacePathResolver(config.repo),
-        )
+            git = GitFacade(
+                config.repo,
+                WorkspacePathResolver(config.repo),
+            )
         return ControlPlaneRuntime(
             config=config,
             config_base_dir=base_dir,
@@ -425,6 +681,17 @@ def assemble_control_plane(
             activation=activation,
             staging_root=staging_root,
             git=git,
+            read_only_mode=read_only_mode,
+            sandbox_write_enabled=(
+                config.workspace_mode is WorkspaceMode.SANDBOX_WRITE
+            ),
+            read_expansion_supported=(
+                config.workspace_mode
+                in (WorkspaceMode.READ_ONLY, WorkspaceMode.USER_TRUST)
+            ),
+            user_trust_enabled=(
+                config.workspace_mode is WorkspaceMode.USER_TRUST
+            ),
         )
     except (RuntimeConfigError, RuntimeAssemblyError):
         raise
@@ -473,6 +740,12 @@ def preflight_execution_activation(
     """Resolve activated MCP launch identity + policy (I6 §8.5)."""
     if not isinstance(control, ControlPlaneRuntime):
         raise TypeError("control must be ControlPlaneRuntime")
+    # read_only 与 sandbox_write 全程禁用 MCP：不 stage、不产生 pending ASK。
+    if control.config.workspace_mode in (
+        WorkspaceMode.READ_ONLY,
+        WorkspaceMode.SANDBOX_WRITE,
+    ):
+        return GrantedExecutionPlan(activated_plans={}, activated_views={})
     activated_plans: dict[str, StagedLaunchPlan] = {}
     activated_views: dict[str, ActivationView] = {}
     legacy_servers: list[McpServerConfig] = []
@@ -527,6 +800,586 @@ def _make_projection_publisher(store, runtime, ledger):
     return make_test_receipt_publisher(store, ledger, runtime)
 
 
+def _verification_limits(config: RuntimeConfig) -> VerificationLimits:
+    # Hardening E1/E2: the JSON config admits up to 64 required profiles while
+    # VerificationLimits defaults to max_test_runs=4, so 5+ profiles were
+    # structurally unsatisfiable (the 5th reservation always failed).
+    # Derive the budget from the config: every required profile must fit at
+    # least one full pass plus repair cycles, inside the 1..32 bound.
+    required_count = len(config.required_test_profiles or ())
+    configured_runs = config.verification_max_test_runs
+    return VerificationLimits(
+        max_test_runs=(
+            configured_runs
+            if configured_runs is not None
+            else min(32, max(4, 4 * required_count))
+        )
+    )
+
+
+def _retrieval_registrar(control: ControlPlaneRuntime, runner):
+    def _register_retrieval_tools(built_registry):
+        # Hardening 2026-09-19 (WP-E): metadata-only history recall for the
+        # model - thread-scoped, no result bodies.
+        from ..retrieval.recall_tool import register_recall_tool
+
+        register_recall_tool(
+            built_registry, store=control.store, runtime=control.runtime
+        )
+        # R2 slice (b) + N1: read/search published result projections -
+        # thread-scoped, three-valued availability, no raw bodies.  The
+        # contract resolver gives the search per-profile granularity from
+        # the CURRENT release contracts.
+        from ..retrieval.result_read_tool import register_result_read_tool
+
+        register_result_read_tool(
+            built_registry,
+            store=control.store,
+            runtime=control.runtime,
+            contract_resolver=getattr(runner, "release_contract", None),
+        )
+
+    return _register_retrieval_tools
+
+
+def _finish_execution_plane(
+    control: ControlPlaneRuntime,
+    *,
+    registry,
+    mcp_sessions: tuple = (),
+    mcp_bindings: Mapping[str, tuple] | None = None,
+    plan_board=None,
+    model_client: object | None,
+    api_key: str | None,
+    reasoning_sink: Callable[[str], None] | None,
+    completion_gate=None,
+    read_only: bool = False,
+    tool_gate: Callable[[object], None] | None = None,
+    mcp_gate: Callable[[McpServerConfig, McpBinding, object], None] | None = None,
+    mode_fields: Mapping[str, object] | None = None,
+) -> AssembledRuntime:
+    """Shared tail: executor + client + loop + worker + AssembledRuntime."""
+    config = control.config
+    store = control.store
+    runtime = control.runtime
+    ledger = control.ledger
+    approvals = control.approvals
+    trace = control.trace
+    trace_sink = control.trace_sink
+    correlation_id = control.correlation_id
+    executor = _bind_ledger_policy(
+        config,
+        registry,
+        ledger,
+        approvals,
+        trace_sink,
+        correlation_id,
+        mcp_bindings,
+        read_only=read_only,
+        tool_gate=tool_gate,
+        mcp_gate=mcp_gate,
+    )
+    if model_client is None:
+        key = api_key if api_key is not None else resolve_api_key(config.provider)
+        client = _build_openai_client(
+            config.provider,
+            key,
+            reasoning_sink=reasoning_sink,
+        )
+    else:
+        if not callable(getattr(model_client, "stream", None)):
+            raise RuntimeAssemblyError("invalid_model_client")
+        client = model_client
+    instructions = model_instructions(config.system_prompt, config.workspace_mode)
+    loop = AgentLoop(
+        client,
+        tool_executor=executor,
+        completion_gate=(registry if completion_gate is None and not read_only else completion_gate),
+        # Audit S6 (DS smoke finding): the task path must keep the D22
+        # anti-hallucination gate too - a STOP that claims file changes
+        # without successful write tools fails fast here instead of at
+        # finalize with a vaguer error.
+        claim_gate=True,
+        # Audit F12: wire the D23 in-run compaction budgets into the
+        # production loop; TurnWorker binds the per-run recorder as the
+        # durable compaction sink.
+        memory=config.memory,
+        limits=AgentLoopLimits(
+            max_model_rounds=config.model_rounds,
+            max_tool_calls=config.max_tool_calls,
+        ),
+        stream_limits=StreamLimits(),
+        trace_sink=trace_sink,
+        correlation_id=correlation_id,
+        # WP-D/R2: publish test-result projections at the recording
+        # point - after the durable fact, before any later model round.
+        # read_only never runs a test profile, so it has no projection.
+        result_projection_publisher=(
+            None if read_only
+            else _make_projection_publisher(store, runtime, ledger)
+        ),
+    )
+    checkpoint_store = control.checkpoint_store
+    worker = TurnWorker(
+        runtime,
+        loop,
+        provider=config.provider.provider,
+        model=config.provider.model,
+        instructions=instructions,
+        max_output_tokens=config.provider.max_output_tokens,
+        checkpoint_store=checkpoint_store,
+        owner_id=config.owner_id,
+        lease_seconds=config.lease_seconds,
+    )
+    assembled = AssembledRuntime(
+        config=config,
+        store=store,
+        runtime=runtime,
+        ledger=ledger,
+        approvals=approvals,
+        trace=trace,
+        trace_sink=trace_sink,
+        registry=registry,
+        executor=executor,
+        client=client,
+        worker=worker,
+        checkpoint_store=checkpoint_store,
+        correlation_id=correlation_id,
+        loop=loop,
+        mcp_sessions=mcp_sessions,
+        plan_board=plan_board,
+        **(dict(mode_fields or {})),
+    )
+    from .modes.facade import build_mode_facade
+
+    def _refresh_read_only(updated: object) -> object:
+        refresh_read_only_mode(assembled, updated)
+        object.__setattr__(control, "read_only_mode", updated)
+        return updated
+
+    def _refresh_user_trust(updated: object) -> object:
+        refresh_user_trust_mode(assembled, updated)
+        return updated
+
+    object.__setattr__(
+        assembled,
+        "mode_facade",
+        build_mode_facade(
+            assembled,
+            refresh_read_only=_refresh_read_only,
+            refresh_user_trust=_refresh_user_trust,
+        ),
+    )
+    control.attach_execution(assembled)
+    return assembled
+
+
+def _assemble_read_only_plane(
+    control: ControlPlaneRuntime,
+    *,
+    model_client: object | None,
+    api_key: str | None,
+    reasoning_sink: Callable[[str], None] | None,
+) -> AssembledRuntime:
+    """read_only: one read_file tool, no runner, no MCP, no D4/D5 tools."""
+    config = control.config
+    mode = control.read_only_mode
+    if mode is None:
+        mode = _open_read_only_mode(config.repo)
+    registry = mode.build_tool_registry()
+    try:
+        return _finish_execution_plane(
+            control,
+            registry=registry,
+            mcp_sessions=(),
+            mcp_bindings=None,
+            plan_board=None,
+            model_client=model_client,
+            api_key=api_key,
+            reasoning_sink=reasoning_sink,
+            completion_gate=None,
+            read_only=True,
+            mode_fields={"read_only_mode": mode},
+        )
+    except BaseException:
+        close = getattr(registry, "close", None)
+        if callable(close):
+            close()
+        raise
+
+
+def _assemble_sandbox_write_plane(
+    control: ControlPlaneRuntime,
+    *,
+    model_client: object | None,
+    api_key: str | None,
+    reasoning_sink: Callable[[str], None] | None,
+    post_build_registrars,
+) -> AssembledRuntime:
+    """sandbox_write: private candidate + writable Docker runner + delivery."""
+    config = control.config
+    store = control.store
+    if config.sandbox.runner is not SandboxRunner.DOCKER:
+        raise RuntimeAssemblyError("sandbox_write_docker_runner_required")
+    if config.sandbox.image_id is None:
+        raise RuntimeAssemblyError("docker_image_id_required")
+    if config.mcp_servers:
+        # sandbox_write never starts, connects or proxies MCP.
+        raise RuntimeAssemblyError("sandbox_write_mcp_forbidden")
+    if any(item.workspace_manifest for item in config.test_profiles):
+        # A manifest profile mounts a read-only manifest copy; the test would
+        # not see the candidate edits at all.
+        raise RuntimeAssemblyError("sandbox_write_workspace_manifest_unsupported")
+    read_mode = _open_read_only_mode(config.repo)
+    private_root = Path(control.staging_root) / "sandbox-write" / uuid4().hex
+    private_root.mkdir(parents=True, exist_ok=True)
+    from .modes import SandboxWriteMode
+
+    mode = None
+    registry = None
+    try:
+        mode = SandboxWriteMode.activate(
+            host_root=config.repo,
+            private_root=private_root,
+            read_scope=read_mode.scope,
+            git_binary=None,
+            mode=config.workspace_mode,
+        )
+        candidate_root = Path(mode.tool_binding().workspace_root)
+        from .modes.facade_delivery import model_delivery_status
+
+        runner = DockerCommandRunner(
+            candidate_root,
+            [_docker_profile(item) for item in config.test_profiles],
+            store,
+            config.sandbox.image_id,
+            docker_executable=config.sandbox.docker_executable,
+            workspace_writable=True,
+        )
+        plan_board = PlanBoard()
+        registry = build_verified_coding_tool_registry(
+            candidate_root,
+            command_runner=runner,
+            required_test_profiles=config.required_test_profiles,
+            verification_limits=_verification_limits(config),
+            git_facade=None,
+            plan_board=plan_board,
+            post_build_registrars=(
+                *post_build_registrars,
+                _retrieval_registrar(control, runner),
+            ),
+            protected_patterns=tuple(config.policy.protected_paths),
+            workspace_scope=workspace_scope(config.workspace_mode),
+            delivery_status=lambda: model_delivery_status(control.approvals, mode),
+        )
+        return _finish_execution_plane(
+            control,
+            registry=registry,
+            mcp_sessions=(),
+            mcp_bindings=None,
+            plan_board=plan_board,
+            model_client=model_client,
+            api_key=api_key,
+            reasoning_sink=reasoning_sink,
+            mode_fields={
+                "sandbox_write_mode": mode,
+                "sandbox_private_root": private_root,
+            },
+        )
+    except BaseException:
+        if registry is not None:
+            close = getattr(registry, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if mode is not None:
+            try:
+                mode.discard()
+            except Exception:
+                pass
+        shutil.rmtree(str(private_root), ignore_errors=True)
+        raise
+
+
+def _workspace_write_path_gate(session):
+    """Keep apply_patch inside the declared write scope of the candidate."""
+
+    def gate(path: str):
+        from ..tools.errors import tool_error_result
+
+        try:
+            authorized = session.write_scope.contains(path)
+        except Exception:
+            authorized = False
+        if authorized:
+            return None
+        return tool_error_result("workspace_write_path_not_authorized")
+
+    return gate
+
+
+#: Metadata-only retrieval tools are assembly infrastructure, not part of the
+#: task's declared tool dimension; they never touch project files.
+_WORKSPACE_WRITE_ALWAYS_TOOLS = frozenset(
+    {"recall_history", "read_result_projection", "search_result_projections"}
+)
+
+
+def _workspace_write_tool_gate(session):
+    """Consume the task grant's tool dimension for every dispatch."""
+
+    def gate(call) -> None:
+        from ..errors import AgentError
+
+        if call.name in _WORKSPACE_WRITE_ALWAYS_TOOLS:
+            return
+        grant = getattr(session, "grant", None)
+        if grant is None or not grant.authorizes_tool(call.name):
+            raise AgentError("workspace_write_tool_not_authorized")
+
+    return gate
+
+
+def _assemble_workspace_write_plane(
+    control: ControlPlaneRuntime,
+    granted_plan: GrantedExecutionPlan,
+    *,
+    model_client: object | None,
+    api_key: str | None,
+    reasoning_sink: Callable[[str], None] | None,
+    launcher_builder,
+    post_build_registrars,
+) -> AssembledRuntime:
+    """workspace_write: per-task candidate worktree + declared task grant."""
+    config = control.config
+    store = control.store
+    declared = config.workspace_write
+    if declared is None:
+        raise RuntimeAssemblyError("workspace_write_config_required")
+    if config.sandbox.runner is not SandboxRunner.DOCKER:
+        # This mode's tests still run in the offline container.
+        raise RuntimeAssemblyError("workspace_write_docker_runner_required")
+    if config.sandbox.image_id is None:
+        raise RuntimeAssemblyError("docker_image_id_required")
+    from .modes.workspace_write import WorkspaceWriteSpec, build_workspace_write_mode
+    from .modes.workspace_write_spec import DEFAULT_TASK_ID
+
+    spec = WorkspaceWriteSpec(
+        repo_root=config.repo,
+        write_paths=declared.write_paths,
+        snapshot_paths=declared.snapshot_paths,
+        test_environment=declared.test_environment,
+        network_allowlist=declared.network_allowlist,
+        egress_proxy_available=declared.egress_proxy_available,
+        tools=declared.tools,
+        remote_operations=declared.remote_operations,
+        outbound_data=declared.outbound_data,
+        task_id=declared.task_id or DEFAULT_TASK_ID,
+    )
+    managed_root = declared.managed_root
+    if managed_root is None:
+        managed_root = Path(control.staging_root) / "workspace-write"
+    managed_root.mkdir(parents=True, exist_ok=True)
+    session = None
+    registry = None
+    try:
+        session = build_workspace_write_mode(
+            spec,
+            event_store=store,
+            managed_root=managed_root,
+            owner_id=config.owner_id,
+            git_binary=None,
+        )
+        agent_id = uuid4()
+        run_id = uuid4()
+        candidate_root = Path(
+            session.prepare_root(agent_id=agent_id, run_id=run_id)
+        )
+        runner = DockerCommandRunner(
+            candidate_root,
+            [
+                _docker_profile(item, environment=spec.test_environment)
+                for item in config.test_profiles
+            ],
+            store,
+            config.sandbox.image_id,
+            docker_executable=config.sandbox.docker_executable,
+            workspace_writable=True,
+        )
+        plan_board = PlanBoard()
+        registry = build_verified_coding_tool_registry(
+            candidate_root,
+            command_runner=runner,
+            required_test_profiles=config.required_test_profiles,
+            verification_limits=_verification_limits(config),
+            git_facade=None,
+            plan_board=plan_board,
+            post_build_registrars=(
+                *post_build_registrars,
+                _retrieval_registrar(control, runner),
+            ),
+            protected_patterns=tuple(config.policy.protected_paths),
+            write_gate=_workspace_write_path_gate(session),
+            workspace_scope=workspace_scope(config.workspace_mode),
+        )
+        mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
+            control, granted_plan, launcher_builder=launcher_builder,
+        )
+        final_registry = (
+            registry
+            if not mcp_sessions
+            else CompositeToolRegistry(
+                (registry, *(item[1] for item in mcp_bindings.values()))
+            )
+        )
+        return _finish_execution_plane(
+            control,
+            registry=final_registry,
+            mcp_sessions=mcp_sessions,
+            mcp_bindings=mcp_bindings,
+            plan_board=plan_board,
+            model_client=model_client,
+            api_key=api_key,
+            reasoning_sink=reasoning_sink,
+            tool_gate=_workspace_write_tool_gate(session),
+            mcp_gate=_workspace_write_mcp_gate(lambda: session),
+            mode_fields={
+                "workspace_write_session": session,
+                "workspace_write_candidate": candidate_root,
+                "workspace_write_agent_id": agent_id,
+                "workspace_write_run_id": run_id,
+            },
+        )
+    except BaseException:
+        if registry is not None:
+            close = getattr(registry, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+        raise
+
+
+def _user_trust_mcp_grants(config: RuntimeConfig) -> tuple:
+    from ..workspace.user_trust_session import McpGrant
+
+    grants = []
+    for server in config.mcp_servers:
+        authorization = server.user_trust_authorizations
+        if authorization is None:
+            continue
+        grants.append(
+            McpGrant(
+                server.server_id,
+                authorization.destinations,
+                authorization.operations,
+                authorization.data_kinds,
+            )
+        )
+    return tuple(grants)
+
+
+def _assemble_user_trust_plane(
+    control: ControlPlaneRuntime,
+    granted_plan: GrantedExecutionPlan,
+    *,
+    model_client: object | None,
+    api_key: str | None,
+    reasoning_sink: Callable[[str], None] | None,
+    launcher_builder,
+    post_build_registrars,
+) -> AssembledRuntime:
+    """user_trust: explicit mounts + assembled tool surface + MCP grants."""
+    config = control.config
+    store = control.store
+    from .modes import UserTrustMode
+    from ..verification.os_file_boundary import UnavailableHostFileBoundary
+
+    channel = _UserTrustGateChannel()
+    state = _UserTrustRuntimeState(channel)
+    runner = _build_command_runner(config, store, user_trust=True)
+    plan_board = PlanBoard()
+    registry = build_verified_coding_tool_registry(
+        config.repo,
+        command_runner=runner,
+        required_test_profiles=config.required_test_profiles,
+        verification_limits=_verification_limits(config),
+        git_facade=control.git,
+        plan_board=plan_board,
+        post_build_registrars=(
+            *post_build_registrars,
+            _retrieval_registrar(control, runner),
+        ),
+        protected_patterns=tuple(config.policy.protected_paths),
+        read_gate=channel.read_gate,
+        list_gate=channel.directory_gate,
+        search_gate=channel.directory_gate,
+        write_gate=channel.write_gate,
+        workspace_scope=workspace_scope(config.workspace_mode),
+    )
+    mcp_sessions: tuple = ()
+    try:
+        mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
+            control, granted_plan, launcher_builder=launcher_builder,
+        )
+        final_registry = (
+            registry
+            if not mcp_sessions
+            else CompositeToolRegistry(
+                (registry, *(item[1] for item in mcp_bindings.values()))
+            )
+        )
+        try:
+            mode = UserTrustMode.activate(
+                mount_declarations=config.user_trust_mounts,
+                base=config.repo,
+                assembled_tool_ids=tuple(
+                    item.name for item in final_registry.definitions()
+                ),
+                host_file_boundary=UnavailableHostFileBoundary(),
+                mcp_grants=_user_trust_mcp_grants(config),
+            )
+        except BaseException:
+            _close_mcp_sessions([item[1] for item in mcp_sessions])
+            raise
+        channel.bind(mode)
+        state.mode = mode
+        assembled = _finish_execution_plane(
+            control,
+            registry=final_registry,
+            mcp_sessions=mcp_sessions,
+            mcp_bindings=mcp_bindings,
+            plan_board=plan_board,
+            model_client=model_client,
+            api_key=api_key,
+            reasoning_sink=reasoning_sink,
+            mcp_gate=_user_trust_mcp_gate(state),
+            mode_fields={
+                "user_trust_mode": mode,
+                "user_trust_gate": channel,
+            },
+        )
+        state.assembled = assembled
+        return assembled
+    except BaseException:
+        close = getattr(registry, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        _close_mcp_sessions([item[1] for item in mcp_sessions])
+        raise
+
+
 def assemble_execution_plane(
     control: ControlPlaneRuntime,
     granted_plan: GrantedExecutionPlan,
@@ -551,54 +1404,56 @@ def assemble_execution_plane(
     trace_sink = control.trace_sink
     correlation_id = control.correlation_id
     try:
+        mode = config.workspace_mode
+        if mode is WorkspaceMode.READ_ONLY:
+            return _assemble_read_only_plane(
+                control,
+                model_client=model_client,
+                api_key=api_key,
+                reasoning_sink=reasoning_sink,
+            )
+        if mode is WorkspaceMode.SANDBOX_WRITE:
+            return _assemble_sandbox_write_plane(
+                control,
+                model_client=model_client,
+                api_key=api_key,
+                reasoning_sink=reasoning_sink,
+                post_build_registrars=post_build_registrars,
+            )
+        if mode is WorkspaceMode.WORKSPACE_WRITE:
+            return _assemble_workspace_write_plane(
+                control,
+                granted_plan,
+                model_client=model_client,
+                api_key=api_key,
+                reasoning_sink=reasoning_sink,
+                launcher_builder=launcher_builder,
+                post_build_registrars=post_build_registrars,
+            )
+        if mode is WorkspaceMode.USER_TRUST:
+            return _assemble_user_trust_plane(
+                control,
+                granted_plan,
+                model_client=model_client,
+                api_key=api_key,
+                reasoning_sink=reasoning_sink,
+                launcher_builder=launcher_builder,
+                post_build_registrars=post_build_registrars,
+            )
+        # Baseline (no workspace mode configured): byte-for-byte the old path.
         runner = _build_command_runner(config, store)
         plan_board = PlanBoard()
-
-        def _register_retrieval_tools(built_registry):
-            # Hardening 2026-09-19 (WP-E): metadata-only history recall for
-            # the model - thread-scoped, no result bodies.
-            from ..retrieval.recall_tool import register_recall_tool
-
-            register_recall_tool(
-                built_registry, store=control.store, runtime=control.runtime
-            )
-            # R2 slice (b) + N1: read/search published result projections -
-            # thread-scoped, three-valued availability, no raw bodies.  The
-            # contract resolver gives the search per-profile granularity from
-            # the CURRENT release contracts.
-            from ..retrieval.result_read_tool import register_result_read_tool
-
-            register_result_read_tool(
-                built_registry,
-                store=control.store,
-                runtime=control.runtime,
-                contract_resolver=getattr(runner, "release_contract", None),
-            )
-
-        # Hardening E1/E2: the JSON config admits up to 64 required profiles while
-        # VerificationLimits defaults to max_test_runs=4, so 5+ profiles were
-        # structurally unsatisfiable (the 5th reservation always failed).
-        # Derive the budget from the config: every required profile must fit
-        # at least one full pass plus repair cycles, inside the 1..32 bound.
-        required_count = len(config.required_test_profiles or ())
-        configured_runs = config.verification_max_test_runs
-        verification_limits = VerificationLimits(
-            max_test_runs=(
-                configured_runs
-                if configured_runs is not None
-                else min(32, max(4, 4 * required_count))
-            )
-        )
+        register_retrieval = _retrieval_registrar(control, runner)
         builtin_registry = build_verified_coding_tool_registry(
             config.repo,
             command_runner=runner,
             required_test_profiles=config.required_test_profiles,
-            verification_limits=verification_limits,
+            verification_limits=_verification_limits(config),
             git_facade=control.git,
             plan_board=plan_board,
             post_build_registrars=(
                 *post_build_registrars,
-                _register_retrieval_tools,
+                register_retrieval,
             ),
             # Policy gate: configured protected patterns (e.g. "tests/")
             # are refused at the patch-tool boundary.
@@ -617,88 +1472,16 @@ def assemble_execution_plane(
                 )
             )
         )
-        executor = _bind_ledger_policy(
-            config,
-            registry,
-            ledger,
-            approvals,
-            trace_sink,
-            correlation_id,
-            mcp_bindings,
-        )
-        if model_client is None:
-            key = api_key if api_key is not None else resolve_api_key(config.provider)
-            client = _build_openai_client(
-                config.provider,
-                key,
-                reasoning_sink=reasoning_sink,
-            )
-        else:
-            if not callable(getattr(model_client, "stream", None)):
-                raise RuntimeAssemblyError("invalid_model_client")
-            client = model_client
-        instructions = (
-            InstructionMessage(
-                InstructionRole.SYSTEM,
-                config.system_prompt,
-            ),
-        )
-        loop = AgentLoop(
-            client,
-            tool_executor=executor,
-            completion_gate=registry,
-            # Audit S6 (DS smoke finding): the task path must keep the D22
-            # anti-hallucination gate too - a STOP that claims file changes
-            # without successful write tools fails fast here instead of at
-            # finalize with a vaguer error.
-            claim_gate=True,
-            # Audit F12: wire the D23 in-run compaction budgets into the
-            # production loop; TurnWorker binds the per-run recorder as the
-            # durable compaction sink.
-            memory=config.memory,
-            limits=AgentLoopLimits(
-                max_model_rounds=config.model_rounds,
-                max_tool_calls=config.max_tool_calls,
-            ),
-            stream_limits=StreamLimits(),
-            trace_sink=trace_sink,
-            correlation_id=correlation_id,
-            # WP-D/R2: publish test-result projections at the recording
-            # point - after the durable fact, before any later model round.
-            result_projection_publisher=_make_projection_publisher(store, runtime, ledger),
-        )
-        checkpoint_store = control.checkpoint_store
-        worker = TurnWorker(
-            runtime,
-            loop,
-            provider=config.provider.provider,
-            model=config.provider.model,
-            instructions=instructions,
-            max_output_tokens=config.provider.max_output_tokens,
-            checkpoint_store=checkpoint_store,
-            owner_id=config.owner_id,
-            lease_seconds=config.lease_seconds,
-        )
-        assembled = AssembledRuntime(
-            config=config,
-            store=store,
-            runtime=runtime,
-            ledger=ledger,
-            approvals=approvals,
-            trace=trace,
-            trace_sink=trace_sink,
+        return _finish_execution_plane(
+            control,
             registry=registry,
-            executor=executor,
-            client=client,
-            worker=worker,
-            checkpoint_store=checkpoint_store,
-            correlation_id=correlation_id,
-            loop=loop,
             mcp_sessions=mcp_sessions,
+            mcp_bindings=mcp_bindings,
             plan_board=plan_board,
+            model_client=model_client,
+            api_key=api_key,
+            reasoning_sink=reasoning_sink,
         )
-        control.attach_execution(assembled)
-        return assembled
     except (RuntimeConfigError, RuntimeAssemblyError):
         raise
     except CommandRunnerError as exc:
@@ -708,7 +1491,103 @@ def assemble_execution_plane(
     except GitFacadeError as exc:
         raise RuntimeAssemblyError(getattr(exc, "code", "git_facade_failed")) from None
     except Exception as exc:
-        raise RuntimeAssemblyError("runtime_assembly_failed") from None
+        raise RuntimeAssemblyError(_mode_error_code(exc)) from None
+
+
+
+def refresh_read_only_mode(
+    assembled: AssembledRuntime,
+    mode: object,
+) -> AssembledRuntime:
+    """Replace the session read_only mode and rebuild its registry/loop.
+
+    Approval of an expansion returns a new :class:`ReadOnlyMode`; the tool
+    gate and Git summary are bound to the scope captured at construction, so
+    the old registry/executor/loop must be replaced (and the old resolver
+    closed).  The control-plane session copy is updated by the caller.
+    """
+    if not isinstance(assembled, AssembledRuntime):
+        raise TypeError("assembled must be AssembledRuntime")
+    build = getattr(mode, "build_tool_registry", None)
+    if not callable(build):
+        raise RuntimeAssemblyError("invalid_read_only_mode")
+    old_registry = assembled.registry
+    registry = build()
+    try:
+        executor = _bind_ledger_policy(
+            assembled.config,
+            registry,
+            assembled.ledger,
+            assembled.approvals,
+            assembled.trace_sink,
+            assembled.correlation_id,
+            None,
+            read_only=True,
+        )
+        config = assembled.config
+        loop = AgentLoop(
+            assembled.client,
+            tool_executor=executor,
+            completion_gate=None,
+            claim_gate=True,
+            memory=config.memory,
+            limits=AgentLoopLimits(
+                max_model_rounds=config.model_rounds,
+                max_tool_calls=config.max_tool_calls,
+            ),
+            stream_limits=StreamLimits(),
+            trace_sink=assembled.trace_sink,
+            correlation_id=assembled.correlation_id,
+            result_projection_publisher=None,
+        )
+        worker = TurnWorker(
+            assembled.runtime,
+            loop,
+            provider=config.provider.provider,
+            model=config.provider.model,
+            instructions=model_instructions(config.system_prompt, config.workspace_mode),
+            max_output_tokens=config.provider.max_output_tokens,
+            checkpoint_store=assembled.checkpoint_store,
+            owner_id=config.owner_id,
+            lease_seconds=config.lease_seconds,
+        )
+    except BaseException:
+        close = getattr(registry, "close", None)
+        if callable(close):
+            close()
+        raise
+    object.__setattr__(assembled, "registry", registry)
+    object.__setattr__(assembled, "executor", executor)
+    object.__setattr__(assembled, "loop", loop)
+    object.__setattr__(assembled, "worker", worker)
+    object.__setattr__(assembled, "read_only_mode", mode)
+    close = getattr(old_registry, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:
+            _logger.warning("old read_only registry close failed: %r", exc)
+    return assembled
+
+
+def refresh_user_trust_mode(
+    assembled: AssembledRuntime,
+    mode: object,
+) -> AssembledRuntime:
+    """Replace the session user_trust mode and rebind every mount gate.
+
+    The gate functions must consult the *current* mode on each call; the
+    channel therefore owns the binding and the old mode is never reused.
+    """
+    if not isinstance(assembled, AssembledRuntime):
+        raise TypeError("assembled must be AssembledRuntime")
+    channel = assembled.user_trust_gate
+    bind = getattr(channel, "bind", None)
+    if not callable(bind):
+        raise RuntimeAssemblyError("invalid_user_trust_mode")
+    bind(mode)
+    object.__setattr__(assembled, "user_trust_mode", mode)
+    return assembled
 
 
 def assemble_runtime(
@@ -737,7 +1616,9 @@ def assemble_runtime(
     )
 
 
-def _build_command_runner(config: RuntimeConfig, store: SqliteEventStore):
+def _build_command_runner(
+    config: RuntimeConfig, store: SqliteEventStore, *, user_trust: bool = False,
+):
     profiles = config.test_profiles
     if config.sandbox.runner is SandboxRunner.DOCKER:
         if config.sandbox.image_id is None:
@@ -754,21 +1635,40 @@ def _build_command_runner(config: RuntimeConfig, store: SqliteEventStore):
         RepositoryTrustMode.BUILTIN_FIXTURE: RepositoryTrust.BUILTIN_FIXTURE,
         RepositoryTrustMode.USER_CONFIRMED: RepositoryTrust.USER_CONFIRMED,
     }[config.sandbox.host_trust]
-    return TrustedCommandRunner(
+    runner = TrustedCommandRunner(
         config.repo,
         [_host_profile(item) for item in profiles],
         trust=trust,
     )
+    if not user_trust:
+        return runner
+    # user_trust: the host runner only runs behind an honest OS-level file
+    # boundary probe.  No AppContainer/restricted-token implementation exists
+    # yet, so the injected probe is the fail-closed one.  The wrapper is added
+    # here (before release_contract/build_registry) so every run_test_profile
+    # and every isinstance(CommandRunner) sees the guarded runner; the mode's
+    # own guard_host_runner is deliberately not applied a second time.
+    from ..verification.os_file_boundary import (
+        HostBoundaryGuardedRunner,
+        UnavailableHostFileBoundary,
+    )
+
+    return HostBoundaryGuardedRunner(runner, UnavailableHostFileBoundary())
 
 
-def _docker_profile(item: TestProfileConfig) -> SandboxCommandProfile:
+
+def _docker_profile(
+    item: TestProfileConfig,
+    *,
+    environment: tuple[tuple[str, str], ...] | None = None,
+) -> SandboxCommandProfile:
     return SandboxCommandProfile(
         item.profile_id,
         item.argv,
         timeout_seconds=item.timeout_seconds,
         max_stdout_bytes=item.max_stdout_bytes,
         max_stderr_bytes=item.max_stderr_bytes,
-        environment=item.environment,
+        environment=item.environment if environment is None else environment,
         release_fields=item.release_fields,
         sensitive=item.sensitive,
         workspace_manifest=item.workspace_manifest,
@@ -1136,6 +2036,10 @@ def _bind_ledger_policy(
     trace_sink: TraceSink,
     correlation_id: object,
     mcp_bindings: Mapping[str, tuple[McpServerConfig, object, McpCatalog]] | None = None,
+    *,
+    read_only: bool = False,
+    tool_gate: Callable[[object], None] | None = None,
+    mcp_gate: Callable[[McpServerConfig, McpBinding, object], None] | None = None,
 ) -> LedgerExecutor:
     definitions = registry.definitions()
     names = tuple(item.name for item in definitions)
@@ -1162,41 +2066,61 @@ def _bind_ledger_policy(
                 required_scopes=("mcp.use",),
             )
         )
-    engine = PolicyEngine(
-        config.policy.policy_version,
-        (
-            PolicyRule(
-                "builtin-read-allow-or-ask",
-                config.policy.read_decision,
-                action_kinds=(ActionKind.BUILTIN_TOOL,),
-                tool_names=READ_TOOL_NAMES,
-                principal_ids=("root",),
-                required_scopes=("workspace.read",),
-                side_effect_classes=(SideEffectClass.READ_ONLY,),
+    if read_only:
+        # read_only 只运行内置 read_file：工具名严格来自实际注册表（未注册的
+        # git_diff/update_plan/finalize_task 不进入规则），且不要求
+        # workspace.write / sandbox.test scope。读决策保持配置的 read 决策。
+        engine = PolicyEngine(
+            config.policy.policy_version,
+            (
+                PolicyRule(
+                    "builtin-read-allow-or-ask",
+                    config.policy.read_decision,
+                    action_kinds=(ActionKind.BUILTIN_TOOL,),
+                    tool_names=names,
+                    principal_ids=("root",),
+                    side_effect_classes=(SideEffectClass.READ_ONLY,),
+                ),
             ),
-            PolicyRule(
-                "builtin-patch-allow-or-ask",
-                config.policy.patch_decision,
-                action_kinds=(ActionKind.BUILTIN_TOOL,),
-                tool_names=WRITE_TOOL_NAMES,
-                principal_ids=("root",),
-                required_scopes=("workspace.write",),
-                side_effect_classes=(SideEffectClass.IDEMPOTENT_WRITE,),
+            network_enabled=False,
+            proxy_required=True,
+        )
+    else:
+        engine = PolicyEngine(
+            config.policy.policy_version,
+            (
+                PolicyRule(
+                    "builtin-read-allow-or-ask",
+                    config.policy.read_decision,
+                    action_kinds=(ActionKind.BUILTIN_TOOL,),
+                    tool_names=READ_TOOL_NAMES,
+                    principal_ids=("root",),
+                    required_scopes=("workspace.read",),
+                    side_effect_classes=(SideEffectClass.READ_ONLY,),
+                ),
+                PolicyRule(
+                    "builtin-patch-allow-or-ask",
+                    config.policy.patch_decision,
+                    action_kinds=(ActionKind.BUILTIN_TOOL,),
+                    tool_names=WRITE_TOOL_NAMES,
+                    principal_ids=("root",),
+                    required_scopes=("workspace.write",),
+                    side_effect_classes=(SideEffectClass.IDEMPOTENT_WRITE,),
+                ),
+                PolicyRule(
+                    "builtin-test-allow-or-ask",
+                    config.policy.test_decision,
+                    action_kinds=(ActionKind.BUILTIN_TOOL,),
+                    tool_names=TEST_TOOL_NAMES,
+                    principal_ids=("root",),
+                    required_scopes=("sandbox.test",),
+                    side_effect_classes=(SideEffectClass.READ_ONLY,),
+                ),
+                *mcp_rules,
             ),
-            PolicyRule(
-                "builtin-test-allow-or-ask",
-                config.policy.test_decision,
-                action_kinds=(ActionKind.BUILTIN_TOOL,),
-                tool_names=TEST_TOOL_NAMES,
-                principal_ids=("root",),
-                required_scopes=("sandbox.test",),
-                side_effect_classes=(SideEffectClass.READ_ONLY,),
-            ),
-            *mcp_rules,
-        ),
-        network_enabled=False,
-        proxy_required=True,
-    )
+            network_enabled=False,
+            proxy_required=True,
+        )
 
     def resolve_tool(
         call,
@@ -1205,9 +2129,18 @@ def _bind_ledger_policy(
         previous: ResolvedAction | None,
     ) -> ResolvedAction:
         del context, profile, previous
+        if tool_gate is not None:
+            # Task-level tool dimension (workspace_write) applies to every
+            # dispatch, including MCP tools; the per-server MCP gate below
+            # still checks the remote dimensions.
+            tool_gate(call)
         mcp_entry = mcp_by_tool.get(call.name)
         if mcp_entry is not None:
             server_config, _adapter, binding = mcp_entry
+            if mcp_gate is not None:
+                # Fail-closed mode-specific authorization (user_trust /
+                # workspace_write) before the existing policy/ledger chain.
+                mcp_gate(server_config, binding, call)
             return ResolvedAction(
                 kind=ActionKind.MCP_TOOL,
                 tool_name=call.name,
@@ -1220,10 +2153,10 @@ def _bind_ledger_policy(
                 mcp_session_generation=binding.session_generation,
                 mcp_schema_hash=binding.schema_hash,
             )
-        if call.name == "apply_patch":
+        if not read_only and call.name == "apply_patch":
             side_effect = SideEffectClass.IDEMPOTENT_WRITE
             sandbox_profile_id = "builtin-patch"
-        elif call.name == "run_test_profile":
+        elif not read_only and call.name == "run_test_profile":
             side_effect = SideEffectClass.READ_ONLY
             sandbox_profile_id = "sandbox-test"
         else:
@@ -1241,7 +2174,11 @@ def _bind_ledger_policy(
 
     profiles: dict[str, object] = {}
     for name in names:
-        if name == "apply_patch":
+        if read_only:
+            # read_only 没有测试证据门：所有已注册（仅 read_file）工具都是
+            # 只读恢复语义，不需要 workspace.write / sandbox.test profile。
+            profiles[name] = READ_ONLY_PROFILE
+        elif name == "apply_patch":
             profiles[name] = IDEMPOTENT_WRITE_PROFILE
         elif name in mcp_by_tool:
             profiles[name] = _mcp_recovery_profile(mcp_by_tool[name][0])

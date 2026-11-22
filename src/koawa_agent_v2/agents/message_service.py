@@ -29,7 +29,12 @@ from .events import (
     _read_all,
     _read_receipt,
 )
-from .graph import AgentError, AgentGraph, AgentRecord, AgentState
+from .graph import (
+    AgentError,
+    AgentGraph,
+    AgentRecord,
+    TERMINAL_AGENT_STATES,
+)
 from .messages import (
     AgentMailbox,
     MailboxSnapshot,
@@ -103,11 +108,7 @@ class MessageService:
         target = self.graph.load(to_agent_id)
         if target is None:
             raise AgentError("message_target_missing")
-        if target.state in (
-            AgentState.COMPLETED,
-            AgentState.FAILED,
-            AgentState.CANCELLED,
-        ):
+        if target.state in TERMINAL_AGENT_STATES:
             raise AgentError("message_target_terminal")
         existing_messages = self.mailbox.load(to_agent_id)
         for message in existing_messages:

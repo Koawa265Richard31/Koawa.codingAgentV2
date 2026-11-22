@@ -18,20 +18,10 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from ..control.event_store import StreamId
+from ..errors import AgentError
 
 
-_STABLE_CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
 _SCOPE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
-
-
-class AgentError(RuntimeError):
-    """Stable, content-free D11 control-plane failure."""
-
-    def __init__(self, code: str) -> None:
-        if not isinstance(code, str) or not _STABLE_CODE.fullmatch(code):
-            raise ValueError("invalid agent error code")
-        self.code = code
-        super().__init__(code)
 
 
 class AgentState(StrEnum):
@@ -42,6 +32,14 @@ class AgentState(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     ORPHANED = "orphaned"
+
+
+# States after which a mailbox must never accept another dispatch.  Kept next
+# to AgentState so control/message_service/dispatch share one definition
+# instead of re-listing the terminal triple per call site.
+TERMINAL_AGENT_STATES = frozenset(
+    {AgentState.COMPLETED, AgentState.FAILED, AgentState.CANCELLED}
+)
 
 
 class ContextMode(StrEnum):

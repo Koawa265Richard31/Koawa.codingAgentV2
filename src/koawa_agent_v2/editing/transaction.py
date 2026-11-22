@@ -15,7 +15,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +44,7 @@ from ..tools.workspace import (
 
 ProgressGuard = Callable[[], None]
 FaultInjector = Callable[[str, str], None]
+ContentSha256 = Callable[[str, bytes], str | None]
 _CONTROL_NAMES = frozenset({".git", ".hg", ".svn", "__pycache__"})
 _PROCESS_LOCKS: dict[str, threading.RLock] = {}
 _PROCESS_LOCKS_GUARD = threading.Lock()
@@ -65,7 +66,9 @@ class PatchTransactionResult:
     patch_sha256: str
     files: tuple[PatchFileResult, ...]
 
-    def to_tool_content(self, *, max_chars: int) -> str:
+    def to_tool_content(
+        self, *, max_chars: int, workspace: Mapping[str, Any] | None = None,
+    ) -> str:
         """生成确定性、有界 JSON；超大 diff 被显式截断而非静默丢失。"""
         changes = [
             {
@@ -87,6 +90,8 @@ class PatchTransactionResult:
             "ok": True,
             "patch_sha256": self.patch_sha256,
         }
+        if workspace is not None:
+            base["workspace"] = dict(workspace)
         encoded = _json(base)
         if len(encoded) <= max_chars:
             return encoded
@@ -144,6 +149,7 @@ class AtomicPatchWorkspace:
         *,
         limits: PatchLimits | None = None,
         fault_injector: FaultInjector | None = None,
+        content_sha256: ContentSha256 | None = None,
     ) -> None:
         if not isinstance(resolver, WorkspacePathResolver):
             raise TypeError("resolver must be WorkspacePathResolver")
@@ -152,6 +158,8 @@ class AtomicPatchWorkspace:
             raise TypeError("limits must be PatchLimits")
         if fault_injector is not None and not callable(fault_injector):
             raise TypeError("fault_injector must be callable or None")
+        if content_sha256 is not None and not callable(content_sha256):
+            raise TypeError("content_sha256 must be callable or None")
         try:
             root = Path(workspace_root).resolve(strict=True)
             if not root.is_dir():
@@ -163,6 +171,7 @@ class AtomicPatchWorkspace:
         self._root = root
         self._resolver = resolver
         self._fault_injector = fault_injector
+        self._content_sha256 = content_sha256
 
     def apply(
         self,
@@ -242,7 +251,16 @@ class AtomicPatchWorkspace:
             else:
                 read = self._read_existing(change.path, guard)
                 if read.sha256 != change.base_sha256:
-                    raise PatchError("stale_patch_base")
+                    normalized = None
+                    if self._content_sha256 is not None:
+                        try:
+                            normalized = self._content_sha256(
+                                change.path, read.data
+                            )
+                        except Exception:
+                            normalized = None
+                    if normalized != change.base_sha256:
+                        raise PatchError("stale_patch_base")
                 before = read.data
                 total_before += len(before)
                 if total_before > self._limits.max_total_input_bytes:

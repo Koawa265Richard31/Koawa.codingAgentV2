@@ -13,8 +13,14 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from uuid import UUID, uuid4
 
-from ..agents.graph import AgentError
-from ..authorization.approval_service import ApprovalRecord, ApprovalStatus
+from ..approval_decision import ApprovalSubjectKind
+from ..authorization.approval_service import (
+    ApprovalError,
+    ApprovalRecord,
+    ApprovalStatus,
+    SubjectApprovalStatus,
+)
+from ..errors import AgentError
 from ..control.event_store import StreamId
 from ..control.models import TERMINAL_TURN_STATUSES, TurnStatus
 from ..execution.loop import AgentLoopApprovalWaiting
@@ -34,6 +40,7 @@ from .assembly import (
     assemble_runtime,
     preflight_execution_activation,
 )
+from .modes.facade import pending_subject_documents, subject_document
 from .config import (
     RuntimeConfig,
     RuntimeConfigError,
@@ -143,6 +150,7 @@ class AppRuntime:
         path: str | Path,
         *,
         repo_override: str | Path | None = None,
+        mode: object | None = None,
         model_client: object | None = None,
         api_key: str | None = None,
         reasoning_sink: Callable[[str], None] | None = None,
@@ -154,6 +162,8 @@ class AppRuntime:
                 config,
                 repo=Path(repo_override).expanduser().resolve(),
             )
+        if mode is not None:
+            config = config.with_mode(mode)
         return cls(
             config,
             model_client=model_client,
@@ -190,6 +200,21 @@ class AppRuntime:
                 task,
                 expected_thread_version=thread.version,
             )
+            facade = getattr(execution, "mode_facade", None)
+            if facade is not None and facade.uses_task_worker:
+                # Mode-specific workspace facts are captured once before the
+                # first model round, including any settled delivery approval.
+                worker = execution.build_worker(
+                    facade.context(),
+                    task_mode=True,
+                    claim_gate=True,
+                )
+                result = worker.execute(
+                    queued.turn_id,
+                    queued.version,
+                    event_sink=event_sink,
+                )
+                return self._finalize_result(result)
             result = self._execute(queued.turn_id, queued.version, event_sink)
             return self._truth_outcome(result)
         except _ActivationPendingError as exc:
@@ -228,8 +253,13 @@ class AppRuntime:
             )
             self._chat_turn_ids.add(queued.turn_id)
             execution = self._ensure_execution_plane()
-            initial_context = (
+            base_context = (
                 history.context_items() if history is not None else ()
+            )
+            facade = getattr(execution, "mode_facade", None)
+            initial_context = (
+                *base_context,
+                *(() if facade is None else facade.context()),
             )
             worker = execution.build_worker(
                 initial_context,
@@ -431,16 +461,23 @@ class AppRuntime:
             return _failure(exc)
 
     def _pending_approval_documents(self) -> list[dict[str, Any]]:
-        # §8.5: the pending/approve/deny API lists BOTH D9 tool approvals and
-        # mcp_process_start activation requests.
+        # §8.5: the pending/approve/deny API lists D9 tool approvals,
+        # mcp_process_start activation requests and durable typed-subject
+        # approvals (read/MCP expansion and sandbox delivery).  Subject
+        # approvals are read from ApprovalService, so they stay visible after
+        # a restart without any mode object being assembled.
         documents = [
             _approval_document(item) for item in self._pending_approval_records()
         ]
-        documents.extend(
-            _activation_document(item)
-            for item in self.assembled.activation.pending_requests()
-        )
+        activation = self.assembled.activation
+        if activation is not None:
+            documents.extend(
+                _activation_document(item)
+                for item in activation.pending_requests()
+            )
+        documents.extend(pending_subject_documents(self.assembled.approvals))
         return documents
+
     def resolve_approval(
         self,
         request_id: str | UUID,
@@ -451,9 +488,22 @@ class AppRuntime:
     ) -> CommandOutcome:
         try:
             resolved_id = UUID(str(request_id))
+            # Typed-subject approvals (delivery / read / MCP expansion) live in
+            # the same durable ApprovalService records; the operator decision
+            # is persisted before any mode applies it.
+            subject = self.assembled.approvals.load_subject(resolved_id)
+            if subject is not None:
+                return self._resolve_subject_approval(
+                    subject, approved, expected_version,
+                )
             # mcp_process_start activation grant: writes ONLY the durable
             # grant; the operator re-issues the same semantic command (I6 §8.5).
-            activation_request = self.assembled.activation.get_activation(resolved_id)
+            activation = self.assembled.activation
+            activation_request = (
+                None
+                if activation is None
+                else activation.get_activation(resolved_id)
+            )
             if activation_request is not None:
                 if expected_version is None:
                     return CommandOutcome(
@@ -495,12 +545,389 @@ class AppRuntime:
                 if not resumed.ok:
                     return CommandOutcome(False, resumed.code, payload)
             return CommandOutcome(True, f"approval_{updated.status.value}", payload)
+        except _ActivationPendingError as exc:
+            return CommandOutcome(
+                False,
+                "mcp_process_activation_pending",
+                _activation_pending_payload(exc.plan),
+            )
         except StopIteration:
             return CommandOutcome(False, "approval_request_not_found", {})
-        except (RuntimeAssemblyError, AgentError, McpActivationError) as exc:
+        except (
+            RuntimeAssemblyError, AgentError, ApprovalError,
+            McpActivationError,
+        ) as exc:
             return _failure(exc)
         except ValueError:
             return CommandOutcome(False, "invalid_approval_request_id", {})
+
+    # ------------------------------------------------ typed subject approvals
+
+    def _subject_document(self, record) -> dict[str, Any]:
+        return subject_document(record, self.assembled.approvals)
+
+    def _stale_document(self, record) -> dict[str, Any]:
+        document = self._subject_document(record)
+        document["status"] = "stale"
+        document["approval_version"] = record.version
+        return document
+
+    def _resolve_subject_approval(
+        self,
+        record,
+        approved: bool,
+        expected_version: int | None,
+    ) -> CommandOutcome:
+        """Resolve one typed-subject approval through the single D9 record."""
+
+        kind = record.kind
+        if expected_version is None:
+            if kind is ApprovalSubjectKind.WORKSPACE_DELIVERY:
+                return CommandOutcome(
+                    False, "delivery_expected_version_required",
+                    self._subject_document(record),
+                )
+            expected_version = record.version
+        if (
+            kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+            and expected_version != record.version
+            and expected_version == record.request.get("version")
+        ):
+            # Compatibility: the delivery payload version and the approval
+            # stream version are distinct counters.  The pending document
+            # exposes both; either identity selects this same durable record.
+            expected_version = record.version
+        stale_code = (
+            "workspace_delivery_stale"
+            if kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+            else "approval_version_stale"
+        )
+        if record.status is SubjectApprovalStatus.PENDING:
+            try:
+                record = self.assembled.approvals.resolve_subject(
+                    record.request_id,
+                    approved,
+                    expected_version=expected_version,
+                    approver_principal_id="operator",
+                )
+            except ApprovalError as exc:
+                if (
+                    kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+                    and exc.code in {
+                        "approval_version_stale",
+                        "approval_already_resolved",
+                    }
+                ):
+                    return CommandOutcome(
+                        False, "workspace_delivery_stale",
+                        self._stale_document(record),
+                    )
+                return _failure(exc)
+        else:
+            if record.version != expected_version:
+                return CommandOutcome(
+                    False, stale_code, self._subject_document(record),
+                )
+            if record.status is SubjectApprovalStatus.GRANTED:
+                if not approved:
+                    return CommandOutcome(
+                        False, "approval_already_resolved",
+                        self._subject_document(record),
+                    )
+            elif record.status is SubjectApprovalStatus.DENIED:
+                if approved:
+                    return CommandOutcome(
+                        False, "approval_already_resolved",
+                        self._subject_document(record),
+                    )
+            elif record.status is SubjectApprovalStatus.OUTCOME_UNKNOWN:
+                return CommandOutcome(
+                    False, "workspace_delivery_outcome_unknown"
+                    if kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+                    else "approval_already_resolved",
+                    self._subject_document(record),
+                )
+            else:
+                return CommandOutcome(
+                    False, stale_code
+                    if kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+                    else "approval_already_resolved",
+                    self._subject_document(record),
+                )
+        execution = self._ensure_execution_plane()
+        facade = getattr(execution, "mode_facade", None)
+        if facade is None:
+            raise RuntimeAssemblyError("mode_facade_unavailable")
+        try:
+            document = facade.apply_subject(record)
+        except ApprovalError as exc:
+            return _failure(exc)
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code is None:
+                raise
+            if (
+                kind is ApprovalSubjectKind.WORKSPACE_DELIVERY
+                and (
+                    code in {
+                        "sandbox_write_delivery_not_prepared",
+                        "sandbox_write_delivery_version_mismatch",
+                        "workspace_delivery_snapshot_changed",
+                    }
+                    or "mismatch" in code
+                )
+            ):
+                return CommandOutcome(
+                    False, "workspace_delivery_stale",
+                    self._stale_document(record),
+                )
+            return _failure(exc)
+        if kind is ApprovalSubjectKind.WORKSPACE_DELIVERY:
+            status = document.get("status")
+            if status == "applied":
+                return CommandOutcome(True, "delivery_applied", document)
+            if status == "denied":
+                return CommandOutcome(True, "delivery_denied", document)
+            if status == "outcome_unknown":
+                return CommandOutcome(
+                    False, "workspace_delivery_outcome_unknown", document,
+                )
+            return CommandOutcome(
+                False, "workspace_delivery_stale", document,
+            )
+        if kind is ApprovalSubjectKind.READ_EXPANSION:
+            return CommandOutcome(
+                True,
+                "expansion_approved"
+                if document.get("status") == "approved"
+                else "expansion_denied",
+                document,
+            )
+        if kind is ApprovalSubjectKind.MCP_EXPANSION:
+            return CommandOutcome(
+                True,
+                "mcp_expansion_approved"
+                if document.get("status") == "approved"
+                else "mcp_expansion_denied",
+                document,
+            )
+        raise RuntimeAssemblyError("approval_subject_invalid")
+
+    # ---------------------------------------------------------- sandbox delivery
+
+    def prepare_delivery(
+        self,
+        *,
+        integration_receipt_ref: str,
+        test_passed: bool = False,
+    ) -> CommandOutcome:
+        """Prepare a delivery request and persist its pending approval."""
+        try:
+            if not getattr(self.assembled, "sandbox_write_enabled", False):
+                raise RuntimeAssemblyError("sandbox_write_mode_required")
+            execution = self._ensure_execution_plane()
+            facade = getattr(execution, "mode_facade", None)
+            if facade is None:
+                raise RuntimeAssemblyError("sandbox_write_mode_required")
+            document = facade.prepare_delivery(
+                integration_receipt_ref=integration_receipt_ref,
+                test_passed=test_passed,
+            )
+            status = document.get("status")
+            if status == "pending":
+                return CommandOutcome(True, "delivery_requested", document)
+            if status == "applied":
+                return CommandOutcome(True, "delivery_applied", document)
+            if status == "denied":
+                return CommandOutcome(True, "delivery_denied", document)
+            if status == "outcome_unknown":
+                return CommandOutcome(
+                    False, "workspace_delivery_outcome_unknown", document,
+                )
+            return CommandOutcome(False, "workspace_delivery_stale", document)
+        except _ActivationPendingError as exc:
+            return CommandOutcome(
+                False, "mcp_process_activation_pending",
+                _activation_pending_payload(exc.plan),
+            )
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except Exception as exc:
+            if getattr(exc, "code", None) is None:
+                raise
+            return _failure(exc)
+
+    # --------------------------------------------------------- read expansion
+
+    def request_read_expansion(
+        self,
+        path: str,
+        *,
+        kind: str = "file",
+        purpose: str = "approval requested",
+    ) -> CommandOutcome:
+        """Persist (idempotently) one pending read-expansion approval.
+
+        Nothing is read and no authority changes until the durable approval is
+        resolved through :meth:`resolve_approval`.
+        """
+        try:
+            if not getattr(
+                self.assembled, "read_expansion_supported", False,
+            ):
+                raise RuntimeAssemblyError("read_expansion_unavailable")
+            execution = self._ensure_execution_plane()
+            facade = getattr(execution, "mode_facade", None)
+            if facade is None:
+                raise RuntimeAssemblyError("read_expansion_unavailable")
+            document = facade.request_read_expansion(path, kind, purpose)
+            status = document.get("status")
+            if status == "covered":
+                return CommandOutcome(
+                    True, "expansion_not_required", document,
+                )
+            if status == "approved":
+                return CommandOutcome(True, "expansion_approved", document)
+            if status == "denied":
+                return CommandOutcome(True, "expansion_denied", document)
+            return CommandOutcome(True, "expansion_pending", document)
+        except _ActivationPendingError as exc:
+            return CommandOutcome(
+                False, "mcp_process_activation_pending",
+                _activation_pending_payload(exc.plan),
+            )
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except Exception as exc:
+            if getattr(exc, "code", None) is None:
+                raise
+            return _failure(exc)
+
+    def resolve_read_expansion(
+        self,
+        path: str,
+        *,
+        kind: str = "file",
+        purpose: str = "approval requested",
+        approved: bool = False,
+        expected_version: int | None = None,
+    ) -> CommandOutcome:
+        """Resolve a read expansion through the durable approval record.
+
+        The operator decision is persisted by ``ApprovalService`` first; only
+        the resulting typed decision is applied to the live session.
+        """
+        try:
+            if not getattr(
+                self.assembled, "read_expansion_supported", False,
+            ):
+                raise RuntimeAssemblyError("read_expansion_unavailable")
+            execution = self._ensure_execution_plane()
+            facade = getattr(execution, "mode_facade", None)
+            if facade is None:
+                raise RuntimeAssemblyError("read_expansion_unavailable")
+            pending = facade.request_read_expansion(path, kind, purpose)
+            if pending.get("status") == "covered":
+                return CommandOutcome(
+                    True, "expansion_not_required", pending,
+                )
+            if pending.get("status") in ("approved", "denied"):
+                if (pending["status"] == "approved") is not approved:
+                    return CommandOutcome(
+                        False, "approval_already_resolved", pending,
+                    )
+                document = pending
+            else:
+                version = (
+                    pending.get("version")
+                    if expected_version is None
+                    else expected_version
+                )
+                document = facade.resolve_read_expansion(
+                    pending["request_id"], version, approved,
+                )
+            return CommandOutcome(
+                True,
+                "expansion_approved"
+                if document.get("status") == "approved"
+                else "expansion_denied",
+                document,
+            )
+        except _ActivationPendingError as exc:
+            return CommandOutcome(
+                False, "mcp_process_activation_pending",
+                _activation_pending_payload(exc.plan),
+            )
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except Exception as exc:
+            if getattr(exc, "code", None) is None:
+                raise
+            return _failure(exc)
+
+    def resolve_mcp_expansion(
+        self,
+        *,
+        server_id: str,
+        destinations: tuple[str, ...] = (),
+        operations: tuple[str, ...] = (),
+        data_kinds: tuple[str, ...] = (),
+        approved: bool = False,
+        expected_version: int | None = None,
+    ) -> CommandOutcome:
+        """Resolve an MCP authorization expansion through the durable record."""
+        try:
+            if not getattr(self.assembled, "user_trust_enabled", False):
+                raise RuntimeAssemblyError("user_trust_mode_required")
+            execution = self._ensure_execution_plane()
+            facade = getattr(execution, "mode_facade", None)
+            if facade is None:
+                raise RuntimeAssemblyError("user_trust_mode_required")
+            pending = facade.request_mcp_expansion(
+                server_id=server_id,
+                destinations=destinations,
+                operations=operations,
+                data_kinds=data_kinds,
+            )
+            if pending.get("status") in ("approved", "denied"):
+                if (pending["status"] == "approved") is not approved:
+                    return CommandOutcome(
+                        False, "approval_already_resolved", pending,
+                    )
+                document = pending
+            else:
+                version = (
+                    pending.get("version")
+                    if expected_version is None
+                    else expected_version
+                )
+                document = facade.resolve_mcp_expansion(
+                    server_id=server_id,
+                    destinations=destinations,
+                    operations=operations,
+                    data_kinds=data_kinds,
+                    expected_version=version,
+                    granted=approved,
+                )
+            return CommandOutcome(
+                True,
+                "mcp_expansion_approved"
+                if document.get("status") == "approved"
+                else "mcp_expansion_denied",
+                document,
+            )
+        except _ActivationPendingError as exc:
+            return CommandOutcome(
+                False, "mcp_process_activation_pending",
+                _activation_pending_payload(exc.plan),
+            )
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except Exception as exc:
+            if getattr(exc, "code", None) is None:
+                raise
+            return _failure(exc)
+
     def _pending_approval_records(self) -> tuple[ApprovalRecord, ...]:
         records: dict[UUID, ApprovalRecord] = {}
         for event in _all_events(self.assembled.store):
@@ -549,6 +976,11 @@ class AppRuntime:
         return CommandOutcome(
             all(item["ok"] for item in checks.values()), "doctor", checks,
         )
+
+    def _finalize_result(self, result: TurnWorkerResult) -> CommandOutcome:
+        self._record_turn_conclusion(result.turn)
+        self._publish_result_projections(result.turn)
+        return self._truth_outcome(result)
 
     def _execute(
         self,

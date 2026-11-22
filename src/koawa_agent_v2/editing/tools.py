@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -18,7 +19,11 @@ from ..tools.repository import (
     RepositoryToolRegistry,
     register_repository_tools,
 )
-from ..tools.errors import ToolConfigurationError, tool_error_result
+from ..tools.errors import (
+    ToolConfigurationError,
+    ToolRegistryError,
+    tool_error_result,
+)
 from ..tools.schema import ToolSpec
 from ..tools.workspace import WorkspacePathResolver
 
@@ -27,6 +32,7 @@ PatchObserver = Callable[
     [ToolExecutionContext, PatchTransactionResult],
     None,
 ]
+PathGate = Callable[[str], ToolExecutionResult | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +96,11 @@ class _ApplyPatchTool:
         protected_paths: frozenset[str] = frozenset(),
         protected_patterns: tuple[str, ...] = (),
         observer: PatchObserver | None = None,
+        path_gate: PathGate | None = None,
+        workspace_scope: Mapping[str, str] | None = None,
     ) -> None:
+        if path_gate is not None and not callable(path_gate):
+            raise TypeError("path_gate must be callable or None")
         self._workspace = workspace
         self._limits = limits
         self._protected_paths = protected_paths
@@ -99,6 +109,8 @@ class _ApplyPatchTool:
         # diff afterwards.
         self._protected_patterns = tuple(protected_patterns)
         self._observer = observer
+        self._path_gate = path_gate
+        self._workspace_scope = workspace_scope
 
     def _policy_blocked(self, path: str) -> bool:
         lowered = path.casefold()
@@ -128,6 +140,13 @@ class _ApplyPatchTool:
         # 活跃 Worker 的工具边界内完成原子文件事务，不声称 crash exactly-once。
         try:
             patch = parse_patch_document(arguments.patch_json, self._limits)
+            if self._path_gate is not None:
+                for change in patch.changes:
+                    gated = self._path_gate(change.path)
+                    if gated is not None:
+                        if not isinstance(gated, ToolExecutionResult):
+                            raise ToolRegistryError("invalid_tool_handler_result")
+                        return gated
             if any(
                 change.path.casefold() in self._protected_paths
                 for change in patch.changes
@@ -156,9 +175,17 @@ class _ApplyPatchTool:
             )
             if self._observer is not None:
                 self._observer(context, result)
-            return ToolExecutionResult(
-                result.to_tool_content(max_chars=self._limits.max_result_chars)
-            )
+            scope = self._workspace_scope
+            workspace = None if scope is None else {
+                **scope,
+                "host_workspace_updated": (
+                    scope["write_target"] == "host_workspace" and bool(result.files)
+                ),
+            }
+            return ToolExecutionResult(result.to_tool_content(
+                max_chars=self._limits.max_result_chars,
+                workspace=workspace,
+            ))
         except PatchError as error:
             return tool_error_result(error.code, detail=error.detail)
 
@@ -173,9 +200,17 @@ def register_patch_tool(
     protected_paths: frozenset[str] = frozenset(),
     protected_patterns: tuple[str, ...] = (),
     observer: PatchObserver | None = None,
+    path_gate: PathGate | None = None,
+    workspace_scope: Mapping[str, str] | None = None,
 ) -> None:
-    """注册 D4 工具；D5 可附加脏文件保护与成功修改证据。"""
+    """注册 D4 工具；D5 可附加脏文件保护与成功修改证据。
+
+    ``path_gate`` 在解析补丁后、任何事务写入前逐 change 执行；返回
+    :class:`ToolExecutionResult` 即整份拒绝，返回 ``None`` 放行。
+    """
     limits = limits or PatchLimits()
+    if path_gate is not None and not callable(path_gate):
+        raise TypeError("path_gate must be callable or None")
     workspace = AtomicPatchWorkspace(
         workspace_root,
         resolver,
@@ -190,6 +225,8 @@ def register_patch_tool(
             protected_paths=protected_paths,
             protected_patterns=protected_patterns,
             observer=observer,
+            path_gate=path_gate,
+            workspace_scope=workspace_scope,
         ),
     )
 

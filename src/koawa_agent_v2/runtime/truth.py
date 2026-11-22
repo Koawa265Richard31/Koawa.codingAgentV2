@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from ..control.event_store import StreamId
 from ..control.run_effects import RunEffectIndex
 from ..control.models import (

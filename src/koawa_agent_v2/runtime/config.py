@@ -12,7 +12,7 @@ import math
 import os
 import re
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -29,13 +29,23 @@ from ..control.durable_json import (
 )
 from ..recovery.redaction import _ASSIGNMENT, _BEARER, _OPENAI_KEY, _SENSITIVE_KEY
 from ..model.openai_client import ReasoningEffort, reasoning_family
-from ..authorization.policy import Decision
+from ..authorization.policy import Decision, PolicyError, origin_from_url
+from ..workspace.task_grant_rules import (
+    DATA_CATEGORY_PATTERN,
+    REMOTE_PART_PATTERN,
+    TASK_ID_PATTERN,
+    TOOL_NAME_PATTERN,
+)
 from .memory import MemoryConfig, MemoryConfigError
 
 _CONFIG_ERROR = re.compile(r"[a-z][a-z0-9_]{0,127}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _PROFILE_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _MCP_SERVER_ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# workspace_write 声明块的词法边界：四类授权正则的唯一来源是
+# workspace.task_grant_rules（此处只导入，不复制字面量）；本层只做配置形态
+# 校验，不读取文件系统或网络。测试环境变量名没有共享对应，保留本层定义。
+_WORKSPACE_WRITE_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 # §8.3: loader / code-injection environment variables are hard-denied for
 # every MCP server config (compared casefolded on every platform).
 _MCP_INJECTION_ENV_CASEFOLD = frozenset({
@@ -203,6 +213,19 @@ class RepositoryTrustMode(StrEnum):
     UNTRUSTED = "untrusted"
     BUILTIN_FIXTURE = "builtin_fixture"
     USER_CONFIRMED = "user_confirmed"
+
+
+class WorkspaceMode(StrEnum):
+    """工作区权限档位：四值、无别名。
+
+    本模块只定义配置面；档位语义由后续装配层解释。``None`` 表示“未配置”，
+    不是第五种模式。
+    """
+
+    READ_ONLY = "read_only"
+    SANDBOX_WRITE = "sandbox_write"
+    WORKSPACE_WRITE = "workspace_write"
+    USER_TRUST = "user_trust"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -449,6 +472,8 @@ class McpServerConfig:
     # D25: admin-declared subset of server tool names to bind; None binds all
     # (and any schema outside the modeled subset fails the whole catalog).
     tool_allowlist: tuple[str, ...] | None = None
+    # user_trust 档位可复用的 MCP 授权；其它档位忽略。None = 未声明。
+    user_trust_authorizations: McpUserTrustAuthorization | None = None
     # D25 W1: legacy (None-profile) configs are fixture-only.  The flag can
     # never arrive through a file document - the loader does not accept it -
     # so a direct constructor must mark legacy configs explicitly for the
@@ -573,6 +598,10 @@ class McpServerConfig:
             raise RuntimeConfigError("invalid_mcp_server")
         if not isinstance(self.legacy_fixture, bool):
             raise RuntimeConfigError("invalid_mcp_server")
+        if self.user_trust_authorizations is not None and not isinstance(
+            self.user_trust_authorizations, McpUserTrustAuthorization
+        ):
+            raise RuntimeConfigError("invalid_mcp_server")
         if self.container_working_directory is not None:
             if not isinstance(self.container_working_directory, str):
                 raise RuntimeConfigError("invalid_mcp_server")
@@ -661,6 +690,115 @@ class McpServerConfig:
             f"command_count={len(self.command)}, decision={self.decision.value!r}, "
             f"profile={None if self.execution_profile is None else self.execution_profile.value!r})"
         )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class McpUserTrustAuthorization:
+    """``user_trust`` 档位可复用的单个 MCP 服务授权声明。
+
+    只保存目的地、远端操作与数据类别的字面清单；不解析网络、不读取凭据。
+    其它档位完全忽略本结构，装配层只在该档位把它转成 ``McpGrant``。
+    """
+
+    destinations: tuple[str, ...] = ()
+    operations: tuple[str, ...] = ()
+    data_kinds: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "destinations",
+            _workspace_write_texts(
+                self.destinations, "invalid_mcp_server", limit=4096
+            ),
+        )
+        object.__setattr__(
+            self,
+            "operations",
+            _workspace_write_texts(
+                self.operations, "invalid_mcp_server", limit=4096
+            ),
+        )
+        object.__setattr__(
+            self,
+            "data_kinds",
+            _workspace_write_texts(
+                self.data_kinds, "invalid_mcp_server", limit=4096
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkspaceWriteConfig:
+    """``workspace_write`` 档位的声明块；纯声明，不产生文件或网络副作用。
+
+    构造即校验，全部失败使用稳定的 ``invalid_workspace_write_*`` 码。测试环境
+    只接受显式 ``(name, value)`` 对，不读取进程环境；``managed_root`` 必须由
+    配置显式给出绝对路径（解析器负责相对路径归属），装配层再校验它位于仓库外。
+    """
+
+    write_paths: tuple[str, ...]
+    snapshot_paths: tuple[str, ...] = ()
+    test_environment: tuple[tuple[str, str], ...] = ()
+    network_allowlist: tuple[str, ...] = ()
+    egress_proxy_available: bool = False
+    tools: tuple[str, ...] = ()
+    remote_operations: tuple[tuple[str, str], ...] = ()
+    outbound_data: tuple[str, ...] = ()
+    managed_root: Path | None = None
+    task_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "write_paths",
+            _workspace_write_texts(
+                self.write_paths, "invalid_workspace_write_paths"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "snapshot_paths",
+            _workspace_write_texts(
+                self.snapshot_paths, "invalid_workspace_write_paths"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "test_environment",
+            _workspace_write_environment(self.test_environment),
+        )
+        object.__setattr__(
+            self,
+            "network_allowlist",
+            _workspace_write_network(self.network_allowlist),
+        )
+        if not isinstance(self.egress_proxy_available, bool):
+            raise RuntimeConfigError("invalid_workspace_write_egress_proxy")
+        object.__setattr__(
+            self,
+            "tools",
+            _workspace_write_tools(self.tools),
+        )
+        object.__setattr__(
+            self,
+            "remote_operations",
+            _workspace_write_remote_operations(self.remote_operations),
+        )
+        object.__setattr__(
+            self,
+            "outbound_data",
+            _workspace_write_outbound_data(self.outbound_data),
+        )
+        if self.managed_root is not None:
+            if not isinstance(self.managed_root, Path) or not self.managed_root.is_absolute():
+                raise RuntimeConfigError("invalid_workspace_write_managed_root")
+        if self.task_id is not None:
+            if (
+                not isinstance(self.task_id, str)
+                or not TASK_ID_PATTERN.fullmatch(self.task_id)
+            ):
+                raise RuntimeConfigError("invalid_workspace_write_task_id")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -776,6 +914,10 @@ class RuntimeConfig:
     lease_seconds: int = 30
     model_rounds: int = 32
     max_tool_calls: int = 128
+    # Runtime-level in-flight Turn cap shared by parents and children.  None
+    # (default) keeps the pre-existing unbounded behaviour; the scheduler
+    # wiring that consumes it is tracked separately from the workspace modes.
+    max_in_flight_turns: int | None = None
     # Verification budget: how many test-profile runs one turn may reserve.
     # None = derived from the required-profile count (min(32, max(4, 4n))).
     # Hard real-world issues need more repair cycles than the derivation
@@ -808,8 +950,22 @@ class RuntimeConfig:
     # I4 top-level config schema: 2 when the file explicitly declares it,
     # 1 for legacy v1 input (single compatible translator + deprecation).
     config_schema_version: int = 1
+    # 工作区权限档位（read_only / sandbox_write / workspace_write /
+    # user_trust）。None = 未配置，装配行为保持现状；本层不解释档位语义。
+    workspace_mode: WorkspaceMode | None = None
+    # user_trust 档位：用户显式挂载的目录声明。解析期只做字面校验，不 resolve；
+    # 空值合法性由 UserTrustMode.activate 决定（user_trust_mounts_required）。
+    user_trust_mounts: tuple[str, ...] = ()
+    # workspace_write 档位声明块；None = 未声明（选中该档时装配层拒绝）。
+    workspace_write: WorkspaceWriteConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.workspace_mode is not None and not isinstance(
+            self.workspace_mode, WorkspaceMode
+        ):
+            # 字符串、bool、数字等一律拒绝：JSON 边界负责字符串转枚举，
+            # 直接构造只接受枚举实例，避免两种表示并存。
+            raise RuntimeConfigError("invalid_workspace_mode")
         if not isinstance(self.repo, Path) or not self.repo.is_absolute():
             raise RuntimeConfigError("invalid_repo_path")
         if not isinstance(self.db, Path) or not self.db.is_absolute():
@@ -836,7 +992,11 @@ class RuntimeConfig:
                 raise RuntimeConfigError("invalid_runtime_config")
         if not isinstance(self.memory, MemoryConfig):
             raise RuntimeConfigError("invalid_runtime_config")
-        if not isinstance(self.test_profiles, tuple) or not self.test_profiles:
+        if not isinstance(self.test_profiles, tuple):
+            raise RuntimeConfigError("invalid_test_profiles")
+        # read_only 档位不运行测试：test_profiles 可省略（空 tuple）；其它
+        # 档位与未配置档位保持基线的“必须至少一个 profile”约束。
+        if not self.test_profiles and self.workspace_mode is not WorkspaceMode.READ_ONLY:
             raise RuntimeConfigError("test_profiles_required")
         if len(self.test_profiles) > 64:
             raise RuntimeConfigError("invalid_test_profiles")
@@ -857,30 +1017,35 @@ class RuntimeConfig:
             value.profile_id for value in self.test_profiles
         )
         required_profiles = self.required_test_profiles
-        if required_profiles is None:
-            if len(registered_profile_ids) != 1:
-                raise RuntimeConfigError("required_test_profiles_required")
-            required_profiles = registered_profile_ids
-        elif not isinstance(required_profiles, tuple):
-            raise RuntimeConfigError("invalid_required_test_profiles")
-        if not required_profiles or len(required_profiles) > 64:
-            raise RuntimeConfigError("invalid_required_test_profiles")
-        if any(
-            not isinstance(profile_id, str)
-            or not _PROFILE_ID.fullmatch(profile_id)
-            for profile_id in required_profiles
-        ):
-            raise RuntimeConfigError("invalid_required_test_profiles")
-        if len(set(required_profiles)) != len(required_profiles):
-            raise RuntimeConfigError("duplicate_required_test_profile")
-        if any(
-            profile_id not in registered_profile_ids
-            for profile_id in required_profiles
-        ):
-            raise RuntimeConfigError("required_test_profile_not_found")
-        object.__setattr__(
-            self, "required_test_profiles", tuple(sorted(required_profiles))
-        )
+        if not registered_profile_ids and self.workspace_mode is WorkspaceMode.READ_ONLY:
+            if required_profiles not in (None, ()):
+                raise RuntimeConfigError("required_test_profile_not_found")
+            object.__setattr__(self, "required_test_profiles", ())
+        else:
+            if required_profiles is None:
+                if len(registered_profile_ids) != 1:
+                    raise RuntimeConfigError("required_test_profiles_required")
+                required_profiles = registered_profile_ids
+            elif not isinstance(required_profiles, tuple):
+                raise RuntimeConfigError("invalid_required_test_profiles")
+            if not required_profiles or len(required_profiles) > 64:
+                raise RuntimeConfigError("invalid_required_test_profiles")
+            if any(
+                not isinstance(profile_id, str)
+                or not _PROFILE_ID.fullmatch(profile_id)
+                for profile_id in required_profiles
+            ):
+                raise RuntimeConfigError("invalid_required_test_profiles")
+            if len(set(required_profiles)) != len(required_profiles):
+                raise RuntimeConfigError("duplicate_required_test_profile")
+            if any(
+                profile_id not in registered_profile_ids
+                for profile_id in required_profiles
+            ):
+                raise RuntimeConfigError("required_test_profile_not_found")
+            object.__setattr__(
+                self, "required_test_profiles", tuple(sorted(required_profiles))
+            )
         if not isinstance(self.mcp_servers, tuple) or any(
             not isinstance(value, McpServerConfig) for value in self.mcp_servers
         ):
@@ -891,6 +1056,25 @@ class RuntimeConfig:
             self.mcp_servers
         ):
             raise RuntimeConfigError("duplicate_mcp_server")
+        if not isinstance(self.user_trust_mounts, tuple):
+            raise RuntimeConfigError("invalid_user_trust_mounts")
+        if len(self.user_trust_mounts) > 1024:
+            raise RuntimeConfigError("invalid_user_trust_mounts")
+        seen_mounts: set[str] = set()
+        for mount in self.user_trust_mounts:
+            if (
+                not isinstance(mount, str)
+                or not mount
+                or len(mount) > 4096
+                or any(ord(char) < 32 or ord(char) == 127 for char in mount)
+                or mount in seen_mounts
+            ):
+                raise RuntimeConfigError("invalid_user_trust_mounts")
+            seen_mounts.add(mount)
+        if self.workspace_write is not None and not isinstance(
+            self.workspace_write, WorkspaceWriteConfig
+        ):
+            raise RuntimeConfigError("invalid_workspace_write_config")
         if not isinstance(self.config_schema_version, int) or isinstance(
             self.config_schema_version, bool
         ):
@@ -938,6 +1122,12 @@ class RuntimeConfig:
             or not 1 <= self.max_tool_calls <= 1_024
         ):
             raise RuntimeConfigError("invalid_max_tool_calls")
+        if self.max_in_flight_turns is not None and (
+            not isinstance(self.max_in_flight_turns, int)
+            or isinstance(self.max_in_flight_turns, bool)
+            or not 1 <= self.max_in_flight_turns <= 1_024
+        ):
+            raise RuntimeConfigError("invalid_max_in_flight_turns")
         if (
             not isinstance(self.history_max_turns, int)
             or isinstance(self.history_max_turns, bool)
@@ -985,6 +1175,17 @@ class RuntimeConfig:
             f"provider={self.provider!r}, sandbox={self.sandbox!r}, "
             f"test_profile_count={len(self.test_profiles)})"
         )
+
+    def with_mode(self, mode: WorkspaceMode | None) -> "RuntimeConfig":
+        """Return a validated copy with another workspace mode (CLI override).
+
+        The selection itself stays in this module; callers never construct a
+        partial config or bypass ``__post_init__`` validation.
+        """
+        if mode is not None and not isinstance(mode, WorkspaceMode):
+            raise RuntimeConfigError("invalid_workspace_mode")
+        return replace(self, workspace_mode=mode)
+
 
 
 DEFAULT_SYSTEM_PROMPT = """You are KoawaAgent V2, a local durable coding agent.
@@ -1058,6 +1259,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         "lease_seconds",
         "model_rounds",
         "max_tool_calls",
+        "max_in_flight_turns",
         "verification_max_test_runs",
         "history_max_turns",
         "history_max_chars",
@@ -1068,6 +1270,9 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         "memory",
         "canary_key_env",
         "config_schema_version",
+        "workspace_mode",
+        "user_trust_mounts",
+        "workspace_write",
     }
     unknown = set(document) - allowed
     if unknown:
@@ -1105,14 +1310,46 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
     repo = _absolute_path(document.get("repo"), base, "repo")
     db = _absolute_path(document.get("db"), base, "db")
     provider = _parse_provider(document.get("provider"), strict_options=strict_v3)
-    sandbox = _parse_sandbox(document.get("sandbox"))
-    test_profiles = _parse_test_profiles(document.get("test_profiles"))
+    # 缺失 = 未配置（None）；显式 null 不是“缺省”的同义词，按非法值拒绝。
+    workspace_mode = (
+        _parse_workspace_mode(document["workspace_mode"])
+        if "workspace_mode" in document
+        else None
+    )
+    read_only = workspace_mode is WorkspaceMode.READ_ONLY
+    # read_only 档位不运行测试、不需要沙箱：两节可整体省略；其它档位保持
+    # 基线要求（sandbox 必须是对象，test_profiles 必须非空）。
+    sandbox = (
+        # read_only never runs project code or tests; a host runner with no
+        # image is the only valid minimal sandbox shape (Docker requires an
+        # immutable image id).  It is never used by the read_only plane.
+        SandboxConfig(runner=SandboxRunner.HOST)
+        if read_only
+        and (
+            "sandbox" not in document
+            or document.get("sandbox") == {}
+        )
+        else _parse_sandbox(document.get("sandbox"))
+    )
+    test_profiles = _parse_test_profiles(
+        document.get("test_profiles"), allow_empty=read_only
+    )
     required_test_profiles = (
-        _parse_required_test_profiles(document["required_test_profiles"])
+        _parse_required_test_profiles(
+            document["required_test_profiles"], allow_empty=read_only
+        )
         if "required_test_profiles" in document
         else None
     )
     policy = _parse_policy(document.get("policy"))
+    user_trust_mounts = _parse_user_trust_mounts(
+        document.get("user_trust_mounts", [])
+    )
+    workspace_write = (
+        _parse_workspace_write(document["workspace_write"], base)
+        if "workspace_write" in document
+        else None
+    )
     mcp_servers = _parse_mcp_servers(
         document.get("mcp_servers", []), base, strict=strict_v3,
     )
@@ -1133,6 +1370,13 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
     lease_seconds = document.get("lease_seconds", 30)
     model_rounds = document.get("model_rounds", 32)
     max_tool_calls = document.get("max_tool_calls", 128)
+    max_in_flight_turns = document.get("max_in_flight_turns")
+    if max_in_flight_turns is not None and (
+        not isinstance(max_in_flight_turns, int)
+        or isinstance(max_in_flight_turns, bool)
+        or not 1 <= max_in_flight_turns <= 1_024
+    ):
+        raise RuntimeConfigError("invalid_max_in_flight_turns")
     raw_verification_runs = document.get("verification_max_test_runs")
     if raw_verification_runs is not None and (
         not isinstance(raw_verification_runs, int)
@@ -1170,6 +1414,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         lease_seconds=lease_seconds,
         model_rounds=model_rounds,
         max_tool_calls=max_tool_calls,
+        max_in_flight_turns=max_in_flight_turns,
         verification_max_test_runs=raw_verification_runs,
         history_max_turns=history_max_turns,
         history_max_chars=history_max_chars,
@@ -1180,6 +1425,9 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         canary_key_env=canary_key_env,
         durable_limits=durable_limits,
         config_schema_version=schema_version,
+        workspace_mode=workspace_mode,
+        user_trust_mounts=user_trust_mounts,
+        workspace_write=workspace_write,
     )
 
 
@@ -1192,6 +1440,220 @@ def _config_json_error(exc: DurableJsonError) -> RuntimeConfigError:
     if exc.code in ("invalid_json", "invalid_utf8", "invalid_value_type"):
         return RuntimeConfigError("config_file_invalid")
     return RuntimeConfigError("config_json_limit_exceeded")
+
+
+def _parse_workspace_mode(value: Any) -> WorkspaceMode:
+    """配置边界的工作区模式解析：只接受四个精确字符串。
+
+    调用方负责区分“缺失”（保持现状）。这里显式拒绝 ``null``、布尔、数字、
+    容器、未知字符串与大小写变体，错误码固定且不含值本身。
+    """
+    if not isinstance(value, str):
+        raise RuntimeConfigError("invalid_workspace_mode")
+    try:
+        return WorkspaceMode(value)
+    except ValueError:
+        raise RuntimeConfigError("invalid_workspace_mode") from None
+
+
+def _parse_user_trust_mounts(value: Any) -> tuple[str, ...]:
+    """user_trust 的显式挂载声明：只做字面校验，解析期不 resolve 路径。"""
+    if not isinstance(value, list):
+        raise RuntimeConfigError("invalid_user_trust_mounts")
+    if len(value) > 1024:
+        raise RuntimeConfigError("invalid_user_trust_mounts")
+    seen: set[str] = set()
+    mounts: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in item)
+            or item in seen
+        ):
+            raise RuntimeConfigError("invalid_user_trust_mounts")
+        seen.add(item)
+        mounts.append(item)
+    return tuple(mounts)
+
+
+def _parse_workspace_write(value: Any, base: Path) -> WorkspaceWriteConfig:
+    """workspace_write 声明块：null、别名、重复项与未知字段稳定拒绝。"""
+    if not isinstance(value, dict):
+        raise RuntimeConfigError("invalid_workspace_write_config")
+    allowed = {
+        "write_paths",
+        "snapshot_paths",
+        "test_environment",
+        "network_allowlist",
+        "egress_proxy_available",
+        "tools",
+        "remote_operations",
+        "outbound_data",
+        "managed_root",
+        "task_id",
+    }
+    if set(value) - allowed:
+        raise RuntimeConfigError("invalid_workspace_write_unknown_field")
+    _null_codes = {
+        "write_paths": "invalid_workspace_write_paths",
+        "snapshot_paths": "invalid_workspace_write_paths",
+        "test_environment": "invalid_workspace_write_test_environment",
+        "network_allowlist": "invalid_workspace_write_network_allowlist",
+        "egress_proxy_available": "invalid_workspace_write_egress_proxy",
+        "tools": "invalid_workspace_write_tools",
+        "remote_operations": "invalid_workspace_write_remote_operations",
+        "outbound_data": "invalid_workspace_write_outbound_data",
+        "managed_root": "invalid_workspace_write_managed_root",
+        "task_id": "invalid_workspace_write_task_id",
+    }
+    for name, code in _null_codes.items():
+        if name in value and value[name] is None:
+            raise RuntimeConfigError(code)
+
+    def _list(name: str, code: str) -> tuple[Any, ...]:
+        raw = value.get(name, [])
+        if not isinstance(raw, list):
+            raise RuntimeConfigError(code)
+        return tuple(raw)
+
+    raw_environment = value.get("test_environment", {})
+    if not isinstance(raw_environment, dict):
+        raise RuntimeConfigError("invalid_workspace_write_test_environment")
+    raw_managed_root = value.get("managed_root")
+    managed_root: Path | None = None
+    if raw_managed_root is not None:
+        if not isinstance(raw_managed_root, str) or not raw_managed_root.strip():
+            raise RuntimeConfigError("invalid_workspace_write_managed_root")
+        managed_path = Path(
+            os.path.expandvars(raw_managed_root)
+        ).expanduser()
+        if not managed_path.is_absolute():
+            managed_path = base / managed_path
+        managed_root = managed_path.resolve()
+    task_id = value.get("task_id")
+    if task_id is not None and (
+        not isinstance(task_id, str)
+        or not TASK_ID_PATTERN.fullmatch(task_id)
+    ):
+        raise RuntimeConfigError("invalid_workspace_write_task_id")
+    return WorkspaceWriteConfig(
+        write_paths=_list("write_paths", "invalid_workspace_write_paths"),
+        snapshot_paths=_list(
+            "snapshot_paths", "invalid_workspace_write_paths"
+        ),
+        test_environment=tuple(sorted(raw_environment.items())),
+        network_allowlist=_list(
+            "network_allowlist", "invalid_workspace_write_network_allowlist"
+        ),
+        egress_proxy_available=value.get("egress_proxy_available", False),
+        tools=_list("tools", "invalid_workspace_write_tools"),
+        remote_operations=_list(
+            "remote_operations", "invalid_workspace_write_remote_operations"
+        ),
+        outbound_data=_list(
+            "outbound_data", "invalid_workspace_write_outbound_data"
+        ),
+        managed_root=managed_root,
+        task_id=task_id,
+    )
+
+
+def _workspace_write_texts(
+    value: object, code: str, *, limit: int = 4096
+) -> tuple[str, ...]:
+    if not isinstance(value, tuple):
+        raise RuntimeConfigError(code)
+    if len(value) > 1024:
+        raise RuntimeConfigError(code)
+    seen: set[str] = set()
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > limit
+            or any(ord(char) < 32 or ord(char) == 127 for char in item)
+            or item in seen
+        ):
+            raise RuntimeConfigError(code)
+        seen.add(item)
+    return value
+
+
+def _workspace_write_environment(
+    value: object,
+) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, tuple):
+        raise RuntimeConfigError("invalid_workspace_write_test_environment")
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise RuntimeConfigError("invalid_workspace_write_test_environment")
+        name, text = item
+        if (
+            not isinstance(name, str)
+            or not _WORKSPACE_WRITE_ENV.fullmatch(name)
+            or not isinstance(text, str)
+            or len(text) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in text)
+            or name in seen
+        ):
+            raise RuntimeConfigError("invalid_workspace_write_test_environment")
+        seen.add(name)
+    return tuple(sorted(value))
+
+
+def _workspace_write_network(value: object) -> tuple[str, ...]:
+    code = "invalid_workspace_write_network_allowlist"
+    items = _workspace_write_texts(value, code)
+    for item in items:
+        try:
+            origin_from_url(item)
+        except (PolicyError, TypeError, ValueError):
+            raise RuntimeConfigError(code) from None
+    return items
+
+
+def _workspace_write_tools(value: object) -> tuple[str, ...]:
+    code = "invalid_workspace_write_tools"
+    items = _workspace_write_texts(value, code, limit=256)
+    for item in items:
+        if not TOOL_NAME_PATTERN.fullmatch(item):
+            raise RuntimeConfigError(code)
+    return items
+
+
+def _workspace_write_remote_operations(
+    value: object,
+) -> tuple[tuple[str, str], ...]:
+    code = "invalid_workspace_write_remote_operations"
+    if not isinstance(value, tuple):
+        raise RuntimeConfigError(code)
+    seen: set[tuple[str, str]] = set()
+    for item in value:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise RuntimeConfigError(code)
+        resource, action = item
+        if (
+            not isinstance(resource, str)
+            or not isinstance(action, str)
+            or not REMOTE_PART_PATTERN.fullmatch(resource)
+            or not REMOTE_PART_PATTERN.fullmatch(action)
+            or item in seen
+        ):
+            raise RuntimeConfigError(code)
+        seen.add(item)
+    return value
+
+
+def _workspace_write_outbound_data(value: object) -> tuple[str, ...]:
+    code = "invalid_workspace_write_outbound_data"
+    items = _workspace_write_texts(value, code, limit=128)
+    for item in items:
+        if not DATA_CATEGORY_PATTERN.fullmatch(item):
+            raise RuntimeConfigError(code)
+    return items
 
 
 def _credential_shape(value: str) -> bool:
@@ -1247,6 +1709,15 @@ def _reject_secret_config_literals(document: Mapping[str, Any]) -> None:
                         raise RuntimeConfigError("config_secret_in_generic_field")
                     if isinstance(value, str) and _credential_shape(value):
                         raise RuntimeConfigError("config_secret_in_generic_field")
+    workspace_write = document.get("workspace_write")
+    if isinstance(workspace_write, dict):
+        environment = workspace_write.get("test_environment")
+        if isinstance(environment, dict):
+            for name, value in environment.items():
+                if isinstance(name, str) and _SENSITIVE_KEY.search(name):
+                    raise RuntimeConfigError("config_secret_in_generic_field")
+                if isinstance(value, str) and _credential_shape(value):
+                    raise RuntimeConfigError("config_secret_in_generic_field")
 
 
 def _validate_provider_options(
@@ -1419,8 +1890,12 @@ def _parse_sandbox(value: Any) -> SandboxConfig:
         raise RuntimeConfigError("invalid_sandbox_config") from None
 
 
-def _parse_test_profiles(value: Any) -> tuple[TestProfileConfig, ...]:
-    if not isinstance(value, list) or not value:
+def _parse_test_profiles(
+    value: Any, *, allow_empty: bool = False
+) -> tuple[TestProfileConfig, ...]:
+    if value is None and allow_empty:
+        return ()
+    if not isinstance(value, list) or (not value and not allow_empty):
         raise RuntimeConfigError("invalid_test_profiles")
     profiles: list[TestProfileConfig] = []
     for item in value:
@@ -1485,7 +1960,11 @@ def _parse_test_profiles(value: Any) -> tuple[TestProfileConfig, ...]:
     return tuple(profiles)
 
 
-def _parse_required_test_profiles(value: Any) -> tuple[str, ...]:
+def _parse_required_test_profiles(
+    value: Any, *, allow_empty: bool = False
+) -> tuple[str, ...]:
+    if isinstance(value, list) and not value and allow_empty:
+        return ()
     if not isinstance(value, list) or not value or len(value) > 64:
         raise RuntimeConfigError("invalid_required_test_profiles")
     if any(
@@ -1541,6 +2020,7 @@ def _parse_mcp_servers(
             "code_artifacts",
             "container_working_directory",
             "tool_allowlist",
+            "user_trust_authorizations",
         }
         _reject_unknown(item, allowed, "invalid_mcp_server")
         # §8.3: v3 JSON must declare an explicit execution_profile for every
@@ -1576,6 +2056,9 @@ def _parse_mcp_servers(
             )
             code_artifacts = _mcp_code_artifacts(item.get("code_artifacts"))
             resource_limits = _mcp_resource_limits(item.get("resource_limits"))
+            user_trust_authorizations = _mcp_user_trust_authorizations(
+                item.get("user_trust_authorizations")
+            )
             legacy_timeout = item.get("request_timeout_seconds")
             deprecation = legacy_timeout is not None
             tool_call_timeout = item.get(
@@ -1635,6 +2118,7 @@ def _parse_mcp_servers(
                         if item.get("tool_allowlist") is None
                         else tuple(item.get("tool_allowlist"))
                     ),
+                    user_trust_authorizations=user_trust_authorizations,
                 )
             )
         except RuntimeConfigError:
@@ -1679,6 +2163,49 @@ def _mcp_resource_limits(value: Any) -> McpResourceLimits | None:
         raise
     except (TypeError, ValueError):
         raise RuntimeConfigError("invalid_mcp_resource_limits") from None
+
+
+def _mcp_user_trust_authorizations(
+    value: Any,
+) -> McpUserTrustAuthorization | None:
+    """单个 MCP 服务的 user_trust 三维授权；缺失/None = 未声明。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise RuntimeConfigError("invalid_mcp_server")
+    allowed = {"destinations", "operations", "data_kinds"}
+    if set(value) - allowed:
+        raise RuntimeConfigError("invalid_mcp_server")
+
+    def _texts(name: str) -> tuple[str, ...]:
+        raw = value.get(name, [])
+        if not isinstance(raw, list) or len(raw) > 1024:
+            raise RuntimeConfigError("invalid_mcp_server")
+        seen: set[str] = set()
+        items: list[str] = []
+        for entry in raw:
+            if (
+                not isinstance(entry, str)
+                or not entry
+                or len(entry) > 4096
+                or any(ord(char) < 32 or ord(char) == 127 for char in entry)
+                or entry in seen
+            ):
+                raise RuntimeConfigError("invalid_mcp_server")
+            seen.add(entry)
+            items.append(entry)
+        return tuple(items)
+
+    try:
+        return McpUserTrustAuthorization(
+            destinations=_texts("destinations"),
+            operations=_texts("operations"),
+            data_kinds=_texts("data_kinds"),
+        )
+    except RuntimeConfigError:
+        raise
+    except (TypeError, ValueError):
+        raise RuntimeConfigError("invalid_mcp_server") from None
 
 
 def _mcp_code_artifacts(value: Any) -> tuple[McpCodeArtifact, ...]:

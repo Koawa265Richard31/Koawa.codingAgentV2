@@ -49,9 +49,9 @@ from .protocol import (
     SandboxCommandProfile,
     SandboxError,
     SandboxLimits,
-    canonical_sha256,
     validate_immutable_image_id,
 )
+from ..workspace.identity import canonical_digest, host_identity_document
 
 
 _ALLOCATION_CATEGORY = "sandbox-allocation"
@@ -593,13 +593,38 @@ def resolve_workspace_mount(
     except OSError:
         raise SandboxError("workspace_mount_scan_failed") from None
     info = root.stat()
-    identity = {
-        "schema_version": 1,
-        "canonical_path": os.path.normcase(str(root)),
-        "device": int(info.st_dev),
-        "inode": int(info.st_ino),
-    }
-    return root, canonical_sha256(identity)
+    # Schema v1 host identity: use the workspace-side single implementation so
+    # the mount digest is byte-identical to a candidate's
+    # ``host_identity_digest`` (asserted by tests/test_sandbox_worktree.py).
+    return root, canonical_digest(host_identity_document(str(root), info))
+
+
+def workspace_mount_argument(
+    root: str | os.PathLike[str],
+    *,
+    writable: bool = False,
+) -> str:
+    """Build the ``/workspace`` bind mount argument.
+
+    The default is the existing read-only mount.  ``writable=True`` is only
+    for a private candidate copy owned by the runtime; it removes the
+    ``,readonly`` suffix and changes nothing else about the container argv.
+    """
+
+    if not isinstance(writable, bool):
+        raise SandboxError("invalid_workspace_writable")
+    try:
+        source = os.fspath(root)
+    except TypeError:
+        raise SandboxError("invalid_workspace_mount_source") from None
+    if (
+        not isinstance(source, str)
+        or not source
+        or any(value in source for value in (",", "\r", "\n", "\x00"))
+    ):
+        raise SandboxError("unsafe_workspace_mount_path")
+    argument = f"type=bind,src={source},dst=/workspace"
+    return argument if writable else argument + ",readonly"
 
 
 @dataclass(frozen=True, slots=True)
@@ -677,14 +702,6 @@ def _require_container_id(value: str) -> str:
     return value
 
 
-def _is_within(value: Path, root: Path) -> bool:
-    try:
-        value.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
 SandboxFaultHook = Callable[[str, SandboxAllocation, str | None], None]
 
 
@@ -738,10 +755,15 @@ class ContainerReaper:
         self,
         allocation_store: SandboxAllocationStore,
         docker_executable: str | os.PathLike[str] = "docker",
+        *,
+        workspace_writable: bool = False,
     ) -> None:
         if not isinstance(allocation_store, SandboxAllocationStore):
             raise TypeError("allocation_store must be SandboxAllocationStore")
+        if not isinstance(workspace_writable, bool):
+            raise SandboxError("invalid_workspace_writable")
         self._store = allocation_store
+        self._workspace_writable = workspace_writable
         self._docker = _resolve_executable(os.fspath(docker_executable))
 
     def reap(
@@ -928,7 +950,12 @@ class ContainerReaper:
             and record.container_id != container_id
         ):
             return None, container_id, None, None
-        if not _container_matches_allocation(inspected, record):
+        if not _container_matches_allocation(
+            inspected,
+            record,
+            workspace_writable=self._workspace_writable,
+            allow_readonly=self._workspace_writable,
+        ):
             return None, container_id, None, None
         try:
             if record.state is AllocationState.RELEASED:
@@ -1001,7 +1028,10 @@ class DockerCommandRunner:
         docker_executable: str | os.PathLike[str] = "docker",
         limits: SandboxLimits | None = None,
         fault_hook: SandboxFaultHook | None = None,
+        workspace_writable: bool = False,
     ) -> None:
+        if not isinstance(workspace_writable, bool):
+            raise SandboxError("invalid_workspace_writable")
         validate_immutable_image_id(image_id)
         resolved_limits = limits or SandboxLimits()
         if not isinstance(resolved_limits, SandboxLimits):
@@ -1035,7 +1065,12 @@ class DockerCommandRunner:
         self._docker = executable
         self._limits = resolved_limits
         self._fault_hook = fault_hook
-        self._reaper = ContainerReaper(self._store, executable)
+        self._workspace_writable = workspace_writable
+        self._reaper = ContainerReaper(
+            self._store,
+            executable,
+            workspace_writable=workspace_writable,
+        )
 
     def release_rule(self, profile_id: str):
         """R3: this profile's receipt release contract, if configured."""
@@ -1217,6 +1252,7 @@ class DockerCommandRunner:
             allocation,
             profile,
             self._limits,
+            workspace_writable=self._workspace_writable,
         ):
             current = self._store.finish(
                 allocation,
@@ -1451,12 +1487,14 @@ class DockerCommandRunner:
             ),
             "--mount",
             (
-                f"type=bind,src={self._root},dst=/workspace,readonly"
+                workspace_mount_argument(
+                    self._root,
+                    writable=self._workspace_writable,
+                )
                 if workspace is None
-                else (
-                    "type=bind,src={},dst=/workspace,readonly".format(
-                        getattr(workspace, "candidate_dir")
-                    )
+                else workspace_mount_argument(
+                    getattr(workspace, "candidate_dir"),
+                    writable=False,
                 )
             ),
             "--workdir",
@@ -1671,6 +1709,9 @@ def _inspect_container_reference(
 def _container_matches_allocation(
     inspected: Mapping[str, Any],
     allocation: SandboxAllocation,
+    *,
+    workspace_writable: bool = False,
+    allow_readonly: bool = False,
 ) -> bool:
     config = inspected.get("Config")
     if not isinstance(config, Mapping):
@@ -1692,7 +1733,12 @@ def _container_matches_allocation(
         and value.get("Type") == "bind"
         and value.get("Destination") == "/workspace"
     ]
-    if len(bind_mounts) != 1 or bool(bind_mounts[0].get("RW")):
+    if len(bind_mounts) != 1:
+        return False
+    writable_mount = bool(bind_mounts[0].get("RW"))
+    if writable_mount != workspace_writable and not (
+        allow_readonly and not writable_mount
+    ):
         return False
     try:
         _, digest = resolve_workspace_mount(
@@ -1709,10 +1755,13 @@ def _container_security_matches(
     allocation: SandboxAllocation,
     profile: SandboxCommandProfile,
     limits: SandboxLimits,
+    *,
+    workspace_writable: bool = False,
 ) -> bool:
     if inspected is None or not _container_matches_allocation(
         inspected,
         allocation,
+        workspace_writable=workspace_writable,
     ):
         return False
     config = inspected.get("Config")

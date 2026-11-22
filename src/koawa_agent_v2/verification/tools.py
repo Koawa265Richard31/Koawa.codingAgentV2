@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from uuid import UUID
 
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
@@ -85,6 +86,8 @@ class _VerificationTools:
         verification: VerificationLedger,
         limits: D5ToolLimits,
         release_contracts=None,
+        workspace_scope: Mapping[str, str] | None = None,
+        delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._runner = runner
         self._git = git
@@ -94,6 +97,8 @@ class _VerificationTools:
         # runners without the accessor (non-contract test doubles) keep the
         # legacy safe-diagnostic receipt shape.
         self._release_contracts = release_contracts
+        self._workspace_scope = workspace_scope
+        self._delivery_status = delivery_status
         # Withheld-retest gate state: (run_id, profile_id) -> generation at
         # which the last receipt was WITHHELD.  A re-test at the same
         # generation (no code change since) is probe retesting and is
@@ -215,7 +220,26 @@ class _VerificationTools:
     ) -> ToolExecutionResult:
         del arguments
         try:
-            return ToolExecutionResult(self._verification.finalize(context.run_id))
+            scope = self._workspace_scope
+            workspace = None if scope is None else {
+                **scope,
+                "host_writeback_performed": False,
+                "host_delivery_status": (
+                    "applied_directly" if scope["write_target"] == "host_workspace"
+                    else "not_applied"
+                ),
+            }
+            if workspace is not None and self._delivery_status is not None:
+                delivery = self._delivery_status()
+                if delivery is not None:
+                    workspace["delivery"] = delivery
+                    if delivery["current_candidate_matches"] is True:
+                        workspace["host_delivery_status"] = delivery["writeback_status"]
+                    elif delivery["current_candidate_matches"] is None:
+                        workspace["host_delivery_status"] = "unknown"
+            return ToolExecutionResult(self._verification.finalize(
+                context.run_id, workspace=workspace,
+            ))
         except VerificationError as error:
             return tool_error_result(
                 error.code,
@@ -393,6 +417,12 @@ def build_verified_coding_tool_registry(
     plan_board: PlanBoard | None = None,
     post_build_registrars: Sequence = (),
     protected_patterns: tuple[str, ...] = (),
+    read_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    list_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    search_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    write_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    workspace_scope: Mapping[str, str] | None = None,
+    delivery_status: Callable[[], dict[str, Any] | None] | None = None,
 ) -> CodingToolRegistry:
     """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。"""
     repository_limits = repository_limits or RepositoryToolLimits()
@@ -430,7 +460,14 @@ def build_verified_coding_tool_registry(
             limits=verification_limits,
         )
         registry = CodingToolRegistry(resolver, verification, git)
-        register_repository_tools(registry, resolver, limits=repository_limits)
+        register_repository_tools(
+            registry,
+            resolver,
+            limits=repository_limits,
+            read_gate=read_gate,
+            list_gate=list_gate,
+            search_gate=search_gate,
+        )
         register_patch_tool(
             registry,
             workspace_root,
@@ -440,6 +477,8 @@ def build_verified_coding_tool_registry(
             protected_paths=git.protected_paths,
             protected_patterns=protected_patterns,
             observer=verification.record_patch,
+            path_gate=write_gate,
+            workspace_scope=workspace_scope,
         )
         _register_verification_tools(
             registry,
@@ -448,6 +487,8 @@ def build_verified_coding_tool_registry(
             verification,
             tool_limits,
             release_contracts=getattr(runner, "release_contract", None),
+            workspace_scope=workspace_scope,
+            delivery_status=delivery_status,
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
@@ -470,9 +511,14 @@ def _register_verification_tools(
     verification: VerificationLedger,
     limits: D5ToolLimits,
     release_contracts=None,
+    workspace_scope: Mapping[str, str] | None = None,
+    delivery_status: Callable[[], dict[str, Any] | None] | None = None,
 ) -> None:
     tools = _VerificationTools(
-        runner, git, verification, limits, release_contracts=release_contracts,
+        runner, git, verification, limits,
+        release_contracts=release_contracts,
+        workspace_scope=workspace_scope,
+        delivery_status=delivery_status,
     )
     empty_schema = {
         "type": "object",

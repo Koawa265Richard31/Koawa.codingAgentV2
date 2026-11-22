@@ -11,6 +11,11 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from ..approval_decision import (
+    ApprovalDecision,
+    ApprovalSubjectKind,
+    thaw_json,
+)
 from ..control.event_store import (
     EventMetadata, EventStore, EventStoreError, NewEvent, StreamId,
     StreamPrecondition, StreamWrite, WrongExpectedVersion,
@@ -77,6 +82,64 @@ class ApprovalRecord:
         )
 
 
+class SubjectApprovalStatus(StrEnum):
+    """Lifecycle of a non-Turn approval (expansion / delivery request)."""
+
+    PENDING = "pending"
+    GRANTED = "granted"
+    DENIED = "denied"
+    APPLIED = "applied"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    FAILED = "failed"
+    STALE = "stale"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SubjectApprovalRecord:
+    """Durable typed-subject approval record (no Turn / execution identity).
+
+    The same stream stores the request, the operator decision and the
+    post-decision outcome, so delivery and expansion callers never need a
+    second persistent state machine.  ``request`` is the exact JSON-safe
+    request document the decision is bound to.
+    """
+
+    kind: ApprovalSubjectKind
+    subject_id: UUID
+    request_id: UUID
+    request: Mapping[str, Any]
+    status: SubjectApprovalStatus
+    version: int
+    expires_at: datetime
+    approver_principal_id: str | None = None
+    outcome: Mapping[str, Any] | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"SubjectApprovalRecord(kind={self.kind.value!r}, "
+            f"request_id={self.request_id}, status={self.status.value!r}, "
+            f"version={self.version})"
+        )
+
+    def decision(self) -> ApprovalDecision:
+        """Return the settled decision; only granted/denied records qualify."""
+
+        if self.status is SubjectApprovalStatus.GRANTED:
+            granted = True
+        elif self.status is SubjectApprovalStatus.DENIED:
+            granted = False
+        else:
+            raise ApprovalError("approval_not_decided")
+        return ApprovalDecision(
+            self.kind,
+            self.subject_id,
+            self.request_id,
+            self.version,
+            granted,
+            self.request,
+        )
+
+
 class ApprovalService:
     """Coordinates approval, durable budget and D7 ledger streams."""
 
@@ -126,6 +189,279 @@ class ApprovalService:
             raise TypeError("subject_id must be UUID")
         events = self._read_all(_approval_stream(subject_id))
         return None if not events else _rebuild_approval(subject_id, events)
+
+    # ------------------------------------------------- typed subject approvals
+
+    def load_subject(self, request_id: UUID) -> SubjectApprovalRecord | None:
+        """Load one typed-subject approval by its stable ``request_id``."""
+
+        if not isinstance(request_id, UUID):
+            raise TypeError("request_id must be UUID")
+        events = self._read_all(_subject_approval_stream(request_id))
+        return None if not events else _rebuild_subject(request_id, events)
+
+    def request_subject(
+        self,
+        *,
+        kind: ApprovalSubjectKind,
+        subject_id: UUID,
+        request_id: UUID,
+        request: Mapping[str, Any],
+        expected_version: int = -1,
+        ttl_seconds: int | None = None,
+        now: datetime | None = None,
+    ) -> SubjectApprovalRecord:
+        """Persist one typed-subject approval request (idempotent by identity).
+
+        ``expected_version`` is the exact approval-stream head the caller
+        observed (``-1`` for a new request).  Re-requesting the same kind,
+        subject and request document returns the existing record whatever its
+        status: a terminal decision is never revived or overwritten.
+        """
+
+        kind = _subject_kind(kind)
+        if not isinstance(subject_id, UUID):
+            raise TypeError("subject_id must be UUID")
+        if not isinstance(request_id, UUID):
+            raise TypeError("request_id must be UUID")
+        document = _subject_document(request)
+        if (
+            not isinstance(expected_version, int)
+            or isinstance(expected_version, bool)
+            or expected_version < -1
+        ):
+            raise ValueError("expected_version must be an integer >= -1")
+        if ttl_seconds is not None and (
+            not isinstance(ttl_seconds, int)
+            or isinstance(ttl_seconds, bool)
+            or not 1 <= ttl_seconds <= 86_400
+        ):
+            raise ValueError("ttl_seconds must be in 1..86400")
+        current = self.load_subject(request_id)
+        if current is not None:
+            if (
+                current.kind is kind
+                and current.subject_id == subject_id
+                and _json(current.request) == _json(document)
+            ):
+                return current
+            raise ApprovalError("approval_request_conflict")
+        observed_at = self._observed_at(now)
+        ttl = self._approval_ttl if ttl_seconds is None else timedelta(
+            seconds=ttl_seconds
+        )
+        expires_at = observed_at + ttl
+        command_id = uuid5(
+            NAMESPACE_URL,
+            f"koawa-d9:subject-request:{request_id}:{expected_version + 1}",
+        )
+        fingerprint = _fingerprint({
+            "action": "request_subject_approval",
+            "kind": kind.value,
+            "subject_id": str(subject_id),
+            "request_id": str(request_id),
+            "approval_version": expected_version,
+            "request": document,
+        })
+        event = _event(
+            command_id, "subject-approval-requested",
+            "approval.subject-requested.v1",
+            {
+                "schema_version": 1,
+                "request_id": str(request_id),
+                "subject_id": str(subject_id),
+                "kind": kind.value,
+                "request": document,
+                "expires_at": expires_at.isoformat(),
+            },
+            None, None, observed_at,
+        )
+        try:
+            self.event_store.append_batch(
+                (StreamWrite(
+                    _subject_approval_stream(request_id),
+                    expected_version, (event,),
+                ),),
+                idempotency_key=command_id,
+                request_fingerprint=fingerprint,
+            )
+        except WrongExpectedVersion:
+            raced = self.load_subject(request_id)
+            if (
+                raced is not None
+                and raced.kind is kind
+                and raced.subject_id == subject_id
+                and _json(raced.request) == _json(document)
+            ):
+                return raced
+            raise ApprovalError("approval_request_conflict") from None
+        created = self.load_subject(request_id)
+        if created is None:
+            raise ApprovalError("approval_request_missing")
+        return created
+
+    def resolve_subject(
+        self,
+        request_id: UUID,
+        approved: bool,
+        *,
+        expected_version: int,
+        approver_principal_id: str,
+        command_id: UUID | None = None,
+        now: datetime | None = None,
+    ) -> SubjectApprovalRecord:
+        """Persist the operator decision for one exact pending subject."""
+
+        if not isinstance(request_id, UUID):
+            raise TypeError("request_id must be UUID")
+        if type(approved) is not bool:
+            raise TypeError("approved must be bool")
+        _version(expected_version)
+        _text(approver_principal_id, "approver_principal_id", 128)
+        current = self.load_subject(request_id)
+        if current is None:
+            raise ApprovalError("approval_request_missing")
+        if current.version != expected_version:
+            raise ApprovalError("approval_version_stale")
+        if current.status is not SubjectApprovalStatus.PENDING:
+            raise ApprovalError("approval_already_resolved")
+        observed_at = self._observed_at(now)
+        expired = observed_at >= current.expires_at
+        if expired:
+            decision = "expired"
+            event_type = "approval.subject-expired.v1"
+        elif approved:
+            decision = "granted"
+            event_type = "approval.subject-granted.v1"
+        else:
+            decision = "denied"
+            event_type = "approval.subject-denied.v1"
+        resolved_command = command_id or uuid5(
+            NAMESPACE_URL,
+            f"koawa-d9:subject-resolve:{request_id}:{decision}:"
+            f"{approver_principal_id}",
+        )
+        fingerprint = _fingerprint({
+            "action": "resolve_subject_approval",
+            "request_id": str(request_id),
+            "subject_id": str(current.subject_id),
+            "kind": current.kind.value,
+            "approval_version": expected_version,
+            "decision": decision,
+            "approver_principal_id": approver_principal_id,
+        })
+        event = _event(
+            resolved_command, "subject-approval-decision", event_type,
+            {
+                "request_id": str(request_id),
+                "subject_id": str(current.subject_id),
+                "kind": current.kind.value,
+                "decision": decision,
+                "approver_principal_id": approver_principal_id,
+                "reason": decision,
+            },
+            None, None, observed_at,
+        )
+        self.event_store.append_batch(
+            (StreamWrite(
+                _subject_approval_stream(request_id),
+                current.version, (event,),
+            ),),
+            idempotency_key=resolved_command,
+            request_fingerprint=fingerprint,
+        )
+        updated = self.load_subject(request_id)
+        if updated is None:
+            raise ApprovalError("approval_resolution_missing")
+        return updated
+
+    def record_subject_outcome(
+        self,
+        request_id: UUID,
+        *,
+        expected_version: int,
+        status: str,
+        outcome: Mapping[str, Any],
+        now: datetime | None = None,
+    ) -> SubjectApprovalRecord:
+        """Persist the post-decision outcome (applied / unknown / failed)."""
+
+        if not isinstance(request_id, UUID):
+            raise TypeError("request_id must be UUID")
+        _version(expected_version)
+        target = _subject_outcome_status(status)
+        document = _subject_document(outcome)
+        current = self.load_subject(request_id)
+        if current is None:
+            raise ApprovalError("approval_request_missing")
+        if current.version != expected_version:
+            raise ApprovalError("approval_version_stale")
+        if current.status is not SubjectApprovalStatus.GRANTED:
+            raise ApprovalError("approval_already_resolved")
+        observed_at = self._observed_at(now)
+        command_id = uuid5(
+            NAMESPACE_URL,
+            f"koawa-d9:subject-outcome:{request_id}:{target.value}:"
+            f"{expected_version}",
+        )
+        fingerprint = _fingerprint({
+            "action": "record_subject_outcome",
+            "request_id": str(request_id),
+            "approval_version": expected_version,
+            "status": target.value,
+            "outcome": document,
+        })
+        event = _event(
+            command_id, "subject-approval-outcome",
+            "approval.subject-outcome.v1",
+            {
+                "request_id": str(request_id),
+                "subject_id": str(current.subject_id),
+                "kind": current.kind.value,
+                "status": target.value,
+                "outcome": document,
+            },
+            None, None, observed_at,
+        )
+        self.event_store.append_batch(
+            (StreamWrite(
+                _subject_approval_stream(request_id),
+                current.version, (event,),
+            ),),
+            idempotency_key=command_id,
+            request_fingerprint=fingerprint,
+        )
+        updated = self.load_subject(request_id)
+        if updated is None:
+            raise ApprovalError("approval_outcome_missing")
+        return updated
+
+    def pending_subjects(self) -> tuple[SubjectApprovalRecord, ...]:
+        """Return every subject approval still awaiting an operator decision."""
+
+        request_ids: dict[UUID, None] = {}
+        cursor = 0
+        while True:
+            page = self.event_store.read_all(after_position=cursor, limit=500)
+            for event in page:
+                if event.event_type != "approval.subject-requested.v1":
+                    continue
+                try:
+                    request_ids[UUID(str(event.payload["request_id"]))] = None
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if len(page) < 500:
+                break
+            cursor = page[-1].global_position
+        records = []
+        for request_id in request_ids:
+            record = self.load_subject(request_id)
+            if (
+                record is not None
+                and record.status is SubjectApprovalStatus.PENDING
+            ):
+                records.append(record)
+        return tuple(sorted(records, key=lambda item: str(item.request_id)))
 
     def require_grant(
         self,
@@ -986,8 +1322,8 @@ def _event(
     slot: str,
     event_type: str,
     payload: Mapping[str, Any],
-    thread_id: UUID,
-    turn_id: UUID,
+    thread_id: UUID | None,
+    turn_id: UUID | None,
     occurred_at: datetime,
     *,
     run_id: UUID | None = None,
@@ -995,10 +1331,124 @@ def _event(
     return NewEvent(
         uuid5(command_id, "event:" + slot), event_type, 1, occurred_at, payload,
         EventMetadata(
-            command_id, turn_id, thread_id=thread_id, turn_id=turn_id,
-            run_id=run_id, actor="approval-service",
+            command_id,
+            turn_id if turn_id is not None else command_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            run_id=run_id,
+            actor="approval-service",
         ),
     )
+
+
+def _subject_approval_stream(request_id: UUID) -> StreamId:
+    return StreamId("subject-approval", request_id)
+
+
+def _subject_kind(value: object) -> ApprovalSubjectKind:
+    if isinstance(value, ApprovalSubjectKind):
+        return value
+    try:
+        return ApprovalSubjectKind(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ApprovalError("approval_subject_invalid") from None
+
+
+def _subject_document(value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ApprovalError("approval_request_invalid")
+    try:
+        return json.loads(_json(thaw_json(dict(value))))
+    except (TypeError, ValueError):
+        raise ApprovalError("approval_request_invalid") from None
+
+
+def _subject_outcome_status(value: object) -> SubjectApprovalStatus:
+    mapping = {
+        "applied": SubjectApprovalStatus.APPLIED,
+        "outcome_unknown": SubjectApprovalStatus.OUTCOME_UNKNOWN,
+        "failed": SubjectApprovalStatus.FAILED,
+        "stale": SubjectApprovalStatus.STALE,
+    }
+    status = mapping.get(value) if isinstance(value, str) else None
+    if status is None:
+        raise ApprovalError("approval_outcome_invalid")
+    return status
+
+
+def _rebuild_subject(
+    request_id: UUID, events: tuple,
+) -> SubjectApprovalRecord:
+    state: SubjectApprovalRecord | None = None
+    for event in events:
+        payload = event.payload
+        if event.event_type == "approval.subject-requested.v1":
+            if state is not None:
+                raise EventStoreError("invalid subject approval request order")
+            if str(payload.get("request_id")) != str(request_id):
+                raise EventStoreError("subject approval identity mismatch")
+            state = SubjectApprovalRecord(
+                _subject_kind(payload.get("kind")),
+                UUID(str(payload["subject_id"])),
+                request_id,
+                _subject_document(payload.get("request")),
+                SubjectApprovalStatus.PENDING,
+                event.stream_version,
+                datetime.fromisoformat(payload["expires_at"]),
+            )
+            continue
+        if state is None or event.stream_version != state.version + 1:
+            raise EventStoreError("invalid subject approval event order")
+        if (
+            str(payload.get("request_id")) != str(state.request_id)
+            or str(payload.get("subject_id")) != str(state.subject_id)
+        ):
+            raise EventStoreError("subject approval identity mismatch")
+        if event.event_type == "approval.subject-granted.v1":
+            if state.status is not SubjectApprovalStatus.PENDING:
+                raise EventStoreError("invalid subject grant transition")
+            state = _replace_subject(
+                state,
+                status=SubjectApprovalStatus.GRANTED,
+                version=event.stream_version,
+                approver_principal_id=payload.get("approver_principal_id"),
+            )
+        elif event.event_type in (
+            "approval.subject-denied.v1", "approval.subject-expired.v1",
+        ):
+            if state.status is not SubjectApprovalStatus.PENDING:
+                raise EventStoreError("invalid subject denial transition")
+            state = _replace_subject(
+                state,
+                status=SubjectApprovalStatus.DENIED,
+                version=event.stream_version,
+                approver_principal_id=payload.get("approver_principal_id"),
+            )
+        elif event.event_type == "approval.subject-outcome.v1":
+            if state.status is not SubjectApprovalStatus.GRANTED:
+                raise EventStoreError("invalid subject outcome transition")
+            state = _replace_subject(
+                state,
+                status=_subject_outcome_status(payload.get("status")),
+                version=event.stream_version,
+                outcome=_subject_document(payload.get("outcome")),
+            )
+        else:
+            raise EventStoreError("unknown subject approval event")
+    if state is None:
+        raise EventStoreError("empty subject approval stream")
+    return state
+
+
+def _replace_subject(
+    record: SubjectApprovalRecord, **changes: Any,
+) -> SubjectApprovalRecord:
+    values = {
+        name: getattr(record, name)
+        for name in record.__dataclass_fields__
+    }
+    values.update(changes)
+    return SubjectApprovalRecord(**values)
 
 
 def _now(value: datetime | None) -> datetime:
@@ -1030,7 +1480,14 @@ def _json(value: Mapping[str, Any]) -> str:
     )
 
 
+def _fingerprint(value: Mapping[str, Any]) -> str:
+    """Hash a subject-approval command document (payloads may carry a diff)."""
+
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
 __all__ = [
     "ApprovalDenied", "ApprovalError", "ApprovalRecord", "ApprovalService",
-    "ApprovalStatus", "ApprovalWaiting",
+    "ApprovalStatus", "ApprovalSubjectKind", "ApprovalWaiting",
+    "SubjectApprovalRecord", "SubjectApprovalStatus",
 ]

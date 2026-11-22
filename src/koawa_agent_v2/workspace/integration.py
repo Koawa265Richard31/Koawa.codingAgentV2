@@ -13,7 +13,8 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from .container import ContainerResult, ContainerRunner
-from ..agents.graph import AgentError
+from .descriptor_lock import lock_descriptor, unlock_descriptor
+from ..errors import AgentError
 from ..control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
 from .artifacts import (
     ArtifactPackageStore, ArtifactV2, apply_package,
@@ -23,6 +24,7 @@ from .effects import (
     WorkspaceEffectKind, WorkspaceEffectResultKind, WorkspaceEffectState,
     WorkspaceEffectStore, workspace_effect_id,
 )
+from .identity import canonical_digest
 from .subprocesses import run_bounded
 
 
@@ -298,7 +300,7 @@ class DurableArtifactIntegrator:
         descriptor = None
         try:
             descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
-            _lock_descriptor(descriptor)
+            lock_descriptor(descriptor)
         except (BlockingIOError, OSError):
             if descriptor is not None:
                 os.close(descriptor)
@@ -414,7 +416,7 @@ class DurableArtifactIntegrator:
                     command_id,
                 )
             if descriptor is not None:
-                _unlock_descriptor(descriptor)
+                unlock_descriptor(descriptor)
                 os.close(descriptor)
 
     def _acquire_delivery_lease(
@@ -768,8 +770,9 @@ def _sha(value: bytes) -> str:
 
 
 def _digest_doc(value: object) -> str:
-    return _sha(json.dumps(_plain_json(value), ensure_ascii=False, sort_keys=True,
-                           separators=(",", ":"), allow_nan=False).encode())
+    """规整文档后走共享 canonical JSON 摘要（与 identity 单点同口径）。"""
+
+    return canonical_digest(_plain_json(value))
 
 
 def _plain_json(value):
@@ -778,29 +781,3 @@ def _plain_json(value):
     if isinstance(value, (list, tuple)):
         return [_plain_json(item) for item in value]
     return value
-
-
-def _lock_descriptor(descriptor: int) -> None:
-    if os.name == "nt":
-        import msvcrt
-
-        if os.fstat(descriptor).st_size == 0:
-            os.write(descriptor, b"\0")
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_descriptor(descriptor: int) -> None:
-    if os.name == "nt":
-        import msvcrt
-
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(descriptor, fcntl.LOCK_UN)

@@ -21,12 +21,15 @@ from enum import StrEnum
 from typing import Any, TypeAlias
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
+from ..patterns import (
+    REMOTE_PART_PATTERN as _IDENTIFIER,
+    TOOL_NAME_PATTERN as _TOOL_NAME,
+)
+
 POLICY_SCHEMA_VERSION = 1
 MAX_ARGUMENT_JSON_BYTES = 1_048_576
 
 _STABLE_CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
-_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}")
-_TOOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}")
 _SCOPE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SHA256 = re.compile(r"[0-9a-f]{64}")

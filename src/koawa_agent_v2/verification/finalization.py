@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import RLock
 from uuid import UUID
@@ -152,7 +152,9 @@ class VerificationLedger:
             state.diff_generation = state.generation
             self._invalidate_final(state)
 
-    def finalize(self, run_id: UUID) -> str:
+    def finalize(
+        self, run_id: UUID, *, workspace: Mapping[str, object] | None = None,
+    ) -> str:
         with self._lock:
             state = self._state(run_id)
             latest_by_profile: dict[str, TestEvidence] = {}
@@ -234,6 +236,8 @@ class VerificationLedger:
                 "optional_tests": optional_tests,
                 "test_runs": len(state.tests),
             }
+            if workspace is not None:
+                payload["workspace"] = dict(workspace)
             # One-profile reports retain the D5 field for compatible consumers.
             # Multi-profile reports deliberately have no singular success field.
             if len(self._required_test_profiles) == 1:

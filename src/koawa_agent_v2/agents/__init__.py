@@ -11,7 +11,24 @@ from .control import (
     terminal_result_identity,
     terminal_run_result_ref,
 )
-from .scheduler import AgentLeaseKeeper, AgentScheduler, ScriptedAgentProvider
+from .scheduler import (
+    AgentLeaseKeeper,
+    AgentScheduler,
+    ChildTurnExecutor,
+    ChildTurnOutcome,
+    ChildTurnRequest,
+    ProviderChildTurnExecutor,
+    ScriptedAgentProvider,
+    TurnRunResult,
+)
+from .turn_dispatch import TaskDispatcher
+from .turn_recovery import (
+    ChildTurnRecovery,
+    OutcomeEvidence,
+    OutcomeVerifier,
+    RecoveryReport,
+)
+from .turn_slots import SlotLease, TurnSlotPool
 
 __all__ = [
     "AgentBudgetLimits",
@@ -22,15 +39,27 @@ __all__ = [
     "AgentRecord",
     "AgentScheduler",
     "AgentState",
+    "ChildTurnExecutor",
+    "ChildTurnOutcome",
+    "ChildTurnRecovery",
+    "ChildTurnRequest",
     "ContextMode",
     "MessageKind",
     "MessageRecord",
     "MessageStatus",
+    "OutcomeEvidence",
+    "OutcomeVerifier",
     "ParentCapacity",
     "Principal",
+    "ProviderChildTurnExecutor",
+    "RecoveryReport",
     "ResourceReconcileReceipt",
     "RootAgentBudget",
     "ScriptedAgentProvider",
+    "SlotLease",
+    "TaskDispatcher",
+    "TurnRunResult",
+    "TurnSlotPool",
     "terminal_result_identity",
     "terminal_run_result_ref",
 ]

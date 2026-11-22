@@ -25,21 +25,18 @@ import stat
 import threading
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Callable
+
+from ..path_rules import (
+    InvalidRelativePath,
+    is_link_or_reparse,
+    relative_parts,
+    validate_component,
+)
 
 
 _ERROR_CODE = re.compile(r"[a-z0-9_]{1,96}")
-_DOS_RESERVED = {
-    "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-    *(f"COM{index}" for index in ("¹", "²", "³")),
-    *(f"LPT{index}" for index in ("¹", "²", "³")),
-}
-_MAX_PATH_CHARS = 4096
-_MAX_PATH_COMPONENTS = 256
-_MAX_COMPONENT_CHARS = 255
 _MAX_HARD_READ_BYTES = 64 * 1024 * 1024
 _MAX_HARD_DIRECTORY_SCAN_ENTRIES = 1_000_000
 
@@ -169,6 +166,11 @@ class WorkspacePathResolver:
             self._root_fd = fd
             self._root_snapshot = _snapshot_from_stat(os.fstat(fd))
             self._root_final = None
+
+    @property
+    def root(self) -> Path:
+        """绑定并解析后的工作区根目录；仅供上层核对同源。"""
+        return self._root
 
     def __enter__(self) -> "WorkspacePathResolver":
         self._ensure_open()
@@ -531,53 +533,17 @@ class WorkspacePathResolver:
 
 
 def _relative_parts(value: str) -> tuple[str, ...]:
-    if not isinstance(value, str) or not value or len(value) > _MAX_PATH_CHARS:
-        raise WorkspacePathError("invalid_workspace_path")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise WorkspacePathError("invalid_workspace_path")
     try:
-        value.encode("utf-8", "strict")
-    except UnicodeError:
+        return relative_parts(value)
+    except InvalidRelativePath:
         raise WorkspacePathError("invalid_workspace_path") from None
-    windows = PureWindowsPath(value)
-    posix = PurePosixPath(value)
-    if windows.drive or windows.root or posix.root or value.startswith(("/", "\\")):
-        raise WorkspacePathError("invalid_workspace_path")
-    raw = re.split(r"[\\/]+", value)
-    parts: list[str] = []
-    for component in raw:
-        if component in ("", "."):
-            continue
-        if component == "..":
-            raise WorkspacePathError("invalid_workspace_path")
-        _validate_component(component)
-        parts.append(component)
-    if len(parts) > _MAX_PATH_COMPONENTS:
-        raise WorkspacePathError("invalid_workspace_path")
-    return tuple(parts)
 
 
 def _validate_component(component: str) -> None:
-    if (
-        not component
-        or len(component) > _MAX_COMPONENT_CHARS
-        or component in (".", "..")
-        or "/" in component
-        or "\\" in component
-        or ":" in component
-        or component.endswith((".", " "))
-        or any(ord(char) < 32 or ord(char) == 127 for char in component)
-    ):
-        raise WorkspacePathError("invalid_workspace_path")
     try:
-        component.encode("utf-8", "strict")
-    except UnicodeError:
-        # POSIX scandir 会用 surrogateescape 表示非法字节文件名；它不能进入
-        # JSON ToolResult，也不能等到下一轮 Provider UTF-8 序列化时才失败。
+        validate_component(component)
+    except InvalidRelativePath:
         raise WorkspacePathError("invalid_workspace_path") from None
-    stem = component.split(".", 1)[0].upper()
-    if stem in _DOS_RESERVED:
-        raise WorkspacePathError("invalid_workspace_path")
 
 
 def _display(parts: tuple[str, ...]) -> str:
@@ -608,9 +574,7 @@ def _snapshot_from_stat(value: os.stat_result) -> _Snapshot:
 
 
 def _stat_is_reparse(value: os.stat_result) -> bool:
-    attributes = getattr(value, "st_file_attributes", 0)
-    marker = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return bool(attributes & marker)
+    return is_link_or_reparse(value)
 
 
 def _directory_entry(

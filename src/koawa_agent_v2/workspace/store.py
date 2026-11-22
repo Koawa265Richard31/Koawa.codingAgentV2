@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
+from ..path_rules import is_within
 from ..control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
 
 
@@ -152,11 +154,9 @@ class AgentWorkspaceStore:
         return updated
 
     def _inside_managed(self, path: Path) -> bool:
-        try:
-            path.relative_to(self.managed_root)
-        except ValueError:
-            return False
-        return path != self.managed_root
+        return path != self.managed_root and is_within(
+            os.fspath(path), os.fspath(self.managed_root)
+        )
 
     def _read_all(self, stream: StreamId) -> tuple:
         values = []

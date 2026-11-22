@@ -30,12 +30,13 @@ from ..control.event_store import (
     WrongExpectedVersion,
 )
 from ..control.run_effects import RunEffectIndex, effect_identity_digest
+from ..patterns import PRINCIPAL_PATTERN
 from ..telemetry.faults import FaultPort, NO_OP_FAULT_PORT
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _STABLE_CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
-_PRINCIPAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}")
+_PRINCIPAL = PRINCIPAL_PATTERN
 _MAX_RESOURCE_REF_BYTES = 4096
 _MAX_RESULT_JSON_BYTES = 8192
 
@@ -62,6 +63,8 @@ class WorkspaceEffectKind(StrEnum):
     ARTIFACT_DELIVER = "artifact_deliver"
     JOURNAL_EXPORT = "journal_export"
     MERGE_APPLY = "merge_apply"
+    # Used by the workspace_write ledger; this member must ship with that lane.
+    WRITE_BACK_APPLY = "workspace_write"
 
 
 class WorkspaceEffectState(StrEnum):

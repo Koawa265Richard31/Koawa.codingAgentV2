@@ -22,8 +22,8 @@ MAX_FAULT_FACT_BYTES = 4096
 
 def _error(code: str):
     # Fault names can be imported by control/schema without initializing the
-    # agent runtime, trace store or recovery subsystem.
-    from ..agents.graph import AgentError
+    # agent runtime, trace store or recovery subsystem; ``errors`` is stdlib-only.
+    from ..errors import AgentError
     return AgentError(code)
 
 

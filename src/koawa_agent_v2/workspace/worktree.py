@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import stat
@@ -11,15 +10,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from .content import repository_identity
 from .effects import (
     WorkspaceEffectKind, WorkspaceEffectResultKind, WorkspaceEffectStore,
     WorkspaceEffectState, WorkspaceEffectResolvedState,
     workspace_effect_id, workspace_resource_nonce,
 )
+from .identity import canonical_digest
 from .store import AgentWorkspaceStore
-from .subprocesses import run_bounded
+from .subprocesses import git_environment, run_bounded
 
 
 class WorktreeManager:
@@ -49,20 +49,36 @@ class WorktreeManager:
         self, agent_id: UUID, *, run_id: UUID, base_commit: str,
         branch: str | None = None, write_agent: bool,
         semantic_command_id: UUID | None = None,
+        snapshot_commit: str | None = None,
     ) -> Path:
         with self._operation_lock():
             return self._create(agent_id, run_id=run_id, base_commit=base_commit,
                                 branch=branch, write_agent=write_agent,
-                                semantic_command_id=semantic_command_id)
+                                semantic_command_id=semantic_command_id,
+                                snapshot_commit=snapshot_commit)
 
     def _create(
         self, agent_id: UUID, *, run_id: UUID, base_commit: str,
         branch: str | None = None, write_agent: bool,
         semantic_command_id: UUID | None = None,
+        snapshot_commit: str | None = None,
     ) -> Path:
-        """Create a detached worktree; ``branch`` is ignored legacy input."""
+        """Create a detached worktree; ``branch`` is ignored legacy input.
+
+        ``snapshot_commit`` is additive: when a write agent is created on a
+        dirty user worktree, the caller may present the commit captured from
+        that worktree.  The commit must be an ancestor of ``base_commit`` so
+        the worktree provably derives from the captured snapshot.  Omitting it
+        preserves the original dirty-worktree rejection.
+        """
+        snapshot = snapshot_commit or None
+        if snapshot is not None and not is_commit_ref(snapshot):
+            raise AgentError("invalid_snapshot_commit")
         if write_agent and self.user_worktree_dirty():
-            raise AgentError("dirty_user_worktree_requires_snapshot")
+            if snapshot is None:
+                raise AgentError("dirty_user_worktree_requires_snapshot")
+            if not self._is_ancestor(snapshot, base_commit):
+                raise AgentError("snapshot_base_mismatch")
         semantic = semantic_command_id or uuid5(
             NAMESPACE_URL, f"koawa-v2:worktree-add:{agent_id}:{run_id}:{base_commit}"
         )
@@ -311,7 +327,7 @@ class WorktreeManager:
 
     @contextmanager
     def _operation_lock(self):
-        from .integration import _lock_descriptor, _unlock_descriptor
+        from .descriptor_lock import lock_descriptor, unlock_descriptor
         common = Path(os.fsdecode(self._git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()))
         lock_path = common / "koawa-v2-worktree.lock"
         descriptor = None
@@ -324,7 +340,7 @@ class WorktreeManager:
                     or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)):
                 raise AgentError("workspace_lock_identity_mismatch")
             try:
-                _lock_descriptor(descriptor)
+                lock_descriptor(descriptor)
             except OSError:
                 raise AgentError("workspace_operation_locked") from None
             locked = True
@@ -333,7 +349,7 @@ class WorktreeManager:
             if descriptor is not None:
                 try:
                     if locked:
-                        _unlock_descriptor(descriptor)
+                        unlock_descriptor(descriptor)
                 finally:
                     os.close(descriptor)
 
@@ -499,18 +515,48 @@ class WorktreeManager:
         except (OSError, ValueError):
             raise AgentError("workspace_metadata_unverifiable") from None
 
+    def git_environment(self) -> dict[str, str]:
+        """Return a fresh copy of the hermetic Git environment.
+
+        Mode layers that run their own Git commands on this manager's repo must
+        use this accessor instead of a private helper, so every command sees
+        the same hooks-disabled, config-isolated, non-interactive environment.
+        """
+        return git_environment(self.git_binary)
+
     def _git(self, *arguments: str) -> bytes:
-        environment = {
-            "PATH": str(Path(self.git_binary).parent), "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": "", "GIT_PAGER": "cat", "GIT_EXTERNAL_DIFF": "",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "LC_ALL": "C",
-        }
         return self._run_bounded(
             [self.git_binary, "-c", "core.hooksPath=", *arguments],
-            environment=environment,
+            environment=git_environment(self.git_binary),
         )
+
+    def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Return whether ``ancestor`` is reachable from ``descendant``.
+
+        Exit code 1 is Git's authoritative "not an ancestor".  Any other
+        non-zero status is a query failure, never evidence of absence.
+        """
+        result = run_bounded(
+            [self.git_binary, "-c", "core.hooksPath=", "merge-base",
+             "--is-ancestor", ancestor, descendant],
+            cwd=self.repo_root, environment=git_environment(self.git_binary),
+            timeout=60, output_limit=4 * 1024 * 1024,
+            failure_code="git_worktree_failed",
+            output_limit_code="git_worktree_output_limit",
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise AgentError("git_worktree_failed")
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Public ancestry query for mode layers deriving snapshot baselines.
+
+        Exit code 1 is Git's authoritative "not an ancestor"; every other
+        non-zero status raises a stable error, never a false negative.
+        """
+        return self._is_ancestor(ancestor, descendant)
 
     def _run_bounded(self, arguments: list[str], *, environment: dict[str, str]) -> bytes:
         result = run_bounded(
@@ -524,12 +570,20 @@ class WorktreeManager:
         return result.stdout
 
 
+def is_commit_ref(value: object) -> bool:
+    """Whether ``value`` is a lowercase hexadecimal Git object prefix (7-64)."""
+    return (
+        isinstance(value, str) and 7 <= len(value) <= 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
 def _doc_digest(value: object) -> str:
-    return _sha(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    return canonical_digest(value)
 
 
 __all__ = ["WorktreeManager"]
