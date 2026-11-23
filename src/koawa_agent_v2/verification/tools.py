@@ -423,8 +423,15 @@ def build_verified_coding_tool_registry(
     write_gate: Callable[[str], ToolExecutionResult | None] | None = None,
     workspace_scope: Mapping[str, str] | None = None,
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
+    include_repository_wide_tools: bool = True,
 ) -> CodingToolRegistry:
-    """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。"""
+    """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。
+
+    ``include_repository_wide_tools=False`` 移除按仓库根工作的工具
+    （``git_status`` / ``git_diff`` / ``repo_map``）：它们的访问范围由
+    workspace_root 决定，无法被调用方的挂载/范围 gate 约束。默认保持基线
+    行为不变。
+    """
     repository_limits = repository_limits or RepositoryToolLimits()
     patch_limits = patch_limits or PatchLimits()
     tool_limits = tool_limits or D5ToolLimits()
@@ -489,10 +496,12 @@ def build_verified_coding_tool_registry(
             release_contracts=getattr(runner, "release_contract", None),
             workspace_scope=workspace_scope,
             delivery_status=delivery_status,
+            include_git_tools=include_repository_wide_tools,
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
-        register_repo_map_tool(registry, resolver)
+        if include_repository_wide_tools:
+            register_repo_map_tool(registry, resolver)
         # RT-1 control-exercise additions register here, before the first
         # definitions() call seals the catalog (e.g. the frozen loopback
         # egress probe).  Registrars are trusted code, never config-driven.
@@ -513,6 +522,7 @@ def _register_verification_tools(
     release_contracts=None,
     workspace_scope: Mapping[str, str] | None = None,
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
+    include_git_tools: bool = True,
 ) -> None:
     tools = _VerificationTools(
         runner, git, verification, limits,
@@ -542,11 +552,18 @@ def _register_verification_tools(
         ),
         tools.run_test_profile,
     )
-    for name, description, handler in (
-        ("git_status", "Read bounded Git status without repository-defined executors.", tools.git_status),
-        ("git_diff", "Read bounded agent-owned Git diff without external diff or textconv.", tools.git_diff),
-        ("finalize_task", "Verify current-generation passing tests, status, and diff before final answer.", tools.finalize_task),
-    ):
+    handlers = []
+    if include_git_tools:
+        handlers.extend(
+            (
+                ("git_status", "Read bounded Git status without repository-defined executors.", tools.git_status),
+                ("git_diff", "Read bounded agent-owned Git diff without external diff or textconv.", tools.git_diff),
+            )
+        )
+    handlers.append(
+        ("finalize_task", "Verify current-generation passing tests, status, and diff before final answer.", tools.finalize_task)
+    )
+    for name, description, handler in handlers:
         registry.register(ToolSpec(name, description, EmptyArguments, empty_schema), handler)
 
 

@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 
 from ...model.protocol import InstructionMessage, InstructionRole
-from ..config import WorkspaceMode
+from ...mode_names import WorkspaceMode
 
 
 _MODE_CONTEXT = {

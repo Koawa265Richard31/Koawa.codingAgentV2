@@ -30,6 +30,7 @@ from ..control.durable_json import (
 from ..recovery.redaction import _ASSIGNMENT, _BEARER, _OPENAI_KEY, _SENSITIVE_KEY
 from ..model.openai_client import ReasoningEffort, reasoning_family
 from ..authorization.policy import Decision, PolicyError, origin_from_url
+from ..mode_names import WorkspaceMode
 from ..workspace.task_grant_rules import (
     DATA_CATEGORY_PATTERN,
     REMOTE_PART_PATTERN,
@@ -213,19 +214,6 @@ class RepositoryTrustMode(StrEnum):
     UNTRUSTED = "untrusted"
     BUILTIN_FIXTURE = "builtin_fixture"
     USER_CONFIRMED = "user_confirmed"
-
-
-class WorkspaceMode(StrEnum):
-    """工作区权限档位：四值、无别名。
-
-    本模块只定义配置面；档位语义由后续装配层解释。``None`` 表示“未配置”，
-    不是第五种模式。
-    """
-
-    READ_ONLY = "read_only"
-    SANDBOX_WRITE = "sandbox_write"
-    WORKSPACE_WRITE = "workspace_write"
-    USER_TRUST = "user_trust"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

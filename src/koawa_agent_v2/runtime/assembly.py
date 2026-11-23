@@ -125,6 +125,19 @@ READ_TOOL_NAMES = (
 WRITE_TOOL_NAMES = ("apply_patch",)
 TEST_TOOL_NAMES = ("run_test_profile",)
 
+#: user_trust 档内置工具面：只包含装配层实际交给用户模型的内置工具身份。
+#: 按仓库根工作的 git_status/git_diff/repo_map 不在其中——它们的访问范围由
+#: workspace_root 决定，无法被挂载 gate 约束，user_trust 装配时从 catalog 移除。
+_USER_TRUST_BUILTIN_TOOL_IDS = (
+    "read_file",
+    "list_files",
+    "search_text",
+    "apply_patch",
+    "run_test_profile",
+    "finalize_task",
+    "update_plan",
+)
+
 
 class RuntimeAssemblyError(RuntimeError):
     """Stable, content-free assembly failure for operator-facing CLI output."""
@@ -471,124 +484,6 @@ def _open_read_only_mode(root: Path):
         return ReadOnlyMode.open(root)
     except ReadOnlyModeError as exc:
         raise RuntimeAssemblyError(exc.code) from None
-
-
-def _mode_error_code(error: object) -> str:
-    """Map a mode-layer failure to a stable assembly error code."""
-    code = getattr(error, "code", None)
-    if isinstance(code, str) and _ASSEMBLY_ERROR.fullmatch(code):
-        return code
-    return "runtime_assembly_failed"
-class _UserTrustGateChannel:
-    """Deferred mount gates that always read the *current* user_trust mode.
-
-    ``build_verified_coding_tool_registry`` binds gate callables once, but the
-    mount model is replaced when a read expansion is approved.  The channel
-    therefore owns no authority itself: every call re-reads ``mode`` and
-    delegates to the stateless gate factories.  Unbound callers fail closed.
-    """
-
-    __slots__ = ("mode", "_read", "_directory", "_write")
-
-    def __init__(self) -> None:
-        self.mode = None
-        self._read = None
-        self._directory = None
-        self._write = None
-
-    def bind(self, mode: object) -> None:
-        from .modes import user_trust_tools
-
-        self.mode = mode
-        self._read = user_trust_tools.read_gate(mode)
-        self._directory = user_trust_tools.directory_gate(mode)
-        self._write = user_trust_tools.write_gate(mode)
-
-    def read_gate(self, path: str):
-        return self._call(self._read, path)
-
-    def directory_gate(self, path: str):
-        return self._call(self._directory, path)
-
-    def write_gate(self, path: str):
-        return self._call(self._write, path)
-
-    @staticmethod
-    def _call(gate, path: str):
-        if gate is None:
-            from ..tools.errors import tool_error_result
-
-            return tool_error_result("user_trust_mode_unavailable")
-        return gate(path)
-
-
-class _UserTrustRuntimeState:
-    """Mutable holder shared by the executor gate and the assembled runtime."""
-
-    __slots__ = ("channel", "mode", "assembled")
-
-    def __init__(self, channel: _UserTrustGateChannel) -> None:
-        self.channel = channel
-        self.mode = None
-        self.assembled = None
-
-    def current_mode(self):
-        assembled = self.assembled
-        if assembled is not None:
-            mode = getattr(assembled, "user_trust_mode", None)
-            if mode is not None:
-                self.mode = mode
-        return self.mode
-
-
-def _user_trust_mcp_gate(state: _UserTrustRuntimeState):
-    """Fail-closed adapter from one MCP call to ``authorize_mcp_call``.
-
-    Configuration only stores literal destination/operation/data declarations;
-    it does not describe how an arbitrary tool argument maps onto them.  A
-    call is therefore authorized only when the declaration leaves exactly one
-    destination and one data kind (unambiguous mapping) and the call's
-    operation is the bound tool name.  Everything else fails closed instead of
-    guessing an empty scope.
-    """
-
-    def gate(server_config: McpServerConfig, binding: McpBinding, call) -> None:
-        from ..errors import AgentError
-        from ..workspace.user_trust_session import McpCallScope
-
-        mode = state.current_mode()
-        if mode is None:
-            raise AgentError("user_trust_mode_unavailable")
-        grants = tuple(
-            grant
-            for grant in mode.mcp_grants
-            if grant.server_id == server_config.server_id
-        )
-        if not grants:
-            raise AgentError("user_trust_mcp_scope_unmapped")
-        destinations = tuple(
-            sorted({item for grant in grants for item in grant.destinations})
-        )
-        data_kinds = tuple(
-            sorted({item for grant in grants for item in grant.data_kinds})
-        )
-        if len(destinations) != 1 or len(data_kinds) != 1:
-            raise AgentError("user_trust_mcp_scope_unmapped")
-        try:
-            scope = McpCallScope(
-                tool_id=call.name,
-                server_id=server_config.server_id,
-                destination=destinations[0],
-                operation=binding.tool_name,
-                data_kinds=data_kinds,
-            )
-        except Exception:
-            raise AgentError("user_trust_mcp_scope_unmapped") from None
-        request = mode.authorize_mcp_call(scope)
-        if request is not None:
-            raise AgentError("user_trust_mcp_expansion_required")
-
-    return gate
 
 
 def _workspace_write_mcp_gate(session_getter):
@@ -1287,6 +1182,23 @@ def _user_trust_mcp_grants(config: RuntimeConfig) -> tuple:
     return tuple(grants)
 
 
+def _user_trust_assembled_tool_ids(
+    mcp_bindings: Mapping[str, tuple],
+) -> tuple[str, ...]:
+    """用户装配清单：本档内置工具 + 用户配置并已绑定的 MCP 工具身份。
+
+    从配置派生的绑定清单构造，而不是把已构建 registry 的 ``definitions()``
+    整体当作装配面；未列入其中的工具在分发前由
+    ``user_trust_tools.tool_surface_gate`` 稳定拒绝。
+    """
+    bound = {
+        binding.registry_name
+        for _server, _adapter, catalog in mcp_bindings.values()
+        for binding in catalog.bindings.values()
+    }
+    return tuple(sorted(set(_USER_TRUST_BUILTIN_TOOL_IDS) | bound))
+
+
 def _assemble_user_trust_plane(
     control: ControlPlaneRuntime,
     granted_plan: GrantedExecutionPlan,
@@ -1300,11 +1212,11 @@ def _assemble_user_trust_plane(
     """user_trust: explicit mounts + assembled tool surface + MCP grants."""
     config = control.config
     store = control.store
-    from .modes import UserTrustMode
+    from .modes import UserTrustMode, user_trust_tools
     from ..verification.os_file_boundary import UnavailableHostFileBoundary
 
-    channel = _UserTrustGateChannel()
-    state = _UserTrustRuntimeState(channel)
+    channel = user_trust_tools.UserTrustGateChannel()
+    state = user_trust_tools.UserTrustRuntimeState(channel)
     runner = _build_command_runner(config, store, user_trust=True)
     plan_board = PlanBoard()
     registry = build_verified_coding_tool_registry(
@@ -1324,6 +1236,9 @@ def _assemble_user_trust_plane(
         search_gate=channel.directory_gate,
         write_gate=channel.write_gate,
         workspace_scope=workspace_scope(config.workspace_mode),
+        # 挂载 gate 只能约束显式路径参数；按仓库根工作的 git_status /
+        # git_diff / repo_map 无法被挂载范围约束，user_trust 档一律不装配。
+        include_repository_wide_tools=False,
     )
     mcp_sessions: tuple = ()
     try:
@@ -1341,15 +1256,18 @@ def _assemble_user_trust_plane(
             mode = UserTrustMode.activate(
                 mount_declarations=config.user_trust_mounts,
                 base=config.repo,
-                assembled_tool_ids=tuple(
-                    item.name for item in final_registry.definitions()
-                ),
+                assembled_tool_ids=_user_trust_assembled_tool_ids(mcp_bindings),
                 host_file_boundary=UnavailableHostFileBoundary(),
                 mcp_grants=_user_trust_mcp_grants(config),
             )
         except BaseException:
             _close_mcp_sessions([item[1] for item in mcp_sessions])
             raise
+        # 内置文件工具共用的 resolver 必须与挂载声明的解析基准同根；两者
+        # 都由 config.repo 解析而来，这里核对以防装配参数漂移。
+        if Path(mode.base) != Path(config.repo).resolve():
+            _close_mcp_sessions([item[1] for item in mcp_sessions])
+            raise RuntimeAssemblyError("user_trust_resolver_root_mismatch")
         channel.bind(mode)
         state.mode = mode
         assembled = _finish_execution_plane(
@@ -1361,13 +1279,16 @@ def _assemble_user_trust_plane(
             model_client=model_client,
             api_key=api_key,
             reasoning_sink=reasoning_sink,
-            mcp_gate=_user_trust_mcp_gate(state),
+            tool_gate=user_trust_tools.tool_surface_gate(state),
+            mcp_gate=user_trust_tools.mcp_call_gate(state),
             mode_fields={
                 "user_trust_mode": mode,
                 "user_trust_gate": channel,
             },
         )
-        state.assembled = assembled
+        state.bind_assembled(
+            assembled, lambda: assembled.user_trust_mode,
+        )
         return assembled
     except BaseException:
         close = getattr(registry, "close", None)
@@ -1490,8 +1411,12 @@ def assemble_execution_plane(
         raise RuntimeAssemblyError(getattr(exc, "code", "sandbox_failed")) from None
     except GitFacadeError as exc:
         raise RuntimeAssemblyError(getattr(exc, "code", "git_facade_failed")) from None
-    except Exception as exc:
-        raise RuntimeAssemblyError(_mode_error_code(exc)) from None
+    except Exception:
+        # 模式层错误在各自开启站点已显式包装为 RuntimeAssemblyError(code)；
+        # 兜底不得按 code 形状透传，否则传输层等任意 code-bearing 错误
+        # （如 mcp_process_start_failed）会顶替装配契约码
+        # runtime_assembly_failed（test_unified_runtime 钉住的语义）。
+        raise RuntimeAssemblyError("runtime_assembly_failed") from None
 
 
 

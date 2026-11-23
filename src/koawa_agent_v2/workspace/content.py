@@ -175,6 +175,10 @@ def _scan(
             ).replace(b"\\", b"/")
         except (OSError, UnicodeError, ValueError):
             raise AgentError("workspace_path_unrepresentable") from None
+        if relative_directory == b".":
+            # 根目录自身的相对路径是 "."，直接拼接会给出 "./name"；归一为
+            # 空保持基线语义：根级条目是 b"name"，子目录是 b"sub/name"。
+            relative_directory = b""
         names[:] = [
             name
             for name in names

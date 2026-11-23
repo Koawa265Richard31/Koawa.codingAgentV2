@@ -46,6 +46,9 @@ _SHA256: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _CHANGE_KINDS: Final[frozenset[str]] = frozenset({"added", "modified", "deleted"})
 _WRITE_KINDS: Final[frozenset[str]] = frozenset({"added", "modified"})
 _STATUSES: Final[frozenset[str]] = frozenset({"approved", "denied"})
+#: 请求文档的常量状态。它不是审批生命周期：pending/denied/applied/... 的唯一
+#: 事实来源是 ApprovalService 记录（见 workspace.delivery_journal）。
+_REQUEST_STATUS_PENDING: Final[str] = "pending"
 
 _MAX_REF_CHARS: Final[int] = 2048
 _MAX_DIFF_BYTES: Final[int] = 8 * 1024 * 1024
@@ -113,7 +116,14 @@ class DeliveryChange:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceDeliveryRequest:
-    """待审批的结构化交付请求；:meth:`as_payload` 恰好返回 9 个 JSON 字段。"""
+    """待审批的结构化交付请求；:meth:`as_payload` 恰好返回 9 个 JSON 字段。
+
+    ``status`` 是请求文档的**常量**字段（恒为 ``pending``），只为满足既有
+    payload 形状；任何审批生命周期判断（pending/denied/applied/
+    outcome_unknown/stale/failed）都必须读 :class:`ApprovalService` 记录或
+    :class:`~koawa_agent_v2.workspace.delivery_journal.DeliveryJournal`，
+    不得读取本字段。
+    """
 
     request_id: UUID
     version: int
@@ -123,10 +133,10 @@ class WorkspaceDeliveryRequest:
     patch_digest: str
     integration_receipt_ref: str
     kind: str = "workspace_delivery"
-    status: str = "pending"
+    status: str = _REQUEST_STATUS_PENDING
 
     def __post_init__(self) -> None:
-        if self.kind != "workspace_delivery" or self.status != "pending":
+        if self.kind != "workspace_delivery" or self.status != _REQUEST_STATUS_PENDING:
             raise WorkspaceDeliveryError("workspace_delivery_request_invalid")
         if not isinstance(self.request_id, UUID):
             raise WorkspaceDeliveryError("workspace_delivery_request_invalid")
@@ -211,7 +221,11 @@ class DeliveryPlan:
 
 @dataclass(frozen=True, slots=True)
 class DeliveryDecision:
-    """一次审批决定；版本是请求版本 + 1，拒绝时也不产生写路径。"""
+    """一次审批决定；版本是请求版本 + 1，拒绝时也不产生写路径。
+
+    这是单次交付调用的不可变决定视图，**不是**持久审批生命周期；唯一持久
+    状态在 ``ApprovalService`` 记录中。
+    """
 
     request_id: UUID
     version: int

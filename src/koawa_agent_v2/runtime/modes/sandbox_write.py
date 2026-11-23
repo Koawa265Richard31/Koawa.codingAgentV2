@@ -6,9 +6,13 @@
   副本、基线提交与清理由 :mod:`koawa_agent_v2.workspace.sandbox_write` 负责。
 - 把补丁工具与测试运行器的根都绑定到同一个候选根；宿主根被显式拒绝，
   保证「读 / 打补丁 / 测试」针对同一候选。
-- 交付审批由 :class:`ApprovalService` 的持久记录驱动；本模块只缓存当前待
-  审批计划与其内容版本，并只接受持久记录产出的 :class:`ApprovalDecision`，
-  不再以裸 ``approved: bool`` 应用。快照比较、交付锁与写回由
+- 交付审批由 :class:`ApprovalService` 的持久记录驱动；本模块只缓存未应用
+  的请求文档/候选计划与其内容版本，并只接受持久记录产出的
+  :class:`ApprovalDecision`，不再以裸 ``approved: bool`` 应用。请求文档的
+  ``status`` 恒为常量 ``pending``，不承载审批生命周期；pending/denied/
+  applied 等事实只来自 ApprovalService 记录（见
+  :class:`~koawa_agent_v2.workspace.delivery_journal.DeliveryJournal`）。
+  快照比较、交付锁与写回由
   :mod:`koawa_agent_v2.workspace.sandbox_delivery` 负责。本模块不复制审批
   服务本体，也不维护第二套决定状态机。
 - 禁用 MCP，并且只向 F8 暴露父子派单所需的描述符；合并门仍在 F8，
@@ -59,7 +63,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _MODE = "sandbox_write"
 _KIND = "workspace_delivery"
 
-_STATUS_PENDING = "pending"
+#: 请求文档的常量状态；不是审批生命周期，不得据此判断决定结果。
+_REQUEST_STATUS = "pending"
 _STATUS_DENIED = "denied"
 _STATUS_APPLIED = "applied"
 
@@ -177,12 +182,17 @@ class SandboxWriteMode:
         self._version: int | None = None
         self._content_key: str | None = None
         self._plan: DeliveryPlan | None = None
-        self._pending: dict[str, Any] | None = None
+        # 已准备但尚未应用的请求文档缓存。请求文档的 ``status`` 恒为
+        # ``pending``（契约字段），不承载审批生命周期；持久生命周期只来自
+        # ApprovalService 记录，这里不维护第二套状态机。
+        self._request: dict[str, Any] | None = None
         self.delivery_request_id: str | None = None
 
     def __repr__(self) -> str:
-        status = self._pending.get("status") if self._pending else None
-        return f"SandboxWriteMode(version={self._version!r}, status={status!r})"
+        return (
+            f"SandboxWriteMode(version={self._version!r}, "
+            f"prepared={self._request is not None!r})"
+        )
 
     # ------------------------------------------------------------------ 装配
 
@@ -307,9 +317,10 @@ class SandboxWriteMode:
         """生成结构化待审批请求；不写宿主。
 
         ``version`` 由本模式维护：首次为 ``0``；内容变化时 ``+2`` 并取得新
-        ``request_id``。当前待审批请求仍是 ``pending`` 且内容相同时幂等返回
-        同一 payload；已被拒绝/应用的请求不会再被复用，下一次准备回到
-        ``pending``。``status`` 恒从 ``pending`` 开始。
+        ``request_id``。当前请求文档尚未应用且内容相同时幂等返回同一
+        payload；已应用（无论批准或拒绝）后缓存清空，下一次准备取得新版本。
+        审批生命周期（pending/denied/applied/...）只由
+        :class:`ApprovalService` 记录决定，本模式不解释 ``status``。
         """
 
         if test_passed is not True:
@@ -320,17 +331,13 @@ class SandboxWriteMode:
         provisional = 0 if self._version is None else self._version + 2
         payload, plan, _ = self._prepare(provisional, receipt)
         key = _content_key(payload)
-        if (
-            self._pending is not None
-            and self._pending.get("status") == _STATUS_PENDING
-            and self._content_key == key
-        ):
-            # 同一份候选内容重复准备：沿用既有待审批请求与版本，不消耗新版本。
-            return dict(self._pending)
+        if self._request is not None and self._content_key == key:
+            # 同一份候选内容重复准备：沿用既有请求文档与版本，不消耗新版本。
+            return dict(self._request)
         self._version = payload["version"]
         self._content_key = key
         self._plan = plan
-        self._pending = payload
+        self._request = payload
         self.delivery_request_id = payload["request_id"]
         return dict(payload)
 
@@ -344,14 +351,15 @@ class SandboxWriteMode:
             return None
 
     def pending_delivery(self) -> dict[str, Any]:
-        """返回当前待审批请求（缓存视图）；未准备时报错。
+        """返回当前已准备但尚未应用的请求文档。
 
-        审批状态与版本以 :class:`ApprovalService` 的持久记录为准；本方法只
-        暴露当前模式的待审批请求，不维护第二套决定状态机。
+        这只是本模式缓存的请求文档（``status`` 恒为常量 ``pending``），
+        不是审批生命周期事实；审批状态必须从 :class:`ApprovalService` 记录
+        读取。决定一旦应用，缓存即清空，再次调用报错。
         """
-        if self._pending is None:
+        if self._request is None:
             raise SandboxWriteModeError(_NOT_PREPARED)
-        return dict(self._pending)
+        return dict(self._request)
 
     def resolve_delivery(
         self, *, decision: ApprovalDecision,
@@ -359,12 +367,13 @@ class SandboxWriteMode:
         """按持久审批决定落定；返回可序列化状态。
 
         ``decision`` 必须来自 :class:`ApprovalService` 的持久记录，且
-        request_id / version / patch_digest 与当前待审批计划一致；A 版批准
+        request_id / version / patch_digest 与当前已准备计划一致；A 版批准
         不得用于 B 版。拒绝只返回 ``denied``，宿主不写；批准才调用交付门。
+        返回文档的 ``status`` 是本次操作的交付结果，不是持久审批状态。
         """
 
-        pending = self._pending
-        if pending is None or self._plan is None:
+        request = self._request
+        if request is None or self._plan is None:
             raise SandboxWriteModeError(_NOT_PREPARED)
         if (
             not isinstance(decision, ApprovalDecision)
@@ -373,29 +382,29 @@ class SandboxWriteMode:
             raise SandboxWriteModeError(_DECISION_INVALID)
         document = dict(decision.request)
         if (
-            _identity(decision.request_id) != pending["request_id"]
-            or document.get("request_id") != pending["request_id"]
-            or document.get("version") != pending["version"]
-            or document.get("patch_digest") != pending["patch_digest"]
+            _identity(decision.request_id) != request["request_id"]
+            or document.get("request_id") != request["request_id"]
+            or document.get("version") != request["version"]
+            or document.get("patch_digest") != request["patch_digest"]
         ):
             raise SandboxWriteModeError(_VERSION_MISMATCH)
-        delivery_decision = self._decision(decision, pending["version"])
+        delivery_decision = self._decision(decision, request["version"])
         if not decision.granted:
-            return self._settle(
-                _STATUS_DENIED, delivery_decision.version, pending,
+            return self._complete(
+                _STATUS_DENIED, delivery_decision.version, request,
             )
         try:
             _deliver_delivery(
                 self._plan,
                 delivery_decision,
                 target_root=self._host_root,
-                expected_version=pending["version"],
-                expected_patch_digest=pending["patch_digest"],
+                expected_version=request["version"],
+                expected_patch_digest=request["patch_digest"],
             )
         except (WorkspaceDeliveryError, AgentError) as error:
             raise SandboxWriteModeError(_lower_code(error)) from None
-        return self._settle(
-            _STATUS_APPLIED, delivery_decision.version, pending,
+        return self._complete(
+            _STATUS_APPLIED, delivery_decision.version, request,
         )
 
     def _prepare(
@@ -436,16 +445,24 @@ class SandboxWriteMode:
         except (WorkspaceDeliveryError, AgentError) as error:
             raise SandboxWriteModeError(_lower_code(error)) from None
 
-    def _settle(
-        self, status: str, version: int, pending: Mapping[str, Any],
+    def _complete(
+        self, outcome: str, version: int, request: Mapping[str, Any],
     ) -> dict[str, Any]:
-        settled = dict(pending)
-        settled["status"] = status
-        settled["version"] = version
+        """渲染一次交付结果并释放本地候选计划。
+
+        ``outcome``（applied/denied）是本次调用的交付结果，不是持久审批
+        状态；持久生命周期仍由 :class:`ApprovalService` 记录承载。释放后
+        再次 ``resolve_delivery`` 会得到 ``sandbox_write_delivery_not_prepared``，
+        与既有一次性语义一致。
+        """
+
+        document = dict(request)
+        document["status"] = outcome
+        document["version"] = version
         self._version = version
-        self._pending = None
+        self._request = None
         self._plan = None
-        return settled
+        return document
 
     # ---------------------------------------------------------------- 生命周期
 
@@ -460,7 +477,7 @@ class SandboxWriteMode:
             raise SandboxWriteModeError(_CLEANUP_FAILED) from None
         self._workspace = None
         self._plan = None
-        self._pending = None
+        self._request = None
         self._version = None
         self._content_key = None
         self.delivery_request_id = None
@@ -594,7 +611,7 @@ def _normalise_payload(request: object, *, version: int) -> dict[str, Any]:
     if not isinstance(payload["diff"], str):
         raise SandboxWriteModeError(_CONTRACT_INVALID)
     payload["version"] = version
-    payload["status"] = _STATUS_PENDING
+    payload["status"] = _REQUEST_STATUS
     return payload
 
 

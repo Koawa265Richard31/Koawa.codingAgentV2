@@ -1,0 +1,333 @@
+"""P0 应用层：turn 生命周期命令（run / chat / resume / cancel）。
+
+档位上下文只经 ``runtime.modes.facade`` 的中性接口读取；本模块不解释档位
+对象、交付状态或审批状态。
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from ..control.event_store import StreamId
+from ..control.models import TERMINAL_TURN_STATUSES, TurnStatus
+from ..errors import AgentError
+from ..execution.worker import TurnWorkerResult
+from ..ledger.recovery import ToolRecoveryManager
+from ..recovery import CheckpointStore, RecoveryCoordinator
+from ..recovery.delivery import DeliveryRecoveryError
+from .app_base import (
+    CommandOutcome,
+    EventSink,
+    _ActivationPendingError,
+    _activation_pending_outcome,
+    _failure,
+    _turn_document_from_state,
+)
+from .assembly import RuntimeAssemblyError
+from .config import RuntimeConfigError
+from .session import SessionHistory, SessionHistoryError
+from .truth import RuntimeTruthVerifier
+
+
+class TurnCommands:
+    """run / chat / resume / cancel 与执行结果投影。"""
+
+    def run(
+        self,
+        task: str,
+        *,
+        event_sink: EventSink | None = None,
+    ) -> CommandOutcome:
+        try:
+            if not isinstance(task, str) or not task.strip():
+                raise RuntimeAssemblyError("task_required")
+            execution = self._ensure_execution_plane()
+            thread = execution.runtime.create_thread(
+                f"task-{self.config.repo.name}",
+            )
+            queued = execution.runtime.create_turn(
+                thread.thread_id,
+                task,
+                expected_thread_version=thread.version,
+            )
+            facade = getattr(execution, "mode_facade", None)
+            if facade is not None and facade.uses_task_worker:
+                # Mode-specific workspace facts are captured once before the
+                # first model round, including any settled delivery approval.
+                worker = execution.build_worker(
+                    facade.context(),
+                    task_mode=True,
+                    claim_gate=True,
+                )
+                result = worker.execute(
+                    queued.turn_id,
+                    queued.version,
+                    event_sink=event_sink,
+                )
+                return self._finalize_result(result)
+            result = self._execute(
+                queued.turn_id, queued.version, event_sink,
+            )
+            return self._truth_outcome(result)
+        except _ActivationPendingError as exc:
+            return _activation_pending_outcome(exc)
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+
+    def chat(
+        self,
+        message: str,
+        *,
+        thread_id: str | UUID | None = None,
+        history: SessionHistory | None = None,
+        event_sink: EventSink | None = None,
+    ) -> CommandOutcome:
+        try:
+            if not isinstance(message, str) or not message.strip():
+                raise RuntimeAssemblyError("task_required")
+            runtime = self.assembled.runtime
+            if thread_id is None:
+                thread = runtime.create_thread(
+                    f"chat-{self.config.repo.name}",
+                )
+                resolved_thread = thread.thread_id
+            else:
+                resolved_thread = UUID(str(thread_id))
+                thread = runtime.get_thread(resolved_thread)
+            queued = runtime.create_turn(
+                resolved_thread,
+                message,
+                expected_thread_version=thread.version,
+            )
+            self._chat_turn_ids.add(queued.turn_id)
+            execution = self._ensure_execution_plane()
+            base_context = (
+                history.context_items() if history is not None else ()
+            )
+            facade = getattr(execution, "mode_facade", None)
+            initial_context = (
+                *base_context,
+                *(() if facade is None else facade.context()),
+            )
+            worker = execution.build_worker(
+                initial_context,
+                task_mode=False,
+                claim_gate=True,
+            )
+            result = worker.execute(
+                queued.turn_id,
+                queued.version,
+                event_sink=event_sink,
+            )
+            return self._truth_outcome(result)
+        except _ActivationPendingError as exc:
+            return _activation_pending_outcome(exc)
+        except (
+            RuntimeConfigError,
+            RuntimeAssemblyError,
+            AgentError,
+            SessionHistoryError,
+        ) as exc:
+            return _failure(exc)
+        except ValueError:
+            return CommandOutcome(False, "invalid_thread_id", {})
+
+    def resume(
+        self,
+        turn_id: str | UUID,
+        *,
+        event_sink: EventSink | None = None,
+    ) -> CommandOutcome:
+        try:
+            resolved = UUID(str(turn_id))
+            current = self.assembled.runtime.get_turn(resolved)
+            if current.status in TERMINAL_TURN_STATUSES:
+                # WP-D/R1 residual: a terminal turn may still carry pending
+                # projections (publication failed, possibly before a
+                # restart).  resume is the recovery entry: backfill any
+                # pending delivery decisions, republish idempotently and
+                # expose the fresh status.
+                payload = _turn_document_from_state(current)
+                payload["delivery_backfill"] = self._backfill_terminal_delivery(
+                    current,
+                )
+                payload["result_projections"] = self._publish_result_projections(
+                    current
+                )
+                return CommandOutcome(
+                    True, "turn_already_terminal", payload,
+                )
+            if current.status is TurnStatus.RUNNING:
+                claimed = self._claim_stale(resolved)
+                result = self._execute(
+                    claimed.turn.turn_id, claimed.turn.version, event_sink,
+                )
+                return self._truth_outcome(result)
+            result = self._execute(resolved, current.version, event_sink)
+            return self._truth_outcome(result)
+        except _ActivationPendingError as exc:
+            return _activation_pending_outcome(exc)
+        except DeliveryRecoveryError as exc:
+            # Plan B SPEC-3: the turn is NOT terminalized - paused/pending
+            # deliveries stay recoverable through this same entry.
+            return CommandOutcome(
+                False,
+                exc.code,
+                {"turn_id": str(turn_id), "detail": exc.detail},
+            )
+        except (RuntimeConfigError, RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except (ValueError, AttributeError):
+            return CommandOutcome(False, "invalid_turn_id", {})
+
+    def cancel(self, turn_id: str | UUID) -> CommandOutcome:
+        try:
+            resolved = UUID(str(turn_id))
+            current = self.assembled.runtime.get_turn(resolved)
+            if current.status in TERMINAL_TURN_STATUSES:
+                return CommandOutcome(
+                    True, "turn_already_terminal",
+                    _turn_document_from_state(current),
+                )
+            updated = self.assembled.runtime.cancel_turn(
+                current.turn_id,
+                "operator-cancel",
+                expected_version=current.version,
+            )
+            return CommandOutcome(
+                True, "turn_cancelled", _turn_document_from_state(updated),
+            )
+        except (RuntimeAssemblyError, AgentError) as exc:
+            return _failure(exc)
+        except ValueError:
+            return CommandOutcome(False, "invalid_turn_id", {})
+
+    def _backfill_terminal_delivery(self, turn) -> dict:
+        """Best-effort delivery backfill for a terminal turn (recovery
+        entry); state is surfaced, never swallowed."""
+
+        try:
+            from ..recovery.context import pending_delivery_calls
+            from ..recovery.delivery import backfill_delivery_decisions
+
+            store = self.assembled.store
+            stream = StreamId("run-execution", turn.turn_id)
+            events = []
+            cursor = -1
+            while True:
+                page = store.read_stream(
+                    stream, after_version=cursor, limit=500,
+                )
+                if not page:
+                    break
+                events.extend(page)
+                cursor = page[-1].stream_version
+                if len(page) < 500:
+                    break
+            state = pending_delivery_calls(events)
+            if not state["pending"] and not state["legacy_test_facts"]:
+                return {"backfilled": 0, "pending": 0}
+            turn_page = store.read_stream(
+                StreamId("turn", turn.turn_id), after_version=-1, limit=500,
+            )
+            if not turn_page:
+                return {"backfilled": 0, "pending": len(state["pending"])}
+            head = turn_page[-1]
+            result = backfill_delivery_decisions(
+                store,
+                turn_id=turn.turn_id,
+                thread_id=turn.thread_id,
+                run_id=turn.current_run_id,
+                events=events,
+                turn_fence=(head.stream_version, head.event_type, None),
+            )
+            return result
+        except DeliveryRecoveryError as exc:
+            return {"error": exc.code, "reason": exc.reason, **exc.detail}
+
+    def _finalize_result(self, result: TurnWorkerResult) -> CommandOutcome:
+        self._record_turn_conclusion(result.turn)
+        self._publish_result_projections(result.turn)
+        return self._truth_outcome(result)
+
+    def _execute(
+        self,
+        turn_id: UUID,
+        version: int,
+        event_sink: EventSink | None,
+    ) -> TurnWorkerResult:
+        execution = self._ensure_execution_plane()
+        worker = (
+            # Audit F16: chat/resume turns must keep the D22 anti-hallucination
+            # claim gate the first chat turn already has (chat passes
+            # claim_gate=True); the resume path used the default False.
+            execution.build_worker((), task_mode=False, claim_gate=True)
+            if turn_id in self._chat_turn_ids
+            else execution.worker
+        )
+        result = worker.execute(
+            turn_id,
+            version,
+            event_sink=event_sink,
+        )
+        self._record_turn_conclusion(result.turn)
+        self._publish_result_projections(result.turn)
+        return result
+
+    def _truth_outcome(self, result: TurnWorkerResult) -> CommandOutcome:
+        truth = RuntimeTruthVerifier(
+            self.assembled.runtime, self.assembled.store
+        ).read(result.turn.turn_id)
+        payload = _turn_document_from_state(truth.turn)
+        payload.update({
+            "run_id": None if truth.run is None else str(truth.run.run_id),
+            "run_status": None if truth.run is None else truth.run.status.value,
+            "evidence_digest": (
+                None if truth.completion_evidence is None
+                else truth.completion_evidence.evidence_digest
+            ),
+            "ledger_uncertain": truth.ledger_uncertain,
+            "workspace_uncertain": truth.workspace_uncertain,
+            # WP-D/R1: projection publication state must ride every turn
+            # outcome; a turn is never reported as fully closed while a
+            # projection is pending or failed (or the scan errored).
+            "result_projections": self._projection_publications.get(
+                result.turn.turn_id,
+            ) or {
+                "published": 0,
+                "failed": 0,
+                "pending": [],
+                "scan_error": None,
+                "untrusted": 0,
+                "unverified": 0,
+                "revoked": 0,
+            },
+        })
+        return CommandOutcome(
+            truth.turn.status is TurnStatus.COMPLETED
+            and not truth.ledger_uncertain and not truth.workspace_uncertain,
+            truth.outcome_code,
+            payload,
+        )
+
+    def _claim_stale(self, turn_id: UUID):
+        checkpoints = CheckpointStore(self.assembled.store)
+        matches = [
+            item
+            for item in RecoveryCoordinator(
+                self.assembled.runtime,
+                checkpoints,
+                owner_id=f"{self.config.owner_id}-resume",
+                lease_seconds=self.config.lease_seconds,
+            ).list_recoverable_turns()
+            if item.turn_id == turn_id
+        ]
+        if not matches:
+            raise RuntimeAssemblyError("turn_not_recoverable")
+        return RecoveryCoordinator(
+            self.assembled.runtime,
+            checkpoints,
+            owner_id=f"{self.config.owner_id}-resume",
+            lease_seconds=self.config.lease_seconds,
+            tool_recovery=ToolRecoveryManager(self.assembled.ledger),
+        ).claim_stale(matches[0], force=True)

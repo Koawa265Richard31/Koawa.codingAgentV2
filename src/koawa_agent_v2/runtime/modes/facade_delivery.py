@@ -18,15 +18,20 @@ from ...authorization.approval_service import (
 )
 from ...errors import AgentError
 from ...workspace.delivery_journal import DeliveryJournal
-from .facade_documents import KIND_DELIVERY
+from .facade_documents import (
+    KIND_DELIVERY,
+    ModeOutcome,
+    delivery_request_outcome,
+    is_stale_delivery_code,
+    resolve_subject_outcome,
+)
 
-__all__ = ["apply_delivery", "model_delivery_status", "prepare_delivery"]
-
-_STALE_DELIVERY_CODES = frozenset({
-    "sandbox_write_delivery_not_prepared",
-    "sandbox_write_delivery_version_mismatch",
-    "workspace_delivery_snapshot_changed",
-})
+__all__ = [
+    "apply_delivery",
+    "model_delivery_status",
+    "prepare_delivery",
+    "resolve_delivery_record",
+]
 
 
 def prepare_delivery(
@@ -35,7 +40,7 @@ def prepare_delivery(
     *,
     integration_receipt_ref: object,
     test_passed: bool,
-) -> dict[str, Any]:
+) -> ModeOutcome:
     """准备模式请求并持久化其待处理审批。"""
 
     if mode is None:
@@ -52,8 +57,29 @@ def prepare_delivery(
         request=payload,
     )
     if record.status is SubjectApprovalStatus.GRANTED:
-        return apply_delivery(approvals, mode, record)
-    return DeliveryJournal(approvals).document(record)
+        document = apply_delivery(approvals, mode, record)
+    else:
+        document = DeliveryJournal(approvals).document(record)
+    return delivery_request_outcome(document)
+
+
+def resolve_delivery_record(
+    approvals: ApprovalService,
+    mode: object | None,
+    record: SubjectApprovalRecord,
+    *,
+    approved: bool,
+    expected_version: int | None,
+) -> ModeOutcome:
+    """落定并应用一条交付 subject 审批。"""
+
+    return resolve_subject_outcome(
+        approvals,
+        record,
+        approved=approved,
+        expected_version=expected_version,
+        apply=lambda settled: apply_delivery(approvals, mode, settled),
+    )
 
 
 def model_delivery_status(
@@ -112,7 +138,7 @@ def apply_delivery(
                  "request_id": str(record.request_id),
                  "status": "outcome_unknown", "error": code},
             )
-        elif code in _STALE_DELIVERY_CODES or "mismatch" in code:
+        elif is_stale_delivery_code(code):
             _record_best_effort(
                 approvals, record, "stale",
                 {"kind": "workspace_delivery",
