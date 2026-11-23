@@ -187,6 +187,39 @@ while True:
             if owned is not None:
                 owned.close_handles()
 
+    def test_close_is_bounded_while_a_reader_is_blocked_on_a_hanging_child(self) -> None:
+        """The shared deadline bounds close() itself.
+
+        A reader blocked in readline() holds the stdout lock, so closing that
+        pipe synchronously waits for the child to exit.  close() must return
+        at its deadline with the outcome unknown, and close the handles from
+        a helper once the readers end.
+        """
+        transport = self._transport(
+            extra_env={"KOAWA_MCP_FIXTURE_SHUTDOWN_HANG_MS": "3000"},
+            shutdown=0.2,
+        )
+        session = McpSession("shutdown_hang_bound", transport, request_timeout=2.0)
+        session.connect()
+        owned = transport._owned  # retain an exact process handle for cleanup
+        try:
+            started = time.monotonic()
+            session.close()
+            elapsed = time.monotonic() - started
+            # The child ignores EOF for 3 s; the shared deadline is 0.2 s.
+            self.assertLess(elapsed, 1.5)
+            report = transport.close_report()
+            self.assertFalse(report.process_exited)
+            self.assertTrue(report.uncertain)
+        finally:
+            if owned is not None and owned.poll() is None:
+                owned.kill_tree(deadline=time.monotonic() + 5.0)
+        # The readers end once the child is gone; the deferred close follows.
+        limit = time.monotonic() + 5.0
+        while not owned.stdout.closed and time.monotonic() < limit:
+            time.sleep(0.01)
+        self.assertTrue(owned.stdout.closed)
+
     def test_close_cancels_inflight_call_at_real_process_boundary(self) -> None:
         transport = self._transport(
             extra_env={"KOAWA_MCP_FIXTURE_CALL_DELAY_MS": "2000"},
