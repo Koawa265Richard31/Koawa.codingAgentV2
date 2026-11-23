@@ -809,6 +809,15 @@ class ApprovalService:
             or current.claimant_run_id != context.run_id
             or not self._claim_matches(current, action)
         ):
+            # ``current`` is a snapshot while the stream read above is live,
+            # so the claim this caller holds may have finished in between (a
+            # same-run duplicate lost the race).  Decide on a fresh load: the
+            # loser then observes the same "already executed" outcome as one
+            # that arrives while the winner is still in flight, instead of a
+            # fence conflict that would read as "different semantics".
+            latest = self.ledger.load(record.execution_id)
+            if self._claim_finished(latest, record, action, context):
+                raise ToolOutcomeBlocked("tool_claim_already_executed")
             raise ToolLedgerConflict("authorized_execution_fence_rejected")
         command_id = uuid4()
         observed_at = self._observed_at(None)
@@ -1181,6 +1190,51 @@ class ApprovalService:
             and latest.payload.get("principal_id") == action.principal.principal_id
             and latest.payload.get("policy_version") == action.policy_version
         )
+
+    def _claim_finished(
+        self,
+        current: ToolExecutionRecord | None,
+        record: ToolExecutionRecord,
+        action: ResolvedAction,
+        context: ToolExecutionContext,
+    ) -> bool:
+        """Whether ``record`` is a stale snapshot of a claim that has since
+        finished under the same run and the same action.
+
+        Called on a fresh load after the fence check failed: a finished
+        record keeps its claim fields, so the claim is checked on them; the
+        action is bound through the claim event that issued the token,
+        because the stream's latest event is the terminal one by now.
+        """
+        from ..ledger.protocol import ToolExecutionState
+
+        if (
+            current is None
+            or current.state not in (
+                ToolExecutionState.SUCCEEDED, ToolExecutionState.FAILED,
+            )
+            or record.claim_token is None
+            or current.claim_token != record.claim_token
+            or current.claim_epoch != record.claim_epoch
+            or current.claimant_run_id != context.run_id
+        ):
+            return False
+        events = self._read_all(StreamId("tool-execution", record.execution_id))
+        for event in reversed(events):
+            if event.event_type in (
+                "tool.execution-claimed.v1",
+                "tool.execution-reclaimed.v1",
+            ):
+                return (
+                    event.payload.get("claim_token") == str(record.claim_token)
+                    and event.payload.get("action_digest") == action.action_digest
+                    and (
+                        event.payload.get("principal_id")
+                        == action.principal.principal_id
+                    )
+                    and event.payload.get("policy_version") == action.policy_version
+                )
+        return False
 
     def _read_all(self, stream: StreamId) -> tuple:
         values = []
