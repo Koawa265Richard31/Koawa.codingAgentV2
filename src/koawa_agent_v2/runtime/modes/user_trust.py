@@ -41,6 +41,7 @@ from ...workspace.user_trust_session import (
     McpGrant,
     UserTrustSession,
 )
+from .wiring import ModeWiring, WiringCall
 
 USER_TRUST_MODE: Final[str] = "user_trust"
 
@@ -74,6 +75,38 @@ WIRING_REQUIREMENTS: Final[str] = (
 )
 
 _CONSTRUCTION_TOKEN: Final[object] = object()
+
+#: 本档位的机器可校验装配事实：源符号 → 生产调用方。
+WIRING: Final[ModeWiring] = ModeWiring(
+    mode="user_trust",
+    production_calls=(
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.user_trust",
+            symbol="UserTrustMode",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.user_trust_tools",
+            symbol="tool_surface_gate",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.user_trust_tools",
+            symbol="mcp_call_gate",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.user_trust",
+            symbol="apply_read_expansion",
+            caller_module="koawa_agent_v2.runtime.modes.facade_expansion",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.user_trust",
+            symbol="apply_mcp_expansion",
+            caller_module="koawa_agent_v2.runtime.modes.facade_expansion",
+        ),
+    ),
+)
 
 
 def _mount_declarations(value: object) -> tuple[object, ...]:
@@ -166,6 +199,11 @@ class UserTrustMode:
     def mode(self) -> str:
         """档位标识；恒为 ``"user_trust"``。"""
         return USER_TRUST_MODE
+
+    @property
+    def wiring(self) -> ModeWiring:
+        """本档位的结构化装配声明；与模块级 :data:`WIRING` 是同一对象。"""
+        return WIRING
 
     @property
     def mounts(self) -> tuple[MountGrant, ...]:
@@ -293,6 +331,7 @@ def apply_mcp_expansion(
 
 __all__ = [
     "USER_TRUST_MODE",
+    "WIRING",
     "WIRING_REQUIREMENTS",
     "UserTrustMode",
     "apply_mcp_expansion",

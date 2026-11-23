@@ -4,17 +4,11 @@
 的既有事件路径),本模块零新事件:
 
 - ``SingleShotChildProvider`` —— 把模型客户端适配成调度器期望的
-  ``provider.run(task, tool_allowlist)`` 形状:单发模型调用(子 Agent 继承
-  父 Agent 的模型,单配置 v1,维护者确认 2026-11-22;无工具执行,输出
-  调研/结论文本)。
-- ``SingleShotTurnExecutor`` —— 调度器执行适配:ChildTurnRequest →
-  ChildTurnOutcome(completed/failed),记录最近一次子回合文本供工具回执。
-- ``DelegationTool`` —— ``dispatch_child_task`` 内置工具:父 Agent 在回合中
-  调用;参数里的 scopes/change_scope 就是父 Agent 决定的子权限(必须 ⊆ 父
-  权限,越界被既有 spawn 门拒绝);Runtime 固定发起方身份投递 TASK。
-- ``ThreadDelegationRuntime`` —— 线程级惰性装配:每会话线程一次性签发根
-  Agent(F2:thread 绑定 + owner 匹配),构造 TaskDispatcher、TurnSlotPool
-  与 AgentScheduler,并阻塞执行子回合。
+  ``provider.run(task, tool_allowlist)`` 形状(只读调研结论)。
+- ``TurnWorkerChildExecutor`` —— 子回合执行适配:交给真实 TurnWorker。
+- ``DelegationTool`` —— ``dispatch_child_task`` 内置工具;Runtime 固定发
+  起方身份投递 TASK,权限必须 ⊆ 父权限。
+- ``ThreadDelegationRuntime`` —— 线程级惰性装配:根 Agent 签发 + 调度器。
 """
 
 from __future__ import annotations
@@ -32,10 +26,10 @@ from ..model.protocol import (
     UserMessage,
 )
 from ..model.stream import assemble_model_stream
-from ..agents.graph import AgentError, AgentState, ContextMode
-from ..agents.messages import MessageKind
-from ..agents.scheduler import AgentScheduler, ChildTurnOutcome, ProviderChildTurnExecutor
+from ..agents.graph import AgentError, ContextMode
+from ..agents.scheduler import AgentScheduler, ChildTurnOutcome
 from ..agents.turn_dispatch import TaskDispatcher
+from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
 
 _DELEGATE_SYSTEM = (
@@ -97,32 +91,29 @@ class SingleShotChildProvider:
 
 @dataclass(frozen=True, slots=True)
 class DelegationArguments:
-    """派单参数,对齐 multi-agent-turn-design.md:「任务、路径、工具和起点」。
-
-    权限由父 Agent 决定,必须 ⊆ 父权限;起点快照 v1 只收参数面,
-    完整快照谱系随 #36。
-    """
+    """派单参数:任务、路径、工具和起点;权限由父 Agent 决定且必须 ⊆ 父权限。"""
 
     task: str
     paths: tuple[str, ...] = ()
     tools: tuple[str, ...] = ()
-    start_commit: str | None = None
+    # 空串等价于未声明起点（schema 只支持 string，故不用 None）。
+    start_commit: str = ""
     scopes: tuple[str, ...] = ()
 
 
 class TurnWorkerChildExecutor:
-    """子回合 = 完整回合:把 Scheduler 创建的子 Turn 交给真实 TurnWorker + AgentLoop。
+    """子回合 = 完整回合:把 Scheduler 创建的子 Turn 交给真实 TurnWorker。
 
-    设计稿(受理节):Scheduler 领件后创建与 message_id 绑定的独立子 Turn,
-    交给现有 TurnWorker 和 AgentLoop —— 子回合走与主回合相同的全部门
-    (D22 claim / D5 验证 / R4 计量),读码、改码、跑测试在自己的线程里完成。
-    模型继承父 Agent(单配置 v1,#42 决策);并发子回合的独立 Loop 谱系与
-    workspace 隔离属 #36 后续。
+    子回合走与主回合相同的全部门(D22 claim / D5 验证 / R4 计量);并发
+    子回合的独立 Loop 谱系与 workspace 隔离属 #36 后续。
     """
 
-    def __init__(self, build_worker, runtime) -> None:
+    def __init__(self, build_worker, runtime, child_workspace=None) -> None:
         self._build_worker = build_worker
         self._runtime = runtime
+        # 可选:在 build_worker 之前准备子回合工作区（workspace_write 交付
+        # 接线）。失败即子回合失败，不重试、不投递。
+        self._child_workspace = child_workspace
         self.last_final_text: str | None = None
         self.last_turn_status: str | None = None
 
@@ -138,6 +129,13 @@ class TurnWorkerChildExecutor:
                 error_code="delegation:worker_not_attached",
             )
         turn = self._runtime.get_turn(request.turn_id)
+        if self._child_workspace is not None:
+            prepared = self._prepare_child_workspace(request, turn)
+            if not prepared:
+                return ChildTurnOutcome(
+                    status="failed",
+                    error_code="workspace_write_child_prepare_failed",
+                )
         seed = UserMessage(
             input_id=f"delegate-task:{request.turn_id}",
             content=request.task_ref,
@@ -162,6 +160,19 @@ class TurnWorkerChildExecutor:
             error_code=error_code,
         )
 
+    def _prepare_child_workspace(self, request, turn) -> bool:
+        """调用子工作区准备回调；异常或显式 False 都按失败闭合。"""
+
+        try:
+            prepared = self._child_workspace(
+                parent_agent_id=request.parent_agent_id,
+                agent_id=request.child_agent_id,
+                run_id=turn.current_run_id,
+            )
+        except Exception:
+            return False
+        return prepared is not False
+
 
 class ThreadDelegationRuntime:
     """一个会话线程的惰性委派装配:根 Agent 签发 + 调度器 + 阻塞子回合。"""
@@ -175,25 +186,32 @@ class ThreadDelegationRuntime:
         provider: str,
         model: str,
         max_output_tokens: int = 4096,
-        max_in_flight: int = 4,
+        max_in_flight: int | None = None,
+        build_worker=None,
+        child_workspace=None,
+        turn_executor=None,
     ) -> None:
         self._control = control
         self._runtime = runtime
-        self._client = client
-        self._provider_name = provider
-        self._model = model
-        self._max_output_tokens = max_output_tokens
         self._roots: dict[str, Any] = {}
         self._root_runs: dict[str, Any] = {}
-        self._children: dict[str, Any] = {}
+        self._recovered_threads: set[str] = set()
         self._counter = 0
         self._provider_adapter = SingleShotChildProvider(
             client, provider=provider, model=model,
             max_output_tokens=max_output_tokens,
         )
         self.dispatcher = TaskDispatcher(control)
-        self.slots = TurnSlotPool(max_in_flight)
-        self.turn_executor = TurnWorkerChildExecutor(None, runtime)
+        # None = 不设上限（slots=None）；否则全 Runtime 唯一一个 TurnSlotPool，
+        # 同时交给调度器与恢复器，父子回合共享名额。
+        self.slots = (
+            None if max_in_flight is None else TurnSlotPool(max_in_flight)
+        )
+        self.turn_executor = (
+            TurnWorkerChildExecutor(build_worker, runtime, child_workspace)
+            if turn_executor is None
+            else turn_executor
+        )
         self.scheduler = AgentScheduler(
             control,
             provider=self._provider_adapter,
@@ -201,6 +219,9 @@ class ThreadDelegationRuntime:
             slots=self.slots,
             turn_executor=self.turn_executor,
             lease_seconds=3600,
+        )
+        self.recovery = ChildTurnRecovery(
+            control, runtime, slots=self.slots, lease_seconds=3600,
         )
 
     def attach(self, assembled) -> None:
@@ -215,6 +236,23 @@ class ThreadDelegationRuntime:
     @property
     def last_child_result(self) -> str | None:
         return self.turn_executor.last_final_text
+
+    def recover_children(self, root_agent_id) -> tuple:
+        """用既有 ChildTurnRecovery 逐个恢复根 Agent 的直接子 Agent（不执行）。"""
+
+        return tuple(
+            self.recovery.recover(record.agent_id)
+            for record in self._control.graph.children(root_agent_id)
+        )
+
+    def recover_thread(self, thread_id) -> tuple:
+        """恢复本进程已知根 Agent 的子回合；未知线程返回空（不签发根）。"""
+
+        key = str(thread_id)
+        root = self._roots.get(key)
+        if root is None:
+            return ()
+        return self.recover_children(root.agent_id)
 
     def _root_for_thread(self, thread_id):
         """F2:根 Agent 由会话签发(thread 绑定 + owner 匹配),每线程一次。"""
@@ -262,6 +300,10 @@ class ThreadDelegationRuntime:
         turn = self._runtime.get_turn(turn_id)
         thread_id = turn.thread_id
         root, root_run = self._root_for_thread(thread_id)
+        if str(thread_id) not in self._recovered_threads:
+            # 首次拿到根后先恢复上次崩溃遗留的子回合事实，再开始新委派。
+            self.recover_children(root.agent_id)
+            self._recovered_threads.add(str(thread_id))
         self._counter += 1
         delegate_name = f"delegate-{self._counter}"
         child = self._control.spawn_agent(
@@ -289,7 +331,7 @@ class ThreadDelegationRuntime:
         )
         outcome = self.scheduler.run_turn(child.agent_id)
         state = getattr(outcome, "state", "unknown")
-        result_text = self.turn_executor.last_result or ""
+        result_text = self.turn_executor.last_final_text or ""
         return {
             "child_agent_id": str(child.agent_id),
             "child_state": state,
@@ -322,7 +364,7 @@ class DelegationTool:
                 task=arguments.task,
                 paths=paths,
                 tools=tools,
-                start_commit=arguments.start_commit,
+                start_commit=arguments.start_commit or None,
                 scopes=scopes,
             )
         except AgentError as error:

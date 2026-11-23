@@ -32,7 +32,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from ...approval_decision import ApprovalDecision, ApprovalSubjectKind
 from ...errors import AgentError
@@ -99,8 +99,41 @@ from .sandbox_write_support import (
     _resolved_path,
     _workspace_refs,
 )
+from .wiring import ModeWiring, WiringCall
 
-__all__ = ["SandboxWriteMode", "SandboxWriteModeError", "WorkspaceBinding"]
+__all__ = ["WIRING", "SandboxWriteMode", "SandboxWriteModeError", "WorkspaceBinding"]
+
+#: 本档位的机器可校验装配事实：源符号 → 生产调用方。
+WIRING: Final[ModeWiring] = ModeWiring(
+    mode="sandbox_write",
+    production_calls=(
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.sandbox_write",
+            symbol="SandboxWriteMode",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.sandbox_write_lane",
+            symbol="SandboxWriteLaneMixin.prepare_delivery",
+            caller_module="koawa_agent_v2.runtime.modes.facade_delivery",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.sandbox_write",
+            symbol="SandboxWriteMode.resolve_delivery",
+            caller_module="koawa_agent_v2.runtime.modes.facade_delivery",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.sandbox_write",
+            symbol="SandboxWriteMode.tool_binding",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.sandbox_write",
+            symbol="SandboxWriteMode.test_binding",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +199,11 @@ class SandboxWriteMode(SandboxWriteLaneMixin):
             f"SandboxWriteMode(version={self._version!r}, "
             f"prepared={self._request is not None!r})"
         )
+
+    @property
+    def wiring(self) -> ModeWiring:
+        """本档位的结构化装配声明；与模块级 :data:`WIRING` 是同一对象。"""
+        return WIRING
 
     # ------------------------------------------------------------------ 装配
 

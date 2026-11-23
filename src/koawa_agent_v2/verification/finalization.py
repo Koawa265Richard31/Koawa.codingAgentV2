@@ -246,9 +246,7 @@ class VerificationLedger:
                 latest_by_profile[profile_id].result.backend == "host"
                 for profile_id in self._required_test_profiles
             ):
-                payload["warning"] = (
-                    "host_runner_dev_only_until_d8_container_sandbox"
-                )
+                payload["warning"] = "host_test_runner_used"
             encoded = json.dumps(
                 payload,
                 ensure_ascii=False,

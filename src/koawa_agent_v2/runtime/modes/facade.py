@@ -18,6 +18,8 @@ from ...authorization.approval_service import (
 )
 from ...errors import AgentError
 from ...model.protocol import InstructionMessage, InstructionRole
+from ...workspace.write_back import WriteBackError
+from . import workspace_write_delivery
 from .facade_delivery import (
     apply_delivery,
     model_delivery_status,
@@ -47,7 +49,9 @@ __all__ = [
 class ModeRuntimeFacade:
     """``runtime.app`` 唯一允许接触的档位感知对象。"""
 
-    __slots__ = ("approvals", "sandbox_write_mode", "_expansion")
+    __slots__ = (
+        "approvals", "sandbox_write_mode", "workspace_write", "_expansion",
+    )
 
     def __init__(
         self,
@@ -56,6 +60,7 @@ class ModeRuntimeFacade:
         read_only_mode: object | None = None,
         user_trust_mode: object | None = None,
         sandbox_write_mode: object | None = None,
+        workspace_write: object | None = None,
         refresh_read_only: Callable[[object], object] | None = None,
         refresh_user_trust: Callable[[object], object] | None = None,
     ) -> None:
@@ -63,6 +68,7 @@ class ModeRuntimeFacade:
             raise TypeError("approvals must be ApprovalService")
         self.approvals = approvals
         self.sandbox_write_mode = sandbox_write_mode
+        self.workspace_write = workspace_write
         self._expansion = ExpansionModes(
             approvals=approvals,
             read_only=read_only_mode,
@@ -79,6 +85,7 @@ class ModeRuntimeFacade:
         return (
             self._expansion.read_only is not None
             or self.sandbox_write_mode is not None
+            or self.workspace_write is not None
         )
 
     def context(self) -> tuple[InstructionMessage, ...]:
@@ -201,6 +208,53 @@ class ModeRuntimeFacade:
             expected_version=expected_version,
         )
 
+    # --------------------------------------------- workspace write delivery
+
+    def finalize_workspace_write(
+        self,
+        *,
+        turn_id: object,
+        agent_id: object | None = None,
+        run_id: object | None = None,
+    ) -> ModeOutcome:
+        """把成功 Turn 的候选整份写回宿主；未选中该档时返回 not_applicable。
+
+        写回是免审批的：三条件门只在 ``WriteBackEngine`` 内判定，本方法不写
+        审批记录。失败只暴露稳定错误码。
+        """
+
+        mode = self.workspace_write
+        if mode is None:
+            return ModeOutcome(True, "not_applicable", {"applied": False})
+        if agent_id is None or run_id is None:
+            resolve_identity = getattr(mode, "root_identity", None)
+            identity = (
+                resolve_identity() if callable(resolve_identity) else None
+            )
+            if identity is None:
+                return ModeOutcome(
+                    False, "workspace_write_candidate_missing",
+                    {"applied": False},
+                )
+            agent_id, run_id = identity
+        try:
+            document = workspace_write_delivery.finalize(
+                mode,
+                turn_id=turn_id,
+                agent_id=agent_id,
+                run_id=run_id,
+            )
+        except (AgentError, WriteBackError) as error:
+            return ModeOutcome(False, error.code, {"applied": False})
+        if not document.get("applied"):
+            return ModeOutcome(True, "workspace_write_no_changes", document)
+        code = (
+            "workspace_write_replayed"
+            if document.get("replayed")
+            else "workspace_write_applied"
+        )
+        return ModeOutcome(True, code, document)
+
     # ------------------------------------------------------- subject dispatch
 
     def resolve_subject(
@@ -263,6 +317,7 @@ def build_mode_facade(
         read_only_mode=getattr(assembled, "read_only_mode", None),
         user_trust_mode=getattr(assembled, "user_trust_mode", None),
         sandbox_write_mode=getattr(assembled, "sandbox_write_mode", None),
+        workspace_write=getattr(assembled, "workspace_write_session", None),
         refresh_read_only=refresh_read_only,
         refresh_user_trust=refresh_user_trust,
     )

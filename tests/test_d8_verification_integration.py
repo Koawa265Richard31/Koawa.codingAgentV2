@@ -208,7 +208,7 @@ class D8VerificationIntegrationTest(unittest.TestCase):
         )
         self.assertEqual("host", report["test"]["backend"])
         self.assertEqual(
-            "host_runner_dev_only_until_d8_container_sandbox",
+            "host_test_runner_used",
             report["warning"],
         )
 

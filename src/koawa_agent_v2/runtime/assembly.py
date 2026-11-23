@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ..authorization.approval_service import ApprovalService
+from ..agents.control import AgentControlPlane
 from ..control.durable_json import CanonicalTextPolicy
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
@@ -97,6 +98,7 @@ from .config import (
     resolve_api_key,
 )
 from .modes.model_context import model_instructions, workspace_scope
+from .loop_factory import AgentLoopFactory, build_agent_loop
 
 _logger = logging.getLogger(__name__)
 
@@ -121,6 +123,9 @@ READ_TOOL_NAMES = (
     # registered-but-dead failure class as F15 if omitted here.
     "read_result_projection",
     "search_result_projections",
+    # Lane F: 委派入口由父回合调用。它只签发受限子 Agent 并排队 TASK，
+    # 子权限必须 ⊆ 父权限；不直接改写工作区，故按 READ_ONLY 授权/恢复。
+    "dispatch_child_task",
 )
 WRITE_TOOL_NAMES = ("apply_patch",)
 TEST_TOOL_NAMES = ("run_test_profile",)
@@ -136,6 +141,9 @@ _USER_TRUST_BUILTIN_TOOL_IDS = (
     "run_test_profile",
     "finalize_task",
     "update_plan",
+    # Lane F: user_trust 也接委派；子 Agent 的工作区准备仍由档位会话 gate
+    # 约束，工具面必须显式列入，否则会被 tool_surface_gate 拒绝。
+    "dispatch_child_task",
 )
 
 
@@ -165,6 +173,12 @@ class AssembledRuntime:
     checkpoint_store: CheckpointStore
     correlation_id: object
     loop: AgentLoop
+    # 每 Turn 独立 Loop 的工厂；装配 `loop` 只作为原型供既有直接调用者。
+    loop_factory: object | None = None
+    # 线程级委派运行时（read_only 明确不接委派，保持 None）。
+    delegation: object | None = None
+    # 下一张单注入：子回合工作区准备回调（agent_id/run_id 维度）。
+    child_workspace_provider: object | None = None
     mcp_sessions: tuple[tuple[McpServerConfig, McpSession, McpCatalog], ...] = ()
     # D24 W1: thread-lifetime plan board shared by the tool registry and the
     # session projection; durable journal binding happens per session.
@@ -199,41 +213,20 @@ class AssembledRuntime:
         task_mode: bool = True,
         claim_gate: bool = False,
     ) -> TurnWorker:
-        """Build a TurnWorker over the same loop, optionally seeded with history.
+        """Build a fresh TurnWorker over a fresh AgentLoop instance.
 
         task_mode=False drops the D5 completion gate: conversational turns may
         stop without a finalize_task evidence trail (verification_required
-        would otherwise reject any chat reply).
+        would otherwise reject any chat reply).  Each call builds an
+        independent Loop through ``loop_factory``: AgentLoop carries per-turn
+        mutable state, so concurrent parent/child Turns must never share it.
         """
-        loop = self.loop
-        if not task_mode:
-            loop = AgentLoop(
-                self.client,
-                tool_executor=self.executor,
-                completion_gate=None,
-                claim_gate=claim_gate,
-                # Audit S6/F12: chat turns share the same D23 memory budgets;
-                # the worker binds the per-run compaction sink.
-                memory=self.config.memory,
-                limits=AgentLoopLimits(
-                    max_model_rounds=self.config.model_rounds,
-                    max_tool_calls=self.config.max_tool_calls,
-                ),
-                stream_limits=StreamLimits(),
-                trace_sink=self.trace_sink,
-                correlation_id=self.correlation_id,
-                # WP-D/R2: chat turns publish test projections with the same
-                # ordering contract as task turns.
-                result_projection_publisher=getattr(
-                    self.loop, "_result_projection_publisher", None,
-                ),
-            )
-        elif claim_gate:
-            # Audit S6/DS finding: silently ignoring claim_gate for the task
-            # path hid the D22 anti-hallucination gate from task-mode callers.
-            # The task loop enables it permanently instead (see self.loop).
-            if not self.loop._claim_gate:
-                raise RuntimeError("claim_gate requires the task loop to enable it")
+        factory = self.loop_factory
+        if factory is None:
+            raise RuntimeAssemblyError("loop_factory_missing")
+        loop = build_agent_loop(
+            factory, task_mode=task_mode, claim_gate=claim_gate,
+        )
         return TurnWorker(
             self.runtime,
             loop,
@@ -246,6 +239,14 @@ class AssembledRuntime:
             owner_id=self.config.owner_id,
             lease_seconds=self.config.lease_seconds,
         )
+
+    def recover_child_turns(self, thread_id) -> tuple:
+        """恢复该线程已知根 Agent 的子回合；无委派装配时返回空。"""
+
+        delegation = self.delegation
+        if delegation is None:
+            return ()
+        return delegation.recover_thread(thread_id)
 
     def delegation_descriptor(self) -> dict[str, object] | None:
         """Return the mode-owned delegation descriptor, when the mode has one.
@@ -276,6 +277,17 @@ class AssembledRuntime:
             return
         object.__setattr__(self, "_closed", True)
         _close_mcp_sessions([item[1] for item in self.mcp_sessions])
+        # 委派宿主的 keeper 线程与进程内名额不随档位资源回收；基线档也有
+        # delegation，因此无条件关闭（close 幂等）。
+        delegation = self.delegation
+        if delegation is not None:
+            scheduler = getattr(delegation, "scheduler", None)
+            close = getattr(scheduler, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:
+                    _logger.warning("delegation close failed: %r", exc)
         if self.config.workspace_mode is not None:
             _close_mode_resources(self)
 
@@ -311,6 +323,8 @@ class ControlPlaneRuntime:
     staging_root: Path
     # read_only/sandbox_write 不要求宿主是 Git 仓库，因此允许为 None。
     git: GitFacade | None
+    # 全 Runtime 唯一的 AgentControlPlane（owner 与 ThreadRuntime 一致）。
+    agent_control: AgentControlPlane | None = None
     read_only_mode: object | None = None
     # True only when sandbox_write was explicitly selected; lets the app
     # reject delivery commands before lazily assembling a non-sandbox plane.
@@ -523,7 +537,16 @@ def assemble_control_plane(
         runtime = ThreadRuntime(
             store,
             actor="p0-runtime",
+            # F2: sessions record the configured owner; the AgentControlPlane
+            # below issues roots only from sessions carrying the same owner.
+            owner_id=config.owner_id,
             text_policy=CanonicalTextPolicy.from_ingress(config.durable_limits),
+        )
+        # 全 Runtime 唯一的控制面；owner 必须与 ThreadRuntime 一致。
+        agent_control = AgentControlPlane(
+            store,
+            owner_id=config.owner_id,
+            root_principal_id="root",
         )
         ledger = ToolLedgerStore(store)
         approvals = ApprovalService(
@@ -576,6 +599,7 @@ def assemble_control_plane(
             activation=activation,
             staging_root=staging_root,
             git=git,
+            agent_control=agent_control,
             read_only_mode=read_only_mode,
             sandbox_write_enabled=(
                 config.workspace_mode is WorkspaceMode.SANDBOX_WRITE
@@ -751,6 +775,7 @@ def _finish_execution_plane(
     read_only: bool = False,
     tool_gate: Callable[[object], None] | None = None,
     mcp_gate: Callable[[McpServerConfig, McpBinding, object], None] | None = None,
+    policy_builder: Callable[[Sequence[PolicyRule]], PolicyEngine] | None = None,
     mode_fields: Mapping[str, object] | None = None,
 ) -> AssembledRuntime:
     """Shared tail: executor + client + loop + worker + AssembledRuntime."""
@@ -773,6 +798,7 @@ def _finish_execution_plane(
         read_only=read_only,
         tool_gate=tool_gate,
         mcp_gate=mcp_gate,
+        policy_builder=policy_builder,
     )
     if model_client is None:
         key = api_key if api_key is not None else resolve_api_key(config.provider)
@@ -786,8 +812,9 @@ def _finish_execution_plane(
             raise RuntimeAssemblyError("invalid_model_client")
         client = model_client
     instructions = model_instructions(config.system_prompt, config.workspace_mode)
-    loop = AgentLoop(
-        client,
+    # 所有 Loop 参数只在此处集中一次；build_worker 每 Turn 经工厂新建实例。
+    loop_factory = AgentLoopFactory(
+        client=client,
         tool_executor=executor,
         completion_gate=(registry if completion_gate is None and not read_only else completion_gate),
         # Audit S6 (DS smoke finding): the task path must keep the D22
@@ -814,6 +841,7 @@ def _finish_execution_plane(
             else _make_projection_publisher(store, runtime, ledger)
         ),
     )
+    loop = build_agent_loop(loop_factory)
     checkpoint_store = control.checkpoint_store
     worker = TurnWorker(
         runtime,
@@ -841,6 +869,7 @@ def _finish_execution_plane(
         checkpoint_store=checkpoint_store,
         correlation_id=correlation_id,
         loop=loop,
+        loop_factory=loop_factory,
         mcp_sessions=mcp_sessions,
         plan_board=plan_board,
         **(dict(mode_fields or {})),
@@ -941,10 +970,13 @@ def _assemble_sandbox_write_plane(
             mode=config.workspace_mode,
         )
         candidate_root = Path(mode.tool_binding().workspace_root)
+        # 测试运行器显式经 mode.test_binding() 绑定同一候选根；两处绑定都
+        # 由模式模块单点校验，避免只声明不消费。
+        test_root = Path(mode.test_binding().workspace_root)
         from .modes.facade_delivery import model_delivery_status
 
         runner = DockerCommandRunner(
-            candidate_root,
+            test_root,
             [_docker_profile(item) for item in config.test_profiles],
             store,
             config.sandbox.image_id,
@@ -1018,7 +1050,14 @@ def _workspace_write_path_gate(session):
 #: Metadata-only retrieval tools are assembly infrastructure, not part of the
 #: task's declared tool dimension; they never touch project files.
 _WORKSPACE_WRITE_ALWAYS_TOOLS = frozenset(
-    {"recall_history", "read_result_projection", "search_result_projections"}
+    {
+        "recall_history",
+        "read_result_projection",
+        "search_result_projections",
+        # 委派入口与检索元数据同类：只签发受限子 Agent，子权限必须
+        # ⊆ 父权限，工具面仍受本任务 grant 约束，不直接改写工作区。
+        "dispatch_child_task",
+    }
 )
 
 
@@ -1058,6 +1097,7 @@ def _assemble_workspace_write_plane(
         raise RuntimeAssemblyError("workspace_write_docker_runner_required")
     if config.sandbox.image_id is None:
         raise RuntimeAssemblyError("docker_image_id_required")
+    from .modes import workspace_write_delivery
     from .modes.workspace_write import WorkspaceWriteSpec, build_workspace_write_mode
     from .modes.workspace_write_spec import DEFAULT_TASK_ID
 
@@ -1140,11 +1180,19 @@ def _assemble_workspace_write_plane(
             reasoning_sink=reasoning_sink,
             tool_gate=_workspace_write_tool_gate(session),
             mcp_gate=_workspace_write_mcp_gate(lambda: session),
+            # 生产策略引擎由会话的出口白名单构造；内置/MCP 规则原样传入。
+            policy_builder=lambda rules: workspace_write_delivery.egress_policy(
+                session, rules
+            ),
             mode_fields={
                 "workspace_write_session": session,
                 "workspace_write_candidate": candidate_root,
                 "workspace_write_agent_id": agent_id,
                 "workspace_write_run_id": run_id,
+                # delegation 的子回合候选入口；worktree 逻辑仍在会话内。
+                "child_workspace_provider": (
+                    workspace_write_delivery.child_workspace_provider(session)
+                ),
             },
         )
     except BaseException:
@@ -1301,6 +1349,35 @@ def _assemble_user_trust_plane(
         raise
 
 
+def _finish_delegation(assembled: AssembledRuntime, control: ControlPlaneRuntime, holder) -> AssembledRuntime:
+    """装配尾部：构造唯一委派运行时并回填 holder / AssembledRuntime。
+
+    handler 在 registry seal 前已注册，读取的正是这个 holder；装配完成后
+    才把线程级运行时放进去。``child_workspace_provider`` 允许后续注入，
+    因此传给执行器的是读取当前字段的 getter，而不是快照。
+    """
+    from .delegation_wiring import build_delegation
+
+    def _child_workspace(**kwargs):
+        provider = assembled.child_workspace_provider
+        return True if provider is None else provider(**kwargs)
+
+    delegation = build_delegation(
+        control.agent_control,
+        assembled.runtime,
+        client=assembled.client,
+        provider=assembled.config.provider.provider,
+        model=assembled.config.provider.model,
+        max_in_flight=assembled.config.max_in_flight_turns,
+        build_worker=assembled.build_worker,
+        child_workspace=_child_workspace,
+    )
+    delegation.attach(assembled)
+    holder.attach(delegation)
+    object.__setattr__(assembled, "delegation", delegation)
+    return assembled
+
+
 def assemble_execution_plane(
     control: ControlPlaneRuntime,
     granted_plan: GrantedExecutionPlan,
@@ -1324,6 +1401,16 @@ def assemble_execution_plane(
     trace = control.trace
     trace_sink = control.trace_sink
     correlation_id = control.correlation_id
+    # 四个 task 档位统一接委派；read_only 是问题型只读面，不接委派。
+    from .delegation_wiring import DelegationHolder, delegation_registrar
+
+    delegation_holder = DelegationHolder()
+    base_registrars = (
+        tuple(post_build_registrars)
+        if isinstance(post_build_registrars, (tuple, list))
+        else (post_build_registrars,)
+    )
+    registrars = (*base_registrars, delegation_registrar(delegation_holder))
     try:
         mode = config.workspace_mode
         if mode is WorkspaceMode.READ_ONLY:
@@ -1334,32 +1421,44 @@ def assemble_execution_plane(
                 reasoning_sink=reasoning_sink,
             )
         if mode is WorkspaceMode.SANDBOX_WRITE:
-            return _assemble_sandbox_write_plane(
+            return _finish_delegation(
+                _assemble_sandbox_write_plane(
+                    control,
+                    model_client=model_client,
+                    api_key=api_key,
+                    reasoning_sink=reasoning_sink,
+                    post_build_registrars=registrars,
+                ),
                 control,
-                model_client=model_client,
-                api_key=api_key,
-                reasoning_sink=reasoning_sink,
-                post_build_registrars=post_build_registrars,
+                delegation_holder,
             )
         if mode is WorkspaceMode.WORKSPACE_WRITE:
-            return _assemble_workspace_write_plane(
+            return _finish_delegation(
+                _assemble_workspace_write_plane(
+                    control,
+                    granted_plan,
+                    model_client=model_client,
+                    api_key=api_key,
+                    reasoning_sink=reasoning_sink,
+                    launcher_builder=launcher_builder,
+                    post_build_registrars=registrars,
+                ),
                 control,
-                granted_plan,
-                model_client=model_client,
-                api_key=api_key,
-                reasoning_sink=reasoning_sink,
-                launcher_builder=launcher_builder,
-                post_build_registrars=post_build_registrars,
+                delegation_holder,
             )
         if mode is WorkspaceMode.USER_TRUST:
-            return _assemble_user_trust_plane(
+            return _finish_delegation(
+                _assemble_user_trust_plane(
+                    control,
+                    granted_plan,
+                    model_client=model_client,
+                    api_key=api_key,
+                    reasoning_sink=reasoning_sink,
+                    launcher_builder=launcher_builder,
+                    post_build_registrars=registrars,
+                ),
                 control,
-                granted_plan,
-                model_client=model_client,
-                api_key=api_key,
-                reasoning_sink=reasoning_sink,
-                launcher_builder=launcher_builder,
-                post_build_registrars=post_build_registrars,
+                delegation_holder,
             )
         # Baseline (no workspace mode configured): byte-for-byte the old path.
         runner = _build_command_runner(config, store)
@@ -1373,7 +1472,7 @@ def assemble_execution_plane(
             git_facade=control.git,
             plan_board=plan_board,
             post_build_registrars=(
-                *post_build_registrars,
+                *registrars,
                 register_retrieval,
             ),
             # Policy gate: configured protected patterns (e.g. "tests/")
@@ -1393,15 +1492,19 @@ def assemble_execution_plane(
                 )
             )
         )
-        return _finish_execution_plane(
+        return _finish_delegation(
+            _finish_execution_plane(
+                control,
+                registry=registry,
+                mcp_sessions=mcp_sessions,
+                mcp_bindings=mcp_bindings,
+                plan_board=plan_board,
+                model_client=model_client,
+                api_key=api_key,
+                reasoning_sink=reasoning_sink,
+            ),
             control,
-            registry=registry,
-            mcp_sessions=mcp_sessions,
-            mcp_bindings=mcp_bindings,
-            plan_board=plan_board,
-            model_client=model_client,
-            api_key=api_key,
-            reasoning_sink=reasoning_sink,
+            delegation_holder,
         )
     except (RuntimeConfigError, RuntimeAssemblyError):
         raise
@@ -1450,8 +1553,8 @@ def refresh_read_only_mode(
             read_only=True,
         )
         config = assembled.config
-        loop = AgentLoop(
-            assembled.client,
+        loop_factory = AgentLoopFactory(
+            client=assembled.client,
             tool_executor=executor,
             completion_gate=None,
             claim_gate=True,
@@ -1465,6 +1568,7 @@ def refresh_read_only_mode(
             correlation_id=assembled.correlation_id,
             result_projection_publisher=None,
         )
+        loop = build_agent_loop(loop_factory)
         worker = TurnWorker(
             assembled.runtime,
             loop,
@@ -1484,6 +1588,7 @@ def refresh_read_only_mode(
     object.__setattr__(assembled, "registry", registry)
     object.__setattr__(assembled, "executor", executor)
     object.__setattr__(assembled, "loop", loop)
+    object.__setattr__(assembled, "loop_factory", loop_factory)
     object.__setattr__(assembled, "worker", worker)
     object.__setattr__(assembled, "read_only_mode", mode)
     close = getattr(old_registry, "close", None)
@@ -1965,6 +2070,7 @@ def _bind_ledger_policy(
     read_only: bool = False,
     tool_gate: Callable[[object], None] | None = None,
     mcp_gate: Callable[[McpServerConfig, McpBinding, object], None] | None = None,
+    policy_builder: Callable[[Sequence[PolicyRule]], PolicyEngine] | None = None,
 ) -> LedgerExecutor:
     definitions = registry.definitions()
     names = tuple(item.name for item in definitions)
@@ -1995,57 +2101,59 @@ def _bind_ledger_policy(
         # read_only 只运行内置 read_file：工具名严格来自实际注册表（未注册的
         # git_diff/update_plan/finalize_task 不进入规则），且不要求
         # workspace.write / sandbox.test scope。读决策保持配置的 read 决策。
-        engine = PolicyEngine(
-            config.policy.policy_version,
-            (
-                PolicyRule(
-                    "builtin-read-allow-or-ask",
-                    config.policy.read_decision,
-                    action_kinds=(ActionKind.BUILTIN_TOOL,),
-                    tool_names=names,
-                    principal_ids=("root",),
-                    side_effect_classes=(SideEffectClass.READ_ONLY,),
-                ),
+        rules: tuple[PolicyRule, ...] = (
+            PolicyRule(
+                "builtin-read-allow-or-ask",
+                config.policy.read_decision,
+                action_kinds=(ActionKind.BUILTIN_TOOL,),
+                tool_names=names,
+                principal_ids=("root",),
+                side_effect_classes=(SideEffectClass.READ_ONLY,),
             ),
-            network_enabled=False,
-            proxy_required=True,
         )
     else:
-        engine = PolicyEngine(
-            config.policy.policy_version,
-            (
-                PolicyRule(
-                    "builtin-read-allow-or-ask",
-                    config.policy.read_decision,
-                    action_kinds=(ActionKind.BUILTIN_TOOL,),
-                    tool_names=READ_TOOL_NAMES,
-                    principal_ids=("root",),
-                    required_scopes=("workspace.read",),
-                    side_effect_classes=(SideEffectClass.READ_ONLY,),
-                ),
-                PolicyRule(
-                    "builtin-patch-allow-or-ask",
-                    config.policy.patch_decision,
-                    action_kinds=(ActionKind.BUILTIN_TOOL,),
-                    tool_names=WRITE_TOOL_NAMES,
-                    principal_ids=("root",),
-                    required_scopes=("workspace.write",),
-                    side_effect_classes=(SideEffectClass.IDEMPOTENT_WRITE,),
-                ),
-                PolicyRule(
-                    "builtin-test-allow-or-ask",
-                    config.policy.test_decision,
-                    action_kinds=(ActionKind.BUILTIN_TOOL,),
-                    tool_names=TEST_TOOL_NAMES,
-                    principal_ids=("root",),
-                    required_scopes=("sandbox.test",),
-                    side_effect_classes=(SideEffectClass.READ_ONLY,),
-                ),
-                *mcp_rules,
+        rules = (
+            PolicyRule(
+                "builtin-read-allow-or-ask",
+                config.policy.read_decision,
+                action_kinds=(ActionKind.BUILTIN_TOOL,),
+                tool_names=READ_TOOL_NAMES,
+                principal_ids=("root",),
+                required_scopes=("workspace.read",),
+                side_effect_classes=(SideEffectClass.READ_ONLY,),
             ),
+            PolicyRule(
+                "builtin-patch-allow-or-ask",
+                config.policy.patch_decision,
+                action_kinds=(ActionKind.BUILTIN_TOOL,),
+                tool_names=WRITE_TOOL_NAMES,
+                principal_ids=("root",),
+                required_scopes=("workspace.write",),
+                side_effect_classes=(SideEffectClass.IDEMPOTENT_WRITE,),
+            ),
+            PolicyRule(
+                "builtin-test-allow-or-ask",
+                config.policy.test_decision,
+                action_kinds=(ActionKind.BUILTIN_TOOL,),
+                tool_names=TEST_TOOL_NAMES,
+                principal_ids=("root",),
+                required_scopes=("sandbox.test",),
+                side_effect_classes=(SideEffectClass.READ_ONLY,),
+            ),
+            *mcp_rules,
+        )
+    # 档位可注入策略构造（workspace_write 由会话的出口白名单构造引擎）；
+    # 规则列表只组装一次并原样传入，不在模式层复制规则。
+    engine = (
+        policy_builder(rules)
+        if policy_builder is not None
+        else PolicyEngine(
+            config.policy.policy_version,
+            rules,
             network_enabled=False,
             proxy_required=True,
         )
+    )
 
     def resolve_tool(
         call,
@@ -2073,7 +2181,7 @@ def _bind_ledger_policy(
                 principal=principal,
                 side_effect_class=_mcp_policy_side_effect(server_config),
                 sandbox_profile_id=f"mcp-{server_config.server_id}",
-                policy_version=config.policy.policy_version,
+                policy_version=engine.policy_version,
                 mcp_server_id=server_config.server_id,
                 mcp_session_generation=binding.session_generation,
                 mcp_schema_hash=binding.schema_hash,
@@ -2094,7 +2202,7 @@ def _bind_ledger_policy(
             principal=principal,
             side_effect_class=side_effect,
             sandbox_profile_id=sandbox_profile_id,
-            policy_version=config.policy.policy_version,
+            policy_version=engine.policy_version,
         )
 
     profiles: dict[str, object] = {}

@@ -33,6 +33,24 @@ from ...workspace.scope import (
     ScopePath,
     ScopePathKind,
 )
+from .wiring import ModeWiring, WiringCall
+
+#: 本档位的机器可校验装配事实：源符号 → 生产调用方。说明文本见模块 docstring。
+WIRING: Final[ModeWiring] = ModeWiring(
+    mode="read_only",
+    production_calls=(
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.read_only",
+            symbol="ReadOnlyMode",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.read_only",
+            symbol="ReadOnlyMode.render_catalog",
+            caller_module="koawa_agent_v2.runtime.modes.facade",
+        ),
+    ),
+)
 
 DEFAULT_MAX_READABLE_FILES: Final[int] = 10_000
 DEFAULT_CATALOG_MAX_PATHS: Final[int] = 500
@@ -101,6 +119,11 @@ class ReadOnlyMode:
         """入口识别是否因扫描上限而截断。"""
 
         return self.selection.truncated
+
+    @property
+    def wiring(self) -> ModeWiring:
+        """本档位的结构化装配声明；与模块级 :data:`WIRING` 是同一对象。"""
+        return WIRING
 
     @classmethod
     def open(

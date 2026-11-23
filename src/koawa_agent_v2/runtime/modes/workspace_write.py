@@ -47,6 +47,7 @@ from ...workspace.write_scope import (
     write_scope_tree_digest,
 )
 from ...workspace.write_worktrees import WorkspaceBaseline, WorkspaceWriteWorktrees
+from .wiring import ModeWiring, WiringCall
 from .workspace_write_spec import WorkspaceWriteSpec, declared_task_grant
 
 DEFAULT_OWNER_ID: Final[str] = "workspace-write"
@@ -65,9 +66,48 @@ WIRING_REQUIREMENTS: Final[str] = (
     "MCP 与网络按 TaskGrant 五维授权。"
 )
 
+#: 本档位的机器可校验装配事实：源符号 → 生产调用方。
+WIRING: Final[ModeWiring] = ModeWiring(
+    mode="workspace_write",
+    production_calls=(
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.workspace_write",
+            symbol="build_workspace_write_mode",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.workspace_write",
+            symbol="WorkspaceWriteSession.prepare_root",
+            caller_module="koawa_agent_v2.runtime.assembly",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.workspace_write",
+            symbol="WorkspaceWriteSession.prepare_child",
+            caller_module="koawa_agent_v2.runtime.modes.workspace_write_delivery",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.workspace_write",
+            symbol="WorkspaceWriteSession.write_back",
+            caller_module="koawa_agent_v2.runtime.modes.workspace_write_delivery",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.workspace_write",
+            symbol="WorkspaceWriteSession.egress_policy",
+            caller_module="koawa_agent_v2.runtime.modes.workspace_write_delivery",
+        ),
+        WiringCall(
+            source_module="koawa_agent_v2.runtime.modes.facade",
+            symbol="ModeRuntimeFacade.finalize_workspace_write",
+            caller_module="koawa_agent_v2.runtime.app_turns",
+        ),
+    ),
+)
+
 __all__ = [
     "DEFAULT_OWNER_ID",
+    "WIRING",
     "WIRING_REQUIREMENTS",
+    "PreparedWorkspace",
     "WorkspaceWriteSession",
     "WorkspaceWriteSpec",
     "build_workspace_write_mode",
@@ -75,8 +115,12 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
-class _PreparedWorkspace:
-    """一条已准备的候选记录：路径、基线与基线写范围摘要。"""
+class PreparedWorkspace:
+    """一条已准备的候选记录：路径、基线与基线写范围摘要。
+
+    交付接线（``workspace_write_delivery``）只读消费本模型；候选 worktree
+    与基线的创建仍只发生在 :class:`WorkspaceWriteSession`。
+    """
 
     path: Path
     baseline: WorkspaceBaseline
@@ -120,7 +164,8 @@ class WorkspaceWriteSession:
         self.store = store
         self.effects = effects
         self.worktree_manager = worktree_manager
-        self._prepared: dict[tuple[UUID, UUID], _PreparedWorkspace] = {}
+        self._prepared: dict[tuple[UUID, UUID], PreparedWorkspace] = {}
+        self._root_identity: tuple[UUID, UUID] | None = None
         self._closed = False
 
     @property
@@ -139,6 +184,11 @@ class WorkspaceWriteSession:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def wiring(self) -> ModeWiring:
+        """本档位的结构化装配声明；与模块级 :data:`WIRING` 是同一对象。"""
+        return WIRING
+
     def prepare_root(self, *, agent_id: object, run_id: object) -> Path:
         """为根 Agent 采集基线并创建候选 worktree。"""
 
@@ -154,8 +204,21 @@ class WorkspaceWriteSession:
         digest = baseline.baseline_scope_digest
         if not isinstance(digest, str):
             raise AgentError("workspace_snapshot_failed")
-        self._prepared[(agent, run)] = _PreparedWorkspace(path, baseline, digest)
+        self._prepared[(agent, run)] = PreparedWorkspace(path, baseline, digest)
+        self._root_identity = (agent, run)
         return path
+
+    def prepared(
+        self, agent_id: object, run_id: object
+    ) -> PreparedWorkspace | None:
+        """按 ``(agent_id, run_id)`` 只读查询已准备的候选；未准备返回 None。"""
+
+        return self._prepared.get((_identity(agent_id), _identity(run_id)))
+
+    def root_identity(self) -> tuple[UUID, UUID] | None:
+        """根 Agent 的 ``(agent_id, run_id)``；供中性门面在交付时定位候选。"""
+
+        return self._root_identity
 
     def prepare_child(
         self,
@@ -184,7 +247,7 @@ class WorkspaceWriteSession:
                 baseline=baseline,
             )
         )
-        self._prepared[(agent, run)] = _PreparedWorkspace(
+        self._prepared[(agent, run)] = PreparedWorkspace(
             path, baseline, parent.baseline_scope_digest
         )
         return path
@@ -238,7 +301,7 @@ class WorkspaceWriteSession:
         self._closed = True
         self.engine.close()
 
-    def _prepared_for(self, agent: UUID) -> _PreparedWorkspace | None:
+    def _prepared_for(self, agent: UUID) -> PreparedWorkspace | None:
         matches = [
             entry for (owner, _), entry in self._prepared.items() if owner == agent
         ]

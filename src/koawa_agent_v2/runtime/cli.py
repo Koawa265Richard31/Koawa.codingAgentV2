@@ -958,6 +958,9 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 resume_after=False,
             ).to_json())
             continue
+        if text == "/resume":
+            print("  usage: /resume <turn-id> (use /status to list turns)")
+            continue
         if text.startswith("/resume "):
             print(app.resume(text[8:].strip()).to_json())
             continue

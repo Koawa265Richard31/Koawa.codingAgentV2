@@ -378,6 +378,29 @@ class InteractiveSessionTest(unittest.TestCase):
         self.repo.mkdir()
         _init_repo(self.repo)
 
+    def test_cli_resume_without_id_keeps_existing_turn_and_prompt(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+
+        with AppRuntime(_runtime_config(self.repo), model_client=_ChatModel()) as app:
+            runtime = app.assembled.runtime
+            thread = runtime.create_thread("resume-test")
+            turn = runtime.create_turn(
+                thread.thread_id, "queued", expected_thread_version=thread.version
+            )
+            output = StringIO()
+            commands = [f"/thread {thread.thread_id}", "/resume", "/status", "/exit"]
+            with patch("builtins.input", side_effect=commands), redirect_stdout(output):
+                exit_code = _interactive_main(app, thinking=_ThinkingDisplay())
+
+            self.assertEqual(0, exit_code)
+            self.assertIn("usage: /resume <turn-id>", output.getvalue())
+            self.assertIn(str(turn.turn_id), output.getvalue())
+            self.assertEqual(turn.turn_id, runtime.get_thread(thread.thread_id).active_turn_id)
+
     def test_chat_second_turn_sees_first_turn(self) -> None:
         model = _ChatModel()
         app = AppRuntime(_runtime_config(self.repo), model_client=model)

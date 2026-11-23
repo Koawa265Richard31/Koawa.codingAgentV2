@@ -157,6 +157,10 @@ class TurnCommands:
                 return CommandOutcome(
                     True, "turn_already_terminal", payload,
                 )
+            # #42: recover this thread's child Turns before resuming the
+            # parent.  Planes without delegation (read_only) return empty.
+            execution = self._ensure_execution_plane()
+            execution.recover_child_turns(current.thread_id)
             if current.status is TurnStatus.RUNNING:
                 claimed = self._claim_stale(resolved)
                 result = self._execute(
@@ -274,10 +278,38 @@ class TurnCommands:
         self._publish_result_projections(result.turn)
         return result
 
+    def _finalize_write_delivery(
+        self, payload: dict, turn_id: UUID,
+    ) -> None:
+        """成功 Turn 的唯一交付收口：经中性门面整份写回候选（免审批）。
+
+        本方法只认识门面的中性结果，不 import 具体模式模块，也不分支档位。
+        """
+
+        execution = self._execution_plane
+        facade = (
+            None if execution is None
+            else getattr(execution, "mode_facade", None)
+        )
+        finalize = getattr(facade, "finalize_workspace_write", None)
+        if not callable(finalize):
+            return
+        outcome = finalize(turn_id=turn_id)
+        if outcome.code == "not_applicable":
+            return
+        payload["workspace_write"] = (
+            dict(outcome.document) if outcome.ok else {"error": outcome.code}
+        )
+
     def _truth_outcome(self, result: TurnWorkerResult) -> CommandOutcome:
         truth = RuntimeTruthVerifier(
             self.assembled.runtime, self.assembled.store
         ).read(result.turn.turn_id)
+        completed = (
+            truth.turn.status is TurnStatus.COMPLETED
+            and not truth.ledger_uncertain
+            and not truth.workspace_uncertain
+        )
         payload = _turn_document_from_state(truth.turn)
         payload.update({
             "run_id": None if truth.run is None else str(truth.run.run_id),
@@ -303,12 +335,10 @@ class TurnCommands:
                 "revoked": 0,
             },
         })
-        return CommandOutcome(
-            truth.turn.status is TurnStatus.COMPLETED
-            and not truth.ledger_uncertain and not truth.workspace_uncertain,
-            truth.outcome_code,
-            payload,
-        )
+        if completed:
+            # 写入时机只在该 Turn 成功完成后；重复写回由写回账本幂等处理。
+            self._finalize_write_delivery(payload, truth.turn.turn_id)
+        return CommandOutcome(completed, truth.outcome_code, payload)
 
     def _claim_stale(self, turn_id: UUID):
         checkpoints = CheckpointStore(self.assembled.store)
