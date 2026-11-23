@@ -7,199 +7,36 @@
 目的地/远端操作/数据授权；只有未覆盖的维度才生成扩围申请，批准前一律不可用，
 绝不自动批准。本地挂载读写权限不产生向 MCP 发送数据的授权。错误只含稳定错误码，
 异常正文不回显宿主绝对路径。
+
+MCP 授权维度与值模型见 :mod:`.user_trust_grants`，MCP 调用授权见
+:mod:`.user_trust_session_mcp`。
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Final
 
-from ..approval_decision import ApprovalDecision, ApprovalSubjectKind
+from ..approval_decision import ApprovalDecision
 from .scope import ScopePathKind
+from .user_trust_grants import (
+    McpCallScope,
+    McpExpansionRequest,
+    McpGrant,
+    UserTrustSessionError,
+    _merge_grants,
+    _tool_surface,
+)
 from .user_trust_mounts import (
     MountExpansionRequest,
     MountGrant,
     ReadTarget,
-    UserTrustError,
     UserTrustMounts,
 )
-
-_MAX_TOOL_ID_CHARS: Final[int] = 128
-_MAX_SERVER_ID_CHARS: Final[int] = 128
-_MAX_DIMENSION_CHARS: Final[int] = 4096
+from .user_trust_session_mcp import McpAuthorizationMixin
 
 
-class UserTrustSessionError(UserTrustError):
-    """稳定、内容无关的 user_trust 会话错误；``str(error)`` 与 ``code`` 相同。"""
-
-
-def _text(value: object, code: str, *, limit: int) -> str:
-    """校验授权维度字符串：非空、有界、无控制字符、可 UTF-8 编码。"""
-    if not isinstance(value, str) or not value or len(value) > limit:
-        raise UserTrustSessionError(code)
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise UserTrustSessionError(code)
-    try:
-        value.encode("utf-8", "strict")
-    except UnicodeError:
-        raise UserTrustSessionError(code) from None
-    return value
-
-
-def _tool_id(value: object) -> str:
-    return _text(value, "invalid_user_trust_tool_surface", limit=_MAX_TOOL_ID_CHARS)
-
-
-def _server_id(value: object, code: str) -> str:
-    return _text(value, code, limit=_MAX_SERVER_ID_CHARS)
-
-
-def _dimension(value: object, code: str) -> str:
-    return _text(value, code, limit=_MAX_DIMENSION_CHARS)
-
-
-def _dimensions(value: object, code: str) -> tuple[str, ...]:
-    """物化授权维度为去重、确定性排序的 tuple；裸字符串与非法项一律拒绝。"""
-    if value is None or isinstance(value, (str, bytes, bytearray)):
-        raise UserTrustSessionError(code)
-    try:
-        items = tuple(value)  # type: ignore[arg-type]
-    except TypeError:
-        raise UserTrustSessionError(code) from None
-    return tuple(sorted({_dimension(item, code) for item in items}))
-
-
-def _tool_surface(value: object) -> frozenset[str]:
-    """校验并去重用户装配的工具面；工具身份只能来自装配输入。"""
-    if value is None or isinstance(value, (str, bytes, bytearray)):
-        raise UserTrustSessionError("invalid_user_trust_tool_surface")
-    try:
-        items = tuple(value)  # type: ignore[arg-type]
-    except TypeError:
-        raise UserTrustSessionError("invalid_user_trust_tool_surface") from None
-    return frozenset(_tool_id(item) for item in items)
-
-
-def _merge_grants(value: object) -> tuple[McpGrant, ...]:
-    """按 server_id 合并授权并集；结果按 server_id 确定性排序。"""
-    if value is None or isinstance(value, (str, bytes, bytearray)):
-        raise UserTrustSessionError("invalid_user_trust_mcp_grant")
-    try:
-        items = tuple(value)  # type: ignore[arg-type]
-    except TypeError:
-        raise UserTrustSessionError("invalid_user_trust_mcp_grant") from None
-    merged: dict[str, McpGrant] = {}
-    for item in items:
-        if not isinstance(item, McpGrant):
-            raise UserTrustSessionError("invalid_user_trust_mcp_grant")
-        previous = merged.get(item.server_id)
-        if previous is None:
-            merged[item.server_id] = item
-            continue
-        merged[item.server_id] = McpGrant(
-            previous.server_id,
-            (*previous.destinations, *item.destinations),
-            (*previous.operations, *item.operations),
-            (*previous.data_kinds, *item.data_kinds),
-        )
-    return tuple(merged[key] for key in sorted(merged))
-
-
-@dataclass(frozen=True, slots=True)
-class McpGrant:
-    """一个 MCP 服务的已配置授权；同 server_id 的多个 grant 按并集合并。"""
-
-    server_id: str
-    destinations: tuple[str, ...] = ()
-    operations: tuple[str, ...] = ()
-    data_kinds: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        code = "invalid_user_trust_mcp_grant"
-        object.__setattr__(
-            self, "server_id", _server_id(self.server_id, code)
-        )
-        object.__setattr__(
-            self, "destinations", _dimensions(self.destinations, code)
-        )
-        object.__setattr__(
-            self, "operations", _dimensions(self.operations, code)
-        )
-        object.__setattr__(
-            self, "data_kinds", _dimensions(self.data_kinds, code)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class McpCallScope:
-    """一次 MCP 调用的授权维度；只含字符串，不携带正文或网络地址解析。"""
-
-    tool_id: str
-    server_id: str
-    destination: str
-    operation: str
-    data_kinds: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        code = "invalid_user_trust_mcp_scope"
-        # scope 自身的字段错误统一归为 invalid_user_trust_mcp_scope；工具面
-        # 装配列表的校验才使用 invalid_user_trust_tool_surface。
-        object.__setattr__(
-            self,
-            "tool_id",
-            _text(self.tool_id, code, limit=_MAX_TOOL_ID_CHARS),
-        )
-        object.__setattr__(
-            self, "server_id", _server_id(self.server_id, code)
-        )
-        object.__setattr__(
-            self, "destination", _dimension(self.destination, code)
-        )
-        object.__setattr__(
-            self, "operation", _dimension(self.operation, code)
-        )
-        object.__setattr__(
-            self, "data_kinds", _dimensions(self.data_kinds, code)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class McpExpansionRequest:
-    """一次 MCP 授权扩围申请；只保存尚未覆盖的新增维度。"""
-
-    server_id: str
-    destinations: tuple[str, ...] = ()
-    operations: tuple[str, ...] = ()
-    data_kinds: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        code = "invalid_user_trust_mcp_expansion"
-        object.__setattr__(
-            self, "server_id", _server_id(self.server_id, code)
-        )
-        object.__setattr__(
-            self, "destinations", _dimensions(self.destinations, code)
-        )
-        object.__setattr__(
-            self, "operations", _dimensions(self.operations, code)
-        )
-        object.__setattr__(
-            self, "data_kinds", _dimensions(self.data_kinds, code)
-        )
-
-    def as_dict(self) -> dict[str, object]:
-        """返回可直接 JSON 序列化的字段视图（只含新增部分）。"""
-        return {
-            "server_id": self.server_id,
-            "destinations": list(self.destinations),
-            "operations": list(self.operations),
-            "data_kinds": list(self.data_kinds),
-        }
-
-
-class UserTrustSession:
+class UserTrustSession(McpAuthorizationMixin):
     """绑定挂载模型、工具面与 MCP 授权的不可变会话对象。
 
     :meth:`open` 是公开构造入口。进入会话时直接复用显式挂载、已装配工具与
@@ -313,102 +150,11 @@ class UserTrustSession:
         if not isinstance(tool_id, str) or tool_id not in self._tool_ids:
             raise UserTrustSessionError("tool_not_assembled")
 
-    def authorize_mcp_call(
-        self, scope: McpCallScope
-    ) -> McpExpansionRequest | None:
-        """校验一次 MCP 调用；全部维度已覆盖返回 ``None``，否则只请求新增部分。
-
-        数据授权独立于本地挂载权限：本方法不接收路径，挂载内读写不会自动
-        产生向 MCP 发送数据的授权，``data_kinds`` 未覆盖时必须进入扩围申请。
-        """
-        if not isinstance(scope, McpCallScope):
-            raise UserTrustSessionError("invalid_user_trust_mcp_scope")
-        self.assert_tool_assembled(scope.tool_id)
-        grant = self._grant_for(scope.server_id)
-        if grant is None:
-            destinations: tuple[str, ...] = (scope.destination,)
-            operations: tuple[str, ...] = (scope.operation,)
-            data_kinds: tuple[str, ...] = scope.data_kinds
-        else:
-            destinations = (
-                () if scope.destination in grant.destinations
-                else (scope.destination,)
-            )
-            operations = (
-                () if scope.operation in grant.operations
-                else (scope.operation,)
-            )
-            data_kinds = tuple(
-                kind for kind in scope.data_kinds if kind not in grant.data_kinds
-            )
-        if not (destinations or operations or data_kinds):
-            return None
-        return McpExpansionRequest(
-            scope.server_id, destinations, operations, data_kinds
-        )
-
-    def apply_mcp_expansion(
-        self,
-        request: McpExpansionRequest,
-        decision: ApprovalDecision,
-    ) -> "UserTrustSession":
-        """应用持久审批决定：拒绝返回原实例，批准只并入新增维度。"""
-        if not isinstance(request, McpExpansionRequest):
-            raise UserTrustSessionError("invalid_user_trust_mcp_expansion")
-        if (
-            not isinstance(decision, ApprovalDecision)
-            or decision.kind is not ApprovalSubjectKind.MCP_EXPANSION
-            or dict(decision.request) != request.as_dict()
-        ):
-            raise UserTrustSessionError("invalid_user_trust_approval")
-        if not decision.granted:
-            return self
-        if not (request.destinations or request.operations or request.data_kinds):
-            # 空扩围申请不产生新的 server 授权。
-            return self
-        current = self._grant_for(request.server_id)
-        if current is None:
-            merged = McpGrant(
-                request.server_id,
-                request.destinations,
-                request.operations,
-                request.data_kinds,
-            )
-        else:
-            merged = McpGrant(
-                current.server_id,
-                (*current.destinations, *request.destinations),
-                (*current.operations, *request.operations),
-                (*current.data_kinds, *request.data_kinds),
-            )
-        if merged == current:
-            return self
-        grants = {grant.server_id: grant for grant in self._mcp_grants}
-        grants[merged.server_id] = merged
-        return self._with_grants(
-            tuple(grants[key] for key in sorted(grants))
-        )
-
-    def _grant_for(self, server_id: str) -> McpGrant | None:
-        for grant in self._mcp_grants:
-            if grant.server_id == server_id:
-                return grant
-        return None
-
     def _with_mounts(self, mounts: UserTrustMounts) -> "UserTrustSession":
         clone = object.__new__(type(self))
         object.__setattr__(clone, "_mounts", mounts)
         object.__setattr__(clone, "_tool_ids", self._tool_ids)
         object.__setattr__(clone, "_mcp_grants", self._mcp_grants)
-        return clone
-
-    def _with_grants(
-        self, grants: tuple[McpGrant, ...]
-    ) -> "UserTrustSession":
-        clone = object.__new__(type(self))
-        object.__setattr__(clone, "_mounts", self._mounts)
-        object.__setattr__(clone, "_tool_ids", self._tool_ids)
-        object.__setattr__(clone, "_mcp_grants", grants)
         return clone
 
 
