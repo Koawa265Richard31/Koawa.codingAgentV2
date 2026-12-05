@@ -42,6 +42,12 @@ _DELEGATE_SYSTEM = (
 MAX_BODY_REF_CHARS = 512
 
 
+def _session_root_key(thread_id) -> str:
+    """会话根的语义键：同一线程只签发一个根 Agent，重启后也按它找回。"""
+
+    return f"session-root:{thread_id}"
+
+
 class SingleShotChildProvider:
     """把模型客户端适配为 ``provider.run(task, tool_allowlist)`` 形状。
 
@@ -246,10 +252,16 @@ class ThreadDelegationRuntime:
         )
 
     def recover_thread(self, thread_id) -> tuple:
-        """恢复本进程已知根 Agent 的子回合；未知线程返回空（不签发根）。"""
+        """恢复本线程根 Agent 的子回合；从未签发过根的线程返回空（不签发根）。
 
-        key = str(thread_id)
-        root = self._roots.get(key)
+        根按线程的会话根键从控制面读取，不看进程内缓存：重启后缓存是空的，
+        但已签发的根和它的子回合都还在，必须照样恢复。
+        """
+
+        root = self._control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=_session_root_key(thread_id),
+        )
         if root is None:
             return ()
         return self.recover_children(root.agent_id)
@@ -273,7 +285,7 @@ class ThreadDelegationRuntime:
             ),
             context_mode=ContextMode.FRESH,
             thread_id=thread_id,
-            semantic_idempotency_key=f"session-root:{key}",
+            semantic_idempotency_key=_session_root_key(key),
         )
         fresh = self._control.graph.load(record.agent_id)
         running = self._control.start_attempt(

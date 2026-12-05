@@ -298,21 +298,15 @@ class ResumeRecoveryTest(_AssembledFixture):
             expected_thread_version=thread.version,
         )
         execution = app._ensure_execution_plane()
-        root = control.agent_control.spawn_agent(
-            parent_agent_id=None,
-            task_id="resume-root",
-            principal_id="root",
-            scopes=("workspace.read",),
-            thread_id=thread.thread_id,
-        )
+        # 根由委派运行时按线程签发（带会话根键）。这里不往它的进程内缓存里塞
+        # 东西：续跑时的恢复必须自己按线程从控制面找回这个根，重启后也一样。
+        root, root_run = execution.delegation._root_for_thread(thread.thread_id)
         control.agent_control.spawn_agent(
             parent_agent_id=root.agent_id,
+            parent_run_id=root_run.run_id,
             task_id="resume-child",
             principal_id="worker",
             scopes=("workspace.read",),
-        )
-        execution.delegation._roots[str(thread.thread_id)] = (
-            control.agent_control.graph.load(root.agent_id)
         )
 
         with mock.patch.object(

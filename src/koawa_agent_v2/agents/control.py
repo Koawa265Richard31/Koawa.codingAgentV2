@@ -91,6 +91,23 @@ def _limits_document(limits: AgentBudgetLimits) -> dict[str, int]:
     }
 
 
+def _spawn_command_id(
+    parent_agent_id: UUID | None, semantic_idempotency_key: str,
+) -> UUID:
+    """Command id of a spawn that carries a semantic key.
+
+    The spawned agent's id derives from it, so one (parent, key) always names
+    the same agent.  ``spawn_agent`` and ``find_spawned`` both read through
+    this one derivation; neither keeps a copy of the formula.
+    """
+
+    namespace = "root" if parent_agent_id is None else str(parent_agent_id)
+    return uuid5(
+        NAMESPACE_URL,
+        "koawa-v2:spawn:" + namespace + ":" + semantic_idempotency_key,
+    )
+
+
 
 _STABLE_REASON = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
 
@@ -300,10 +317,8 @@ class AgentControlPlane:
                 or len(semantic_idempotency_key) > 256
             ):
                 raise AgentError("invalid_agent_idempotency")
-            namespace = "root" if parent_agent_id is None else str(parent_agent_id)
-            command_id = uuid5(
-                NAMESPACE_URL,
-                "koawa-v2:spawn:" + namespace + ":" + semantic_idempotency_key,
+            command_id = _spawn_command_id(
+                parent_agent_id, semantic_idempotency_key,
             )
         else:
             # One-shot local command: no semantic key means the caller must not
@@ -341,6 +356,33 @@ class AgentControlPlane:
             context_mode=context_mode,
             turn_id=turn_id,
             change_scope=change_scope,
+        )
+
+    def find_spawned(
+        self,
+        *,
+        parent_agent_id: UUID | None,
+        semantic_idempotency_key: str,
+    ) -> AgentRecord | None:
+        """Read-only counterpart of a ``spawn_agent`` that carried a semantic key.
+
+        Returns the agent that (parent, key) created, or ``None`` when it never
+        created one.  Nothing is written and nothing is signed: a caller that
+        only needs to learn about an earlier spawn - child-Turn recovery after
+        a restart, for instance - must not have to re-issue it to find it.
+        """
+
+        if (
+            not isinstance(semantic_idempotency_key, str)
+            or not semantic_idempotency_key
+            or len(semantic_idempotency_key) > 256
+        ):
+            raise AgentError("invalid_agent_idempotency")
+        return self.graph.load(
+            uuid5(
+                _spawn_command_id(parent_agent_id, semantic_idempotency_key),
+                "child",
+            )
         )
 
     def _spawn_root(

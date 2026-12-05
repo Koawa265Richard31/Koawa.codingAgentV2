@@ -1026,6 +1026,94 @@ class D11AgentControlTest(unittest.TestCase):
         self.assertEqual(before, after)
 
 
+class FindSpawnedTest(unittest.TestCase):
+    """``find_spawned``：带语义键的 spawn 的只读对偶（#42 重启后找回根 Agent）。"""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = SqliteEventStore(Path(temporary.name) / "find-spawned.sqlite3")
+        self.control = AgentControlPlane(
+            self.store,
+            limits=AgentBudgetLimits(
+                max_depth=2,
+                max_total_agents=8,
+                max_concurrent_children=2,
+            ),
+            clock=MutableClock(datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)),
+        )
+
+    def _event_count(self) -> int:
+        return len(self.store.read_all(after_position=0, limit=10_000))
+
+    def test_returns_the_agent_the_key_created_and_writes_nothing(self) -> None:
+        root = self.control.spawn_agent(
+            parent_agent_id=None,
+            task_id="session-root",
+            principal_id="root",
+            scopes=("read",),
+            semantic_idempotency_key="session-root:t1",
+        )
+        before = self._event_count()
+
+        found = self.control.find_spawned(
+            parent_agent_id=None, semantic_idempotency_key="session-root:t1",
+        )
+
+        self.assertEqual(root.agent_id, found.agent_id)
+        self.assertEqual(before, self._event_count())
+
+    def test_a_key_that_never_spawned_is_none_and_signs_nothing(self) -> None:
+        before = self._event_count()
+
+        found = self.control.find_spawned(
+            parent_agent_id=None, semantic_idempotency_key="session-root:never",
+        )
+
+        self.assertIsNone(found)
+        self.assertEqual(before, self._event_count())
+
+    def test_the_same_key_under_two_parents_names_two_agents(self) -> None:
+        roots = [
+            self.control.spawn_agent(
+                parent_agent_id=None,
+                task_id=f"root-{index}",
+                principal_id="root",
+                scopes=("read",),
+            )
+            for index in range(2)
+        ]
+        children = [
+            self.control.spawn_agent(
+                parent_agent_id=root.agent_id,
+                task_id="delegate",
+                principal_id="worker",
+                scopes=("read",),
+                semantic_idempotency_key="delegate:1",
+            )
+            for root in roots
+        ]
+
+        self.assertNotEqual(children[0].agent_id, children[1].agent_id)
+        for root, child in zip(roots, children):
+            self.assertEqual(
+                child.agent_id,
+                self.control.find_spawned(
+                    parent_agent_id=root.agent_id,
+                    semantic_idempotency_key="delegate:1",
+                ).agent_id,
+            )
+
+    def test_an_invalid_key_is_rejected_exactly_like_spawn(self) -> None:
+        for key in ("", "x" * 257, 5):
+            with self.subTest(key=key):
+                with self.assertRaises(AgentError) as raised:
+                    self.control.find_spawned(
+                        parent_agent_id=None, semantic_idempotency_key=key,
+                    )
+                self.assertEqual("invalid_agent_idempotency", raised.exception.code)
+
+
 if __name__ == "__main__":
     unittest.main()
 
