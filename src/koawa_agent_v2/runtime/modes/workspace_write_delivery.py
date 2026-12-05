@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,9 +39,6 @@ __all__ = [
 ]
 
 TEST_TOOL_NAME: Final[str] = "run_test_profile"
-_TOOL_RESULT_EVENT: Final[str] = "tool.result-recorded.v1"
-_RUN_EXECUTION: Final[str] = "run-execution"
-_PAGE_LIMIT: Final[int] = 500
 _RECEIPT_SCHEMA: Final[int] = 1
 #: ``prepare_child`` 在父候选尚未准备时给出的稳定错误码。
 _PARENT_BASELINE_MISSING: Final[str] = "workspace_write_parent_baseline_missing"
@@ -178,25 +174,19 @@ def egress_policy(
 def _durable_test_receipt(session: object, turn_id: UUID) -> _TestReceipt:
     """从 run-execution 的耐久测试事实构造回执；无事实即失败闭合。"""
 
-    event = _latest_test_fact(session, turn_id)
-    if event is None:
-        raise AgentError("workspace_write_test_receipt_missing")
-    payload = event.payload if isinstance(event.payload, Mapping) else {}
-    item = payload.get("context_item")
-    if not isinstance(item, Mapping):
-        item = {}
-    receipt = _json_object(item.get("content"))
+    fact = _latest_trusted_test_fact(session, turn_id)
+    receipt = fact["receipt"]
     exit_code = _exit_code(receipt)
     kind = (
         "success"
-        if not bool(item.get("is_error")) and _is_green(receipt, exit_code)
+        if not fact["is_error"] and _is_green(receipt, exit_code)
         else "failure"
     )
     document = {
         "schema_version": _RECEIPT_SCHEMA,
         "turn_id": str(turn_id),
-        "stream_version": int(event.stream_version),
-        "event_id": str(event.event_id),
+        "stream_version": int(fact["stream_version"]),
+        "event_id": str(fact["event_id"]),
         "tool_name": TEST_TOOL_NAME,
         "receipt": receipt,
         "test_result_kind": kind,
@@ -205,56 +195,41 @@ def _durable_test_receipt(session: object, turn_id: UUID) -> _TestReceipt:
         uuid5(
             NAMESPACE_URL,
             "koawa-v2:workspace-write-test-receipt:"
-            f"{turn_id}:{event.stream_version}:{event.event_id}",
+            f"{turn_id}:{fact['stream_version']}:{fact['event_id']}",
         ),
-        int(event.stream_version),
-        UUID(str(event.event_id)),
+        int(fact["stream_version"]),
+        UUID(str(fact["event_id"])),
         canonical_digest(document),
     )
     return _TestReceipt(reference, exit_code, kind)
 
 
-def _latest_test_fact(session: object, turn_id: UUID):
-    """读取该 Turn 的 run-execution 流，取最后一条可信测试工具结果。"""
+def _latest_trusted_test_fact(session: object, turn_id: UUID) -> Mapping[str, Any]:
+    """该 Turn 最后一条可信测试事实；与结果发布共用同一套来源判定。
+
+    可信 = 结果自带当前策略标记，且同一 (turn, 模型回合, 调用) 在账本里有
+    ``run_test_profile`` 执行记录。标记本身不证明出处，所以只有标记、没有账本
+    身份的结果不放行；账本读不出来同样失败闭合，但用不同的码，好区分
+    「来源对不上」和「账本暂时读不了」。
+    """
 
     store = getattr(getattr(session, "store", None), "event_store", None)
     if store is None or not callable(getattr(store, "read_stream", None)):
         raise AgentError("workspace_write_event_store_missing")
     # 只读取既有流协议的值类型；不在本模块复制事件存储实现。
-    from ...control.event_store import StreamId
+    from ...retrieval.projection import scan_test_results
 
-    stream = StreamId(_RUN_EXECUTION, turn_id)
-    latest = None
-    cursor = -1
     try:
-        while True:
-            page = store.read_stream(stream, after_version=cursor, limit=_PAGE_LIMIT)
-            if not page:
-                break
-            for event in page:
-                if event.event_type != _TOOL_RESULT_EVENT:
-                    continue
-                payload = event.payload if isinstance(event.payload, Mapping) else {}
-                if payload.get("tool_name") == TEST_TOOL_NAME:
-                    latest = event
-            cursor = page[-1].stream_version
-            if len(page) < _PAGE_LIMIT:
-                break
+        scan = scan_test_results(store, turn_id)
     except Exception:
         raise AgentError("workspace_write_test_fact_unavailable") from None
-    return latest
-
-
-def _json_object(value: object) -> dict[str, Any] | None:
-    if isinstance(value, Mapping):
-        return dict(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = json.loads(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    if scan.unverified:
+        raise AgentError("workspace_write_test_receipt_unverified")
+    if scan.untrusted:
+        raise AgentError("workspace_write_test_receipt_untrusted")
+    if not scan.facts:
+        raise AgentError("workspace_write_test_receipt_missing")
+    return scan.facts[-1]
 
 
 def _exit_code(receipt: Mapping[str, Any] | None) -> int:
