@@ -162,14 +162,9 @@ def covered_outcome(label: str, kind: str) -> ModeOutcome:
 
 
 def read_status_outcome(document: Mapping[str, Any]) -> ModeOutcome:
-    """读取扩围文档的状态码。"""
+    """读取扩围文档的状态码；与请求视图共用同一张映射表。"""
 
-    code = (
-        "expansion_approved"
-        if document.get("status") == "approved"
-        else "expansion_denied"
-    )
-    return ModeOutcome(True, code, document)
+    return read_request_outcome(document)
 
 
 def read_request_outcome(document: Mapping[str, Any]) -> ModeOutcome:

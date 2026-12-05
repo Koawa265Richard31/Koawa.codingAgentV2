@@ -840,5 +840,33 @@ class LifecycleTest(SandboxCase):
         self.assertEqual(before, self.host_state())
 
 
+class DeliveryChangePathTest(unittest.TestCase):
+    """交付请求里的变更路径必须是规范的相对 POSIX 路径（不含 ``.git``）。"""
+
+    def _change(self, path: str):
+        from koawa_agent_v2.workspace.delivery_models import DeliveryChange
+
+        return DeliveryChange(path, "modified", "0" * 64, "1" * 64, 0o644)
+
+    def test_non_canonical_paths_are_refused_with_one_stable_code(self) -> None:
+        from koawa_agent_v2.workspace.delivery_models import WorkspaceDeliveryError
+
+        for path in (
+            "/etc/passwd", "../escape.py", "src\\app.py",
+            "./app.py", "src//app.py", ".git/config",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(WorkspaceDeliveryError) as raised:
+                    self._change(path)
+                self.assertEqual(
+                    "workspace_delivery_path_invalid", raised.exception.code
+                )
+                # 错误正文只有稳定码，不回显调用方给的路径。
+                self.assertEqual("workspace_delivery_path_invalid", str(raised.exception))
+
+    def test_canonical_relative_path_is_accepted(self) -> None:
+        self.assertEqual("src/app.py", self._change("src/app.py").path)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

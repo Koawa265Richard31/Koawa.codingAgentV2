@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from koawa_agent_v2.approval_decision import (
@@ -32,12 +33,17 @@ from koawa_agent_v2.approval_decision import (
     ApprovalSubjectKind,
 )
 from koawa_agent_v2.editing.tools import register_patch_tool
+from koawa_agent_v2.errors import AgentError
 from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
 from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
 from koawa_agent_v2.runtime.modes.user_trust import USER_TRUST_MODE, UserTrustMode
 from koawa_agent_v2.runtime.modes.user_trust_tools import (
+    UserTrustGateChannel,
+    UserTrustRuntimeState,
     directory_gate,
+    mcp_call_gate,
     read_gate,
+    tool_surface_gate,
     write_gate,
 )
 from koawa_agent_v2.tools.repository import (
@@ -1242,6 +1248,64 @@ class ImmutableModeTest(UserTrustModeTestCase):
         mode = self.activate()
         with self.assertRaises(AttributeError):
             mode.session._tool_ids = frozenset({"injected"})
+
+
+class ToolGateStableCodeTest(UserTrustModeTestCase):
+    """工具层 gate 的稳定结果码：base 外挂载、未装配工具、待审批的 MCP 扩围。"""
+
+    def _state(self, mode: UserTrustMode) -> UserTrustRuntimeState:
+        state = UserTrustRuntimeState(UserTrustGateChannel())
+        state.mode = mode
+        return state
+
+    def _gate_code(self, gate, path: str) -> str:
+        result = gate(path)
+        self.assertIsNotNone(result)
+        self.assertTrue(result.is_error)
+        self.assertNotIn(str(self.root), result.content)
+        return json.loads(result.content)["error"]["code"]
+
+    def test_mount_outside_base_is_refused_by_every_file_gate(self) -> None:
+        # base 是 project；显式挂载指向 base 之外的 shared。
+        mode = self.activate(mount_declarations=[str(self.shared)], base=self.project)
+        for label, gate, path in (
+            ("read", read_gate(mode), self.shared / "a.txt"),
+            ("directory", directory_gate(mode), self.shared),
+            ("write", write_gate(mode), self.shared / "a.txt"),
+        ):
+            with self.subTest(gate=label):
+                self.assertEqual(
+                    "user_trust_mount_outside_base_unsupported",
+                    self._gate_code(gate, str(path)),
+                )
+
+    def test_mount_inside_base_passes_every_file_gate(self) -> None:
+        mode = self.activate()
+        self.assertIsNone(read_gate(mode)(str(self.project / "a.txt")))
+        self.assertIsNone(directory_gate(mode)(str(self.project)))
+        self.assertIsNone(write_gate(mode)(str(self.project / "a.txt")))
+
+    def test_tool_outside_the_assembled_surface_is_refused(self) -> None:
+        mode = self.activate(assembled_tool_ids=["read_file"])
+        gate = tool_surface_gate(self._state(mode))
+        with self.assertRaises(AgentError) as raised:
+            gate(SimpleNamespace(name="run_shell_command"))
+        self.assertEqual("user_trust_tool_not_assembled", raised.exception.code)
+        # 用户装配过的工具，以及装配层注册的检索工具，都放行。
+        gate(SimpleNamespace(name="read_file"))
+        gate(SimpleNamespace(name="recall_history"))
+
+    def test_uncovered_mcp_dimension_needs_an_expansion_approval(self) -> None:
+        gate = mcp_call_gate(self._state(self.activate_with_mcp()))
+        server = SimpleNamespace(server_id="local")
+        call = SimpleNamespace(name=MCP_TOOL)
+        # 工具已绑定，但它的操作不在授权清单里。
+        binding = SimpleNamespace(tool_name="list_issues")
+        with self.assertRaises(AgentError) as raised:
+            gate(server, binding, call)
+        self.assertEqual("user_trust_mcp_expansion_required", raised.exception.code)
+        # 负向对照：全维度已覆盖的调用放行。
+        self.assertIsNone(gate(server, SimpleNamespace(tool_name="get_issue"), call))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,11 @@ from koawa_agent_v2.runtime.config import (
 from koawa_agent_v2.runtime.delegation import (
     DelegationArguments,
     ThreadDelegationRuntime,
+    TurnWorkerChildExecutor,
+)
+from koawa_agent_v2.runtime.delegation_wiring import (
+    DelegationHolder,
+    delegation_registrar,
 )
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -334,6 +340,114 @@ class WiringSourceGuardTest(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIn("recover_child_turns(", source)
+
+
+class _RecordingRegistry:
+    def __init__(self) -> None:
+        self.entries: dict[str, object] = {}
+
+    def register(self, spec, handler) -> None:
+        self.entries[spec.name] = handler
+
+
+class DelegationOutcomeCodesTest(unittest.TestCase):
+    """委派接线的两个稳定失败码：运行时尚未回填、子工作区准备失败。"""
+
+    def test_dispatch_before_the_runtime_is_attached_is_unavailable(self) -> None:
+        registry = _RecordingRegistry()
+        delegation_registrar(DelegationHolder())(registry)
+
+        result = registry.entries["dispatch_child_task"](
+            DelegationArguments(task="inspect src.py"), context=SimpleNamespace(),
+        )
+
+        self.assertTrue(result.is_error)
+        self.assertEqual(
+            {"error": {"code": "delegation_unavailable"}}, json.loads(result.content)
+        )
+
+    def test_dispatch_reaches_the_runtime_once_attached(self) -> None:
+        holder = DelegationHolder()
+        registry = _RecordingRegistry()
+        delegation_registrar(holder)(registry)
+        runtime = SimpleNamespace(
+            run_delegation=mock.Mock(
+                return_value={
+                    "child_agent_id": str(uuid4()), "child_state": "completed",
+                    "message_id": str(uuid4()), "turn_id": str(uuid4()),
+                    "result": "found", "slot_held": False,
+                }
+            )
+        )
+        holder.attach(runtime)
+
+        result = registry.entries["dispatch_child_task"](
+            DelegationArguments(task="inspect src.py"),
+            context=SimpleNamespace(turn_id=uuid4()),
+        )
+
+        self.assertFalse(result.is_error)
+        self.assertEqual("found", json.loads(result.content)["result"])
+        runtime.run_delegation.assert_called_once()
+
+    def test_failed_child_workspace_preparation_fails_the_child_turn(self) -> None:
+        for label, child_workspace in (
+            ("explicit False", lambda **kwargs: False),
+            ("raised", _raise_prepare_failure),
+        ):
+            with self.subTest(preparation=label):
+                built: list[object] = []
+                executor = TurnWorkerChildExecutor(
+                    built.append, _TurnRuntimeStub(), child_workspace=child_workspace,
+                )
+
+                outcome = executor.execute(_child_request())
+
+                self.assertEqual(
+                    ("failed", "workspace_write_child_prepare_failed"),
+                    (outcome.status, outcome.error_code),
+                )
+                self.assertEqual([], built)
+
+    def test_prepared_child_workspace_reaches_the_worker(self) -> None:
+        built: list[object] = []
+        worker = SimpleNamespace(
+            execute=mock.Mock(
+                return_value=SimpleNamespace(
+                    loop_result=SimpleNamespace(final_text="  done  "),
+                    turn=SimpleNamespace(
+                        status=SimpleNamespace(value="completed"), outcome=None,
+                    ),
+                )
+            )
+        )
+        executor = TurnWorkerChildExecutor(
+            lambda **options: (built.append(options), worker)[1],
+            _TurnRuntimeStub(),
+            child_workspace=lambda **kwargs: None,
+        )
+
+        outcome = executor.execute(_child_request())
+
+        self.assertEqual(("completed", "done"), (outcome.status, outcome.result))
+        worker.execute.assert_called_once()
+        self.assertEqual(1, len(built))
+
+
+def _raise_prepare_failure(**kwargs):
+    raise RuntimeError("candidate workspace cannot be prepared")
+
+
+class _TurnRuntimeStub:
+    def get_turn(self, turn_id):
+        return SimpleNamespace(version=3, current_run_id=uuid4())
+
+
+def _child_request():
+    return SimpleNamespace(
+        turn_id=uuid4(), parent_agent_id=uuid4(), child_agent_id=uuid4(),
+        task_ref="inspect src.py",
+    )
 
 
 if __name__ == "__main__":
