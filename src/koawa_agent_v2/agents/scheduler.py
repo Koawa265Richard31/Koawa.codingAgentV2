@@ -376,13 +376,25 @@ class ChildTurnOutcome:
 
 
 class ChildTurnExecutor(Protocol):
-    """Pluggable execution adapter; TurnWorker wiring is tracked by #36."""
+    """Pluggable execution adapter; TurnWorker wiring is tracked by #36.
+
+    An adapter that starts the Turn itself exposes ``starts_turn = True``.  The
+    scheduler then hands the bound Turn over still QUEUED and never starts it:
+    both sides starting it is a double start (``cannot start a turn in
+    running``).  The real ``TurnWorker`` must own the start - it writes the
+    execution seed and lease that Turn recovery replays from - while the
+    provider path keeps the scheduler-owned start.
+    """
+
+    starts_turn: bool
 
     def execute(self, request: ChildTurnRequest) -> ChildTurnOutcome: ...
 
 
 class ProviderChildTurnExecutor:
     """Default adapter: the existing provider.run path, same allowlist."""
+
+    starts_turn = False
 
     def __init__(
         self,
@@ -625,6 +637,11 @@ class AgentScheduler:
             )
             if turn_executor is None
             else turn_executor
+        )
+        # Duck-typed adapters and test stubs predate the flag: no attribute
+        # means the scheduler starts the Turn, exactly as before.
+        self._executor_starts_turn = bool(
+            getattr(self._turn_executor, "starts_turn", False)
         )
         self._verifier = verifier
         # Slots are keyed by str(turn_id); the ledger only keeps the token for
@@ -1056,7 +1073,7 @@ class AgentScheduler:
                 return TurnRunResult(
                     waiting, message.message_id, turn.turn_id, slot_held
                 )
-            turn = self._start_bound_turn(turn)
+            turn = self._hand_over_turn(turn)
             delivered = self._control.deliver_message(
                 agent_id,
                 message.message_id,
@@ -1128,7 +1145,7 @@ class AgentScheduler:
                 )
             slot_held = self._holds_slot(turn_id)
             try:
-                turn = self._start_bound_turn(turn)
+                turn = self._hand_over_turn(turn)
                 return self._execute_bound_turn(
                     agent_id,
                     record,
@@ -1500,6 +1517,18 @@ class AgentScheduler:
             if turn.thread_id != thread_id or turn.user_input != task:
                 raise AgentError("child_turn_identity_conflict") from None
         return thread_id, turn
+
+    def _hand_over_turn(self, turn: TurnState) -> TurnState:
+        """Give the bound Turn to the executor, started unless it starts it.
+
+        Only one side may start a Turn.  Executors that flagged
+        ``starts_turn`` receive it QUEUED and start it with their own seed and
+        lease; every other adapter gets the scheduler-owned start.
+        """
+
+        if self._executor_starts_turn:
+            return turn
+        return self._start_bound_turn(turn)
 
     def _start_bound_turn(self, turn: TurnState) -> TurnState:
         if turn.status is TurnStatus.RUNNING:

@@ -44,7 +44,7 @@ from koawa_agent_v2.control.event_store import (
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.models import AggregateNotFound
+from koawa_agent_v2.control.models import AggregateNotFound, TurnStatus
 from koawa_agent_v2.control.runtime import ThreadRuntime
 from koawa_agent_v2.control.sqlite_store import SqliteEventStore
 
@@ -833,6 +833,82 @@ class MultiAgentSchedulingTest(unittest.TestCase):
             MessageStatus.ACKED,
             self._mailbox(child)[0].status,
         )
+
+    # -- 7b. Who starts the child Turn (#36) ---------------------------
+
+    def _statuses_seen_by(self, executor) -> list:
+        """让执行器在拿到子 Turn 的那一刻记下它当时的状态。"""
+
+        seen: list[object] = []
+        original = executor.execute
+
+        def execute(request):
+            seen.append(self.runtime.get_turn(request.turn_id).status)
+            return original(request)
+
+        executor.execute = execute
+        return seen
+
+    def test_an_executor_that_starts_the_turn_receives_it_queued(self) -> None:
+        # 真实 TurnWorker.execute 自己从 QUEUED 启动 Turn。调度器要是先启动一次，
+        # 它拿到的就是 "cannot start a turn in running"。
+        parent = self._running(self._root("parent"))
+        child = self._child(parent)
+        self._dispatch(parent, child, key="start-owner-1")
+        executor = RecordingExecutor(
+            ChildTurnOutcome(status="completed", result="done")
+        )
+        executor.starts_turn = True
+        seen = self._statuses_seen_by(executor)
+        scheduler = self._scheduler(turn_executor=executor)
+
+        result = scheduler.run_turn(child.agent_id)
+
+        self.assertEqual([TurnStatus.QUEUED], seen)
+        self.assertEqual("completed", result.state)
+        self.assertEqual(
+            AgentState.COMPLETED, self.control.graph.load(child.agent_id).state
+        )
+        self.assertEqual(MessageStatus.ACKED, self._mailbox(child)[0].status)
+
+    def test_a_default_executor_still_receives_a_started_turn(self) -> None:
+        # 反向对照：没声明 starts_turn 的执行器（provider 路径、测试桩）行为不变。
+        parent = self._running(self._root("parent"))
+        child = self._child(parent)
+        self._dispatch(parent, child, key="start-owner-2")
+        executor = RecordingExecutor()
+        seen = self._statuses_seen_by(executor)
+        scheduler = self._scheduler(turn_executor=executor)
+
+        scheduler.run_turn(child.agent_id)
+
+        self.assertEqual([TurnStatus.RUNNING], seen)
+
+    def test_a_resumed_turn_is_handed_over_queued_too(self) -> None:
+        # 挂起后恢复的子 Turn 被 request_resume 放回 QUEUED；重投路径同样不得
+        # 替真实 TurnWorker 先启动。
+        parent = self._running(self._root("parent"))
+        child = self._child(parent)
+        message = self._dispatch(parent, child, key="start-owner-3")
+        waiting = RecordingExecutor(ChildTurnOutcome(status="waiting", wait_ref="child"))
+        first = self._scheduler(turn_executor=waiting).run_turn(child.agent_id)
+        self.assertEqual("waiting", first.state)
+        self.assertEqual(TurnStatus.PAUSED, self.runtime.get_turn(first.turn_id).status)
+
+        resumed = RecordingExecutor(
+            ChildTurnOutcome(status="completed", result="after-resume")
+        )
+        resumed.starts_turn = True
+        seen = self._statuses_seen_by(resumed)
+        scheduler = self._scheduler(turn_executor=resumed)
+        scheduler.resume_turn(first.turn_id)
+
+        result = scheduler.run_turn(child.agent_id)
+
+        self.assertEqual([TurnStatus.QUEUED], seen)
+        self.assertEqual("completed", result.state)
+        self.assertEqual(message.message_id, result.message_id)
+        self.assertEqual(MessageStatus.ACKED, self._mailbox(child)[0].status)
 
     # -- 8. Unknown outcome stays unresolved ---------------------------
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 from uuid import uuid4
 
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
@@ -31,6 +31,7 @@ from ..agents.scheduler import AgentScheduler, ChildTurnOutcome
 from ..agents.turn_dispatch import TaskDispatcher
 from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
+from ..control.models import TurnStatus
 
 _DELEGATE_SYSTEM = (
     "你是被父 Agent 委派的子 Agent。完成给定的调研/分析任务,"
@@ -112,7 +113,13 @@ class TurnWorkerChildExecutor:
 
     子回合走与主回合相同的全部门(D22 claim / D5 验证 / R4 计量);并发
     子回合的独立 Loop 谱系与 workspace 隔离属 #36 后续。
+
+    ``starts_turn``:真实 ``TurnWorker.execute`` 自己从 QUEUED 启动 Turn,并写下
+    恢复时要重放的执行种子与租约;调度器据此不再先启动一次(两边都启动即
+    ``cannot start a turn in running``)。
     """
+
+    starts_turn = True
 
     def __init__(self, build_worker, runtime, child_workspace=None) -> None:
         self._build_worker = build_worker
@@ -135,6 +142,12 @@ class TurnWorkerChildExecutor:
                 error_code="delegation:worker_not_attached",
             )
         turn = self._runtime.get_turn(request.turn_id)
+        if turn.status is not TurnStatus.QUEUED:
+            # 真实 TurnWorker 只从 QUEUED 启动。交到这里时已在运行或已终态的
+            # Turn 不盲目再执行一次:结果如实报未知,由调度器按既有口径落定。
+            return ChildTurnOutcome(
+                status="outcome_unknown", error_code="child_turn_state_invalid",
+            )
         if self._child_workspace is not None:
             prepared = self._prepare_child_workspace(request, turn)
             if not prepared:
@@ -159,11 +172,14 @@ class TurnWorkerChildExecutor:
         self.last_turn_status = result.turn.status.value
         if result.turn.status.value == "completed":
             return ChildTurnOutcome(status="completed", result=final or "")
-        error_code = f"d2:{result.turn.outcome}" if result.turn.outcome else None
+        # 失败原因在 ``turn.error``；``turn.outcome`` 是成功摘要，失败时为空。
+        # 既没完成也没失败的收场（取消、等待等）一律如实报结果未知：这是
+        # 子回合结果词汇里合法的状态，``"unknown"`` 不是。
+        failed = result.turn.status.value == "failed"
         return ChildTurnOutcome(
-            status="failed" if result.turn.status.value == "failed" else "unknown",
+            status="failed" if failed else "outcome_unknown",
             result=final,
-            error_code=error_code,
+            error_code=result.turn.error,
         )
 
     def _prepare_child_workspace(self, request, turn) -> bool:
@@ -350,8 +366,21 @@ class ThreadDelegationRuntime:
             "message_id": str(message.message_id),
             "turn_id": str(outcome.turn_id) if getattr(outcome, "turn_id", None) else None,
             "result": result_text,
+            "error_code": getattr(outcome, "error_code", None),
             "slot_held": bool(getattr(outcome, "slot_held", False)),
         }
+
+
+#: ``dispatch_child_task`` 结果里给父 Agent 看的一句话说明，按子回合状态区分。
+_OUTCOME_NOTES: Final[dict[str, str]] = {
+    "completed": "子 Agent 已完成委派回合;result 是它的结论,供本 Agent 继续任务使用。",
+    "failed": "子回合失败,没有可用结论;error_code 是失败原因。是否换个做法重派由本 Agent 决定。",
+    "waiting": "子回合仍在等待,尚无结论。",
+    "approval": "子回合在等人工审批,尚无结论。",
+    "deferred": "执行名额已满,子回合还在排队,尚未执行。",
+    "outcome_unknown": "子回合的结果未知:不能当作已完成,也不要直接重派。",
+}
+_OUTCOME_NOTE_OTHER: Final[str] = "子回合没有执行,尚无结论。"
 
 
 class DelegationTool:
@@ -387,15 +416,16 @@ class DelegationTool:
                 ),
                 is_error=True,
             )
+        state = outcome["child_state"]
         payload = {
             "child_agent_id": outcome["child_agent_id"],
-            "child_state": outcome["child_state"],
+            "child_state": state,
             "result": outcome["result"],
-            "note": (
-                "子 Agent 已在父权限子集内完成委派回合;"
-                "结果为子代理的调研结论,供本 Agent 继续任务使用。"
-            ),
+            "note": _OUTCOME_NOTES.get(state, _OUTCOME_NOTE_OTHER),
         }
+        if outcome.get("error_code"):
+            # 失败原因交给父级:父级据此决定重试还是换个做法。
+            payload["error_code"] = outcome["error_code"]
         return ToolExecutionResult(
             json.dumps(payload, ensure_ascii=False, sort_keys=True)
         )
