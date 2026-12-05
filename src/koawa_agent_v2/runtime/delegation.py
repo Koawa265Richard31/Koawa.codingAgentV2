@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import Any, Final
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..model.protocol import (
@@ -27,7 +27,12 @@ from ..model.protocol import (
 )
 from ..model.stream import assemble_model_stream
 from ..agents.graph import AgentError, ContextMode
-from ..agents.scheduler import AgentScheduler, ChildTurnOutcome
+from ..agents.scheduler import (
+    CHILD_THREAD_WORKSPACE_PREFIX,
+    AgentScheduler,
+    ChildTurnOutcome,
+    child_turn_id,
+)
 from ..agents.turn_dispatch import TaskDispatcher
 from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
@@ -323,10 +328,18 @@ class ThreadDelegationRuntime:
         start_commit: str | None = None,
         scopes: tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """真委派:签发/复用根 → 派生子 Agent → 阻塞执行子回合 → 回执。"""
+        """真委派:签发/复用根 → 派生子 Agent → 阻塞执行子回合 → 回执。
+
+        只有会话自己的回合可以派单。子 Agent 的回合再派单时,按线程签发会话根
+        会给子 Agent 另发一棵根权限完整的新树(子回合有自己的线程),绕开"子权限
+        必须是父权限的子集"、委派深度和按根记账的额度。嵌套委派要按真正的父子
+        树做;在那之前,子回合发出的派单一律拒绝,不签发任何东西。
+        """
 
         turn = self._runtime.get_turn(turn_id)
         thread_id = turn.thread_id
+        if self._is_delegated_turn(turn):
+            raise AgentError("delegation_nested_unsupported")
         root, root_run = self._root_for_thread(thread_id)
         if str(thread_id) not in self._recovered_threads:
             # 首次拿到根后先恢复上次崩溃遗留的子回合事实，再开始新委派。
@@ -369,6 +382,29 @@ class ThreadDelegationRuntime:
             "error_code": getattr(outcome, "error_code", None),
             "slot_held": bool(getattr(outcome, "slot_held", False)),
         }
+
+    def _is_delegated_turn(self, turn) -> bool:
+        """这次调用是否出自子 Agent 自己的回合。
+
+        子回合的线程工作区引用是 ``agent:<子 Agent id>``。只有当该 Agent 的邮箱里
+        确有一条消息与这个 Turn 按确定性 id 绑定,才认定是子回合——不凭引用前缀
+        下结论。形似子线程却核实不了的,按子回合处理(失败闭合)。
+        """
+
+        try:
+            thread = self._runtime.get_thread(turn.thread_id)
+        except Exception:
+            return True
+        if not thread.workspace_ref.startswith(CHILD_THREAD_WORKSPACE_PREFIX):
+            return False
+        try:
+            agent_id = UUID(thread.workspace_ref[len(CHILD_THREAD_WORKSPACE_PREFIX):])
+            messages = self._control.mailbox.load(agent_id)
+        except Exception:
+            return True
+        return any(
+            child_turn_id(message.message_id) == turn.turn_id for message in messages
+        )
 
 
 #: ``dispatch_child_task`` 结果里给父 Agent 看的一句话说明，按子回合状态区分。

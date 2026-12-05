@@ -79,7 +79,10 @@ CHILD_OUTCOME_STATUSES = frozenset(
 # proven; the mailbox/agent projections and recovery all spell it identically.
 CHILD_OUTCOME_UNKNOWN_REASON = "child_outcome_unknown"
 
-_CHILD_THREAD_WORKSPACE_PREFIX = "agent:"
+#: Workspace reference of every child Thread: ``agent:<child agent id>``.
+#: Public so the delegation runtime can recognise a child Turn without copying
+#: the convention; identity is still confirmed through the bound message.
+CHILD_THREAD_WORKSPACE_PREFIX = "agent:"
 _MESSAGE_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,127}")
 
 
@@ -1500,7 +1503,7 @@ class AgentScheduler:
             thread = runtime.get_thread(thread_id)
         except AggregateNotFound:
             thread = runtime.create_thread(
-                _CHILD_THREAD_WORKSPACE_PREFIX + str(agent_id),
+                CHILD_THREAD_WORKSPACE_PREFIX + str(agent_id),
                 thread_id=thread_id,
                 command_id=child_command_id("child-thread", message.message_id),
             )

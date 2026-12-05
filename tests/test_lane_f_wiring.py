@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.graph import AgentState
+from koawa_agent_v2.agents.graph import AgentError, AgentState
 from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
 from koawa_agent_v2.agents.scheduler import ChildTurnOutcome, child_turn_id
 from koawa_agent_v2.agents.turn_recovery import ChildTurnRecovery
@@ -345,11 +345,13 @@ def _tool_call_stream(request: ModelRequest, name: str, arguments_json: str):
 
 
 class _DelegatingModel:
-    """父回合先派单、拿到结果后收尾；子回合（种子以 delegate-task: 开头）只回一段文字。"""
+    """父回合先派单、拿到结果后收尾；子回合（种子以 delegate-task: 开头）可再派
+    一次单，然后只回一段文字。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, child_dispatches: bool = False) -> None:
         self.requests: list[tuple[str, ModelRequest]] = []
-        self.dispatched = False
+        self.labels: list[str] = []
+        self.child_dispatches = child_dispatches
 
     def stream(self, request: ModelRequest):
         child = any(
@@ -357,11 +359,18 @@ class _DelegatingModel:
             and item.input_id.startswith("delegate-task:")
             for item in request.input_items
         )
-        self.requests.append(("child" if child else "parent", request))
+        label = "child" if child else "parent"
+        number = 1 + sum(item.startswith(label) for item in self.labels)
+        self.labels.append(f"{label}#{number}")
+        self.requests.append((label, request))
         if child:
+            if self.child_dispatches and number == 1:
+                return _tool_call_stream(
+                    request, "dispatch_child_task",
+                    json.dumps({"task": "nested research"}),
+                )
             return _text_stream(request, "VALUE is defined in src.py")
-        if not self.dispatched:
-            self.dispatched = True
+        if number == 1:
             return _tool_call_stream(
                 request, "dispatch_child_task",
                 json.dumps({"task": "inspect src.py", "paths": ["src.py"]}),
@@ -424,6 +433,42 @@ class RealDelegationPathTest(_AssembledFixture):
         # 父回合按任务回合的规则收场（脚本模型同样只回文字），不是异常冲出。
         self.assertEqual((False, "turn_failed"), (outcome.ok, outcome.code))
         self.assertEqual("d2:verification_required", outcome.payload["error"])
+
+    def _agent_records(self, app: AppRuntime) -> list:
+        control = app.assembled.agent_control
+        ids = {
+            event.stream_id.aggregate_id
+            for event in app.assembled.store.read_all(after_position=0, limit=10_000)
+            if event.stream_id.category == "agent"
+        }
+        return [record for record in map(control.graph.load, sorted(ids)) if record]
+
+    def test_a_child_turn_cannot_dispatch_again(self) -> None:
+        # 子回合有自己的线程。按线程签发会话根的话，子 Agent 再派单就等于给自己
+        # 另发一棵根权限完整的新树，绕开父级权限子集、委派深度与按根记账的额度。
+        model = _DelegatingModel(child_dispatches=True)
+        app = AppRuntime(self.config, model_client=model)
+        self.addCleanup(app.close)
+
+        app.run("delegate outward")
+
+        # 子回合试着派单被拒，没有生出下一层：模型只被问到 父→子→子→父 四次。
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "parent#2"], model.labels
+        )
+        nested = [
+            json.loads(item.content)
+            for item in model.requests[2][1].input_items
+            if isinstance(item, ToolResultMessage)
+        ]
+        self.assertEqual(
+            [{"error": {"code": "delegation_nested_unsupported"}}], nested
+        )
+        records = self._agent_records(app)
+        self.assertEqual(
+            [("delegate-1", "root"), ("root", None)],
+            sorted((r.principal_id, r.parent_agent_id and "root") for r in records),
+        )
 
 
 class WiringSourceGuardTest(unittest.TestCase):
@@ -584,6 +629,54 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
         outcome = executor.execute(_child_request())
 
         self.assertEqual("outcome_unknown", outcome.status)
+
+    def test_only_a_turn_bound_to_a_child_message_counts_as_a_child_turn(self) -> None:
+        from tests.test_delegation_recovery import open_process
+
+        temporary = tempfile.TemporaryDirectory(prefix="koawa-delegation-identity-")
+        self.addCleanup(temporary.cleanup)
+        store, control, runtime, delegation = open_process(
+            Path(temporary.name) / "delegation.sqlite3", "identity",
+        )
+        self.addCleanup(delegation.scheduler.close)
+        # 会话线程：工作区引用恰好以 agent: 开头，但没有任何消息与它的 Turn 绑定。
+        lookalike = runtime.create_thread(f"agent:{uuid4()}")
+        session_turn = runtime.create_turn(
+            lookalike.thread_id, "delegate", expected_thread_version=lookalike.version,
+        )
+        self.assertFalse(
+            delegation._is_delegated_turn(runtime.get_turn(session_turn.turn_id))
+        )
+        # 真正的子回合：子线程 agent:<id>，邮箱里的消息与 Turn 按确定性 id 绑定。
+        session = runtime.create_thread("repo")
+        root, root_run = delegation._root_for_thread(session.thread_id)
+        child = control.graph.load(
+            control.spawn_agent(
+                parent_agent_id=root.agent_id, parent_run_id=root_run.run_id,
+                task_id="delegate-1", principal_id="delegate-1",
+                scopes=("workspace.read",),
+            ).agent_id
+        )
+        message = delegation.dispatcher.dispatch(
+            parent_agent_id=root.agent_id, child_agent_id=child.agent_id,
+            body_ref="inspect", idempotency_key="delegate:identity:1",
+            parent_run_id=root_run.run_id,
+        )
+        thread_id, child_turn = delegation.scheduler._bind_turn(child.agent_id, message)
+        self.assertEqual(
+            f"agent:{child.agent_id}", runtime.get_thread(thread_id).workspace_ref
+        )
+        self.assertTrue(delegation._is_delegated_turn(child_turn))
+
+        events_before = len(store.read_all(after_position=0, limit=10_000))
+        with self.assertRaises(AgentError) as raised:
+            delegation.run_delegation(turn_id=child_turn.turn_id, task="nested")
+
+        self.assertEqual("delegation_nested_unsupported", raised.exception.code)
+        # 拒绝即零写入：没有给子线程签发会话根。
+        self.assertEqual(
+            events_before, len(store.read_all(after_position=0, limit=10_000))
+        )
 
     def test_the_result_note_follows_the_child_state(self) -> None:
         for state, expected in (
