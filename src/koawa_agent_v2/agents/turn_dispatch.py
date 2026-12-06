@@ -13,7 +13,9 @@ the parent recorded in the control plane, and the command is refused unless:
   when the parent declared a non-empty ``change_scope``, the child's
   ``change_scope`` is a path-allowlist subset of it (directory prefix, exact
   path, or filename prefix).  An empty child scope means "unrestricted" and is
-  rejected by a restricted parent.
+  rejected by a restricted parent;
+* under the same rule, the child's ``tool_scope`` (the tools its Turns may
+  use) is a subset of the parent's ``tool_scope``.
 
 ``body_ref`` is an opaque intent reference.  It is never parsed here, and any
 authorization claim inside the referenced body is not an input to this module:
@@ -40,6 +42,7 @@ from .graph import (
     AgentRecord,
     AgentState,
     TERMINAL_AGENT_STATES,
+    tool_scope_within,
 )
 from .messages import MessageKind, MessageRecord
 
@@ -118,6 +121,8 @@ class TaskDispatcher:
         if not set(child.scopes).issubset(set(parent.scopes)):
             raise AgentError("child_scope_escalation")
         if not _change_scope_within(child.change_scope, parent.change_scope):
+            raise AgentError("child_scope_escalation")
+        if not tool_scope_within(child.tool_scope, parent.tool_scope):
             raise AgentError("child_scope_escalation")
 
 
