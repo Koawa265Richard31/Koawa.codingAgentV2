@@ -6,6 +6,10 @@
 - ``max_in_flight_turns`` 被真实消费：名额不足时子 Turn 保持 QUEUED 且零副作用。
 - ``app.resume`` 在续跑前触发 ``ChildTurnRecovery.recover``。
 - 源码守卫：装配层引用 ``build_delegation``，应用层引用 ``recover_child_turns``。
+- #36 子回合契约走真实路径：父回合经生产 Loop 与账本派单，子回合由真实
+  TurnWorker 以只读工具面执行并把结论交回父回合；子回合硬点名写工具/派单
+  工具时在第一个副作用之前被拒（同一份补丁经父回合能落盘，作为反向对照）。
+- 派单声明落成子 Agent 的持久 ``tool_scope``；被拒的派单零写入；任务不截断。
 """
 
 from __future__ import annotations
@@ -21,15 +25,20 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import UUID, uuid4
 
+from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
 from koawa_agent_v2.agents.graph import AgentError, AgentState
 from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
 from koawa_agent_v2.agents.scheduler import ChildTurnOutcome, child_turn_id
 from koawa_agent_v2.agents.turn_recovery import ChildTurnRecovery
 from koawa_agent_v2.control.models import TurnStatus
+from koawa_agent_v2.control.runtime import ThreadRuntime
+from koawa_agent_v2.control.sqlite_store import SqliteEventStore
 from koawa_agent_v2.execution.loop import ToolExecutionContext
 from koawa_agent_v2.model.protocol import (
     AssistantTextItem,
     FinishReason,
+    InstructionMessage,
+    InstructionRole,
     ItemCompleted,
     ItemStarted,
     ModelCallRef,
@@ -56,6 +65,8 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
 )
 from koawa_agent_v2.runtime.delegation import (
+    DELEGABLE_TOOLS,
+    MAX_TASK_CHARS,
     DelegationArguments,
     DelegationTool,
     ThreadDelegationRuntime,
@@ -344,95 +355,238 @@ def _tool_call_stream(request: ModelRequest, name: str, arguments_json: str):
     return tuple(events)
 
 
-class _DelegatingModel:
-    """父回合先派单、拿到结果后收尾；子回合（种子以 delegate-task: 开头）可再派
-    一次单，然后只回一段文字。"""
+_CHILD_SYSTEM_PREFIX = "你是被父 Agent 委派的子 Agent"
+_CHILD_FINDING = "VALUE is defined in src.py: `VALUE = 1`."
+_CHILD_TASK = "find where VALUE is defined"
+# 一份合法的"新增文件"补丁:子回合与父回合都用它,证明两边走的是同一个写工具。
+_CHILD_PATCH = json.dumps(
+    {
+        "schema_version": 1,
+        "changes": [
+            {
+                "operation": "add",
+                "path": "child_note.txt",
+                "content": "written through apply_patch\n",
+                "newline": "lf",
+                "utf8_bom": False,
+            }
+        ],
+    }
+)
+_READ_FILE_CALL = json.dumps({"path": "src.py", "start_line": 1, "max_lines": 20})
 
-    def __init__(self, *, child_dispatches: bool = False) -> None:
+
+def _is_child_request(request: ModelRequest) -> bool:
+    """子回合的请求带的是委派说明,不是父级的系统提示。"""
+
+    return any(
+        isinstance(item, InstructionMessage)
+        and item.role is InstructionRole.SYSTEM
+        and item.content.startswith(_CHILD_SYSTEM_PREFIX)
+        for item in request.input_items
+    )
+
+
+def _tool_names(request: ModelRequest) -> list[str]:
+    return [item.name for item in request.tool_definitions]
+
+
+def _tool_results(request: ModelRequest) -> list[ToolResultMessage]:
+    return [
+        item for item in request.input_items
+        if isinstance(item, ToolResultMessage)
+    ]
+
+
+class _DelegatingModel:
+    """父回合先派单、拿到结果后收尾。子回合第一轮按 ``child_first`` 行动:
+    ``read``(默认)先读 src.py 再交结论;``write`` / ``dispatch`` 一上来就硬
+    点名一个不在它工具面里的工具。"""
+
+    def __init__(self, *, child_first: str = "read") -> None:
         self.requests: list[tuple[str, ModelRequest]] = []
         self.labels: list[str] = []
-        self.child_dispatches = child_dispatches
+        self.child_first = child_first
 
     def stream(self, request: ModelRequest):
-        child = any(
-            isinstance(item, UserMessage)
-            and item.input_id.startswith("delegate-task:")
-            for item in request.input_items
-        )
-        label = "child" if child else "parent"
+        label = "child" if _is_child_request(request) else "parent"
         number = 1 + sum(item.startswith(label) for item in self.labels)
         self.labels.append(f"{label}#{number}")
         self.requests.append((label, request))
-        if child:
-            if self.child_dispatches and number == 1:
+        if label == "child":
+            if number > 1:
+                return _text_stream(request, _CHILD_FINDING)
+            if self.child_first == "write":
+                return _tool_call_stream(
+                    request, "apply_patch", json.dumps({"patch_json": _CHILD_PATCH}),
+                )
+            if self.child_first == "dispatch":
                 return _tool_call_stream(
                     request, "dispatch_child_task",
                     json.dumps({"task": "nested research"}),
                 )
-            return _text_stream(request, "VALUE is defined in src.py")
+            return _tool_call_stream(request, "read_file", _READ_FILE_CALL)
         if number == 1:
             return _tool_call_stream(
                 request, "dispatch_child_task",
-                json.dumps({"task": "inspect src.py", "paths": ["src.py"]}),
+                json.dumps({"task": _CHILD_TASK, "paths": ["src.py"]}),
             )
         return _text_stream(request, "done")
+
+
+class _ParentWritingModel:
+    """父回合(根权限)第一轮写同一个补丁,拿到结果后收尾。"""
+
+    def stream(self, request: ModelRequest):
+        if _tool_results(request):
+            return _text_stream(request, "done")
+        return _tool_call_stream(
+            request, "apply_patch", json.dumps({"patch_json": _CHILD_PATCH}),
+        )
 
 
 class RealDelegationPathTest(_AssembledFixture):
     """真实路径：模型的工具调用经生产 Loop 与账本到达 dispatch_child_task，
     子回合由真实 TurnWorker 执行，结果回到父回合的下一轮。"""
 
-    def test_dispatch_tool_executes_a_real_child_turn(self) -> None:
-        model = _DelegatingModel()
+    def _app(self, model) -> AppRuntime:
         app = AppRuntime(self.config, model_client=model)
         self.addCleanup(app.close)
+        return app
+
+    def _git_status(self) -> str:
+        executable = shutil.which("git")
+        if executable is None:
+            raise unittest.SkipTest("git is not installed")
+        return subprocess.run(
+            [executable, "-C", str(self.repo), "status", "--porcelain"],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        ).stdout
+
+    def test_dispatch_tool_executes_a_real_child_turn(self) -> None:
+        model = _DelegatingModel()
+        app = self._app(model)
 
         outcome = app.run("find where VALUE is defined; delegate the reading")
 
-        # 父回合没有被委派打断：模型被问到第二轮，第二轮带着工具结果。
+        # 父回合没有被委派打断:模型被问到第二轮,第二轮带着工具结果。子回合
+        # 自己走了"读文件 → 交结论"两轮。
         self.assertEqual(
-            ["parent", "child", "parent"], [label for label, _ in model.requests]
+            ["parent#1", "child#1", "child#2", "parent#2"], model.labels
         )
-        results = [
-            item for item in model.requests[2][1].input_items
-            if isinstance(item, ToolResultMessage)
+        child_first, child_second = model.requests[1][1], model.requests[2][1]
+
+        # 子回合的工具面 = 只读调研面 ∩ 已注册:没有写、测试、派单、收尾工具。
+        self.assertEqual(sorted(DELEGABLE_TOOLS), sorted(_tool_names(child_first)))
+        for name in (
+            "apply_patch", "run_test_profile", "dispatch_child_task", "finalize_task",
+        ):
+            self.assertNotIn(name, _tool_names(child_first))
+
+        # 子回合的指令是委派说明 + 阅读重点,不是父级的系统提示。
+        instructions = [
+            item for item in child_first.input_items
+            if isinstance(item, InstructionMessage)
         ]
+        self.assertEqual(
+            [InstructionRole.SYSTEM, InstructionRole.DEVELOPER],
+            [item.role for item in instructions],
+        )
+        self.assertTrue(instructions[0].content.startswith(_CHILD_SYSTEM_PREFIX))
+        self.assertIn("src.py", instructions[1].content)
+        self.assertNotIn(self.config.system_prompt, [item.content for item in instructions])
+
+        # 任务正文只出现一次:就是回合自己的用户输入。
+        users = [item for item in child_first.input_items if isinstance(item, UserMessage)]
+        self.assertEqual(1, len(users))
+        self.assertEqual(_CHILD_TASK, users[0].content)
+
+        # 子回合真的读了文件:第二轮带着 read_file 的结果。
+        read_results = _tool_results(child_second)
+        self.assertEqual(["call-read_file"], [item.call_ref.call_id for item in read_results])
+        self.assertIn("VALUE = 1", read_results[0].content)
+
+        results = _tool_results(model.requests[3][1])
         self.assertEqual(1, len(results))
         self.assertFalse(results[0].is_error)
         payload = json.loads(results[0].content)
         child_id = UUID(payload["child_agent_id"])
+        self.assertEqual(("completed", _CHILD_FINDING), (payload["child_state"], payload["result"]))
+        self.assertIn("子 Agent 已完成只读调研回合", payload["note"])
+        self.assertNotIn("error_code", payload)
 
-        # 子回合确实由真实 TurnWorker 跑过：独立线程与回合，作用域收窄到 src.py。
-        # 只回一段文字的子回合拿不出验证证据，按任务回合的完成门失败收口。
         control = app.assembled.agent_control
         child = control.graph.load(child_id)
-        self.assertEqual(AgentState.FAILED, child.state)
+        self.assertEqual(AgentState.COMPLETED, child.state)
         self.assertEqual("delegate-1", child.principal_id)
         self.assertEqual(("src.py",), child.change_scope)
+        # 没声明 tools = 整个只读调研面,作为持久权限事实落在子 Agent 记录上。
+        self.assertEqual(tuple(sorted(DELEGABLE_TOOLS)), child.tool_scope)
         message = control.mailbox.load(child_id)[0]
         self.assertEqual(
-            (MessageStatus.ACKED, "d2_verification_required"),
+            (MessageStatus.ACKED, None),
             (message.status, message.result_error_code),
         )
         turn = app.assembled.runtime.get_turn(child_turn_id(message.message_id))
-        self.assertEqual(
-            (TurnStatus.FAILED, "d2:verification_required"),
-            (turn.status, turn.error),
-        )
-        # 父级拿到的是如实结果：状态、原因，以及一句不再声称"已完成"的说明。
-        self.assertEqual("failed", payload["child_state"])
-        self.assertEqual("d2_verification_required", payload["error_code"])
-        self.assertEqual("", payload["result"])
-        self.assertIn("子回合失败", payload["note"])
-        self.assertNotIn("已完成", payload["note"])
+        self.assertEqual(TurnStatus.COMPLETED, turn.status)
         # 父级邮箱收到子级结果。
         parent_results = control.mailbox.load(child.parent_agent_id)
         self.assertEqual([MessageKind.RESULT], [item.kind for item in parent_results])
         self.assertEqual(child.result_ref, parent_results[0].body_ref)
 
-        # 父回合按任务回合的规则收场（脚本模型同样只回文字），不是异常冲出。
+        # 父回合按任务回合的规则收场(脚本模型同样只回文字),不是异常冲出。
         self.assertEqual((False, "turn_failed"), (outcome.ok, outcome.code))
         self.assertEqual("d2:verification_required", outcome.payload["error"])
+
+    def test_a_forced_write_from_a_child_is_refused_before_any_side_effect(self) -> None:
+        model = _DelegatingModel(child_first="write")
+        app = self._app(model)
+
+        app.run("delegate outward")
+
+        # 子回合硬点名 apply_patch:第一轮就被拒,没有第二轮。
+        self.assertEqual(["parent#1", "child#1", "parent#2"], model.labels)
+        payload = json.loads(_tool_results(model.requests[2][1])[0].content)
+        self.assertEqual(
+            ("failed", "d2_unknown_tool_requested", ""),
+            (payload["child_state"], payload["error_code"], payload["result"]),
+        )
+        # 宿主仓库一个字节都没动。
+        self.assertNotIn("child_note.txt", [item.name for item in self.repo.iterdir()])
+        self.assertEqual("", self._git_status())
+
+    def test_a_forced_dispatch_from_a_child_is_refused_and_spawns_nothing(self) -> None:
+        # 子回合有自己的线程。它若能再派单,按线程签发会话根就等于给自己另发一棵
+        # 根权限完整的新树,绕开父级权限子集、委派深度与按根记账的额度。现在
+        # 派单工具根本不在它的工具面里。
+        model = _DelegatingModel(child_first="dispatch")
+        app = self._app(model)
+
+        app.run("delegate outward")
+
+        self.assertEqual(["parent#1", "child#1", "parent#2"], model.labels)
+        payload = json.loads(_tool_results(model.requests[2][1])[0].content)
+        self.assertEqual(
+            ("failed", "d2_unknown_tool_requested"),
+            (payload["child_state"], payload["error_code"]),
+        )
+        records = self._agent_records(app)
+        self.assertEqual(
+            [("delegate-1", "root"), ("root", None)],
+            sorted((r.principal_id, r.parent_agent_id and "root") for r in records),
+        )
+
+    def test_the_same_write_is_live_on_the_parent_turn(self) -> None:
+        # 反向对照:同一份补丁经父回合(根权限)在同一条装配上落得了盘——子回合
+        # 写不进去是因为它的工具面,不是因为这套夹具里写工具本来就不可用。
+        app = self._app(_ParentWritingModel())
+
+        app.run("add a note")
+
+        self.assertEqual(
+            "written through apply_patch\n",
+            (self.repo / "child_note.txt").read_text(encoding="utf-8"),
+        )
 
     def _agent_records(self, app: AppRuntime) -> list:
         control = app.assembled.agent_control
@@ -442,33 +596,6 @@ class RealDelegationPathTest(_AssembledFixture):
             if event.stream_id.category == "agent"
         }
         return [record for record in map(control.graph.load, sorted(ids)) if record]
-
-    def test_a_child_turn_cannot_dispatch_again(self) -> None:
-        # 子回合有自己的线程。按线程签发会话根的话，子 Agent 再派单就等于给自己
-        # 另发一棵根权限完整的新树，绕开父级权限子集、委派深度与按根记账的额度。
-        model = _DelegatingModel(child_dispatches=True)
-        app = AppRuntime(self.config, model_client=model)
-        self.addCleanup(app.close)
-
-        app.run("delegate outward")
-
-        # 子回合试着派单被拒，没有生出下一层：模型只被问到 父→子→子→父 四次。
-        self.assertEqual(
-            ["parent#1", "child#1", "child#2", "parent#2"], model.labels
-        )
-        nested = [
-            json.loads(item.content)
-            for item in model.requests[2][1].input_items
-            if isinstance(item, ToolResultMessage)
-        ]
-        self.assertEqual(
-            [{"error": {"code": "delegation_nested_unsupported"}}], nested
-        )
-        records = self._agent_records(app)
-        self.assertEqual(
-            [("delegate-1", "root"), ("root", None)],
-            sorted((r.principal_id, r.parent_agent_id and "root") for r in records),
-        )
 
 
 class WiringSourceGuardTest(unittest.TestCase):
@@ -497,8 +624,25 @@ class _RecordingRegistry:
         self.entries[spec.name] = handler
 
 
+def _child_record(tool_scope=(), change_scope=()):
+    return SimpleNamespace(tool_scope=tuple(tool_scope), change_scope=tuple(change_scope))
+
+
+def _built_worker(status: str, *, final_text=None, error=None):
+    return SimpleNamespace(
+        execute=mock.Mock(
+            return_value=SimpleNamespace(
+                loop_result=SimpleNamespace(final_text=final_text),
+                turn=SimpleNamespace(
+                    status=SimpleNamespace(value=status), outcome=None, error=error,
+                ),
+            )
+        )
+    )
+
+
 class DelegationOutcomeCodesTest(unittest.TestCase):
-    """委派接线的两个稳定失败码：运行时尚未回填、子工作区准备失败。"""
+    """委派执行面的稳定结果码与工具面来源。"""
 
     def test_dispatch_before_the_runtime_is_attached_is_unavailable(self) -> None:
         registry = _RecordingRegistry()
@@ -537,65 +681,35 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
         self.assertEqual("found", json.loads(result.content)["result"])
         runtime.run_delegation.assert_called_once()
 
-    def test_failed_child_workspace_preparation_fails_the_child_turn(self) -> None:
-        for label, child_workspace in (
-            ("explicit False", lambda **kwargs: False),
-            ("raised", _raise_prepare_failure),
-        ):
-            with self.subTest(preparation=label):
-                built: list[object] = []
-                executor = TurnWorkerChildExecutor(
-                    built.append, _TurnRuntimeStub(), child_workspace=child_workspace,
-                )
-
-                outcome = executor.execute(_child_request())
-
-                self.assertEqual(
-                    ("failed", "workspace_write_child_prepare_failed"),
-                    (outcome.status, outcome.error_code),
-                )
-                self.assertEqual([], built)
-
-    def test_prepared_child_workspace_reaches_the_worker(self) -> None:
-        built: list[object] = []
-        worker = SimpleNamespace(
-            execute=mock.Mock(
-                return_value=SimpleNamespace(
-                    loop_result=SimpleNamespace(final_text="  done  "),
-                    turn=SimpleNamespace(
-                        status=SimpleNamespace(value="completed"), outcome=None,
-                    ),
-                )
+    def test_the_dispatch_tool_hands_the_declaration_to_the_runtime(self) -> None:
+        delegation = SimpleNamespace(
+            run_delegation=mock.Mock(
+                return_value={
+                    "child_agent_id": str(uuid4()), "child_state": "failed",
+                    "result": "", "error_code": "d2_verification_required",
+                }
             )
         )
-        executor = TurnWorkerChildExecutor(
-            lambda **options: (built.append(options), worker)[1],
-            _TurnRuntimeStub(),
-            child_workspace=lambda **kwargs: None,
+
+        DelegationTool(delegation)(
+            DelegationArguments(
+                task="inspect src.py", paths=("src/",),
+                tools=("read_file",), scopes=("workspace.read",),
+            ),
+            context=SimpleNamespace(turn_id=uuid4()),
         )
 
-        outcome = executor.execute(_child_request())
-
-        self.assertEqual(("completed", "done"), (outcome.status, outcome.result))
-        worker.execute.assert_called_once()
-        self.assertEqual(1, len(built))
+        delegation.run_delegation.assert_called_once_with(
+            turn_id=mock.ANY, task="inspect src.py",
+            paths=("src/",), tools=("read_file",), scopes=("workspace.read",),
+        )
 
     def test_a_failed_child_turn_keeps_its_failure_reason(self) -> None:
         # 失败原因在 turn.error；turn.outcome 是成功摘要，失败时为空。
-        worker = SimpleNamespace(
-            execute=mock.Mock(
-                return_value=SimpleNamespace(
-                    loop_result=SimpleNamespace(final_text=None),
-                    turn=SimpleNamespace(
-                        status=SimpleNamespace(value="failed"),
-                        outcome=None,
-                        error="d2:verification_required",
-                    ),
-                )
-            )
-        )
+        worker = _built_worker("failed", error="d2:verification_required")
         executor = TurnWorkerChildExecutor(
-            lambda **options: worker, _TurnRuntimeStub(),
+            _TurnRuntimeStub(), child_record=lambda agent_id: _child_record(),
+            build_worker=lambda **options: worker,
         )
 
         outcome = executor.execute(_child_request())
@@ -605,7 +719,10 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
     def test_a_turn_that_is_not_queued_is_not_executed_twice(self) -> None:
         # 真实 TurnWorker 只从 QUEUED 启动；已在运行的子回合不盲目再跑一次。
         built: list[object] = []
-        executor = TurnWorkerChildExecutor(built.append, _TurnRuntimeStub(status="running"))
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(status="running"), child_record=lambda agent_id: _child_record(),
+            build_worker=lambda **options: built.append(options),
+        )
 
         outcome = executor.execute(_child_request())
 
@@ -614,21 +731,97 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
 
     def test_a_child_turn_that_did_not_finish_is_reported_unknown(self) -> None:
         # 取消/等待等收场不是失败：报 outcome_unknown（合法状态），不是崩在非法的 "unknown"。
-        worker = SimpleNamespace(
-            execute=mock.Mock(
-                return_value=SimpleNamespace(
-                    loop_result=SimpleNamespace(final_text=None),
-                    turn=SimpleNamespace(
-                        status=SimpleNamespace(value="cancelled"), error=None,
-                    ),
-                )
-            )
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(), child_record=lambda agent_id: _child_record(),
+            build_worker=lambda **options: _built_worker("cancelled"),
         )
-        executor = TurnWorkerChildExecutor(lambda **options: worker, _TurnRuntimeStub())
 
         outcome = executor.execute(_child_request())
 
         self.assertEqual("outcome_unknown", outcome.status)
+
+    def test_an_executor_without_a_builder_fails_closed(self) -> None:
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(), child_record=lambda agent_id: _child_record(),
+        )
+
+        outcome = executor.execute(_child_request())
+
+        self.assertEqual(
+            ("failed", "delegation:worker_not_attached"),
+            (outcome.status, outcome.error_code),
+        )
+
+    def test_the_child_tool_surface_is_the_durable_scope_within_the_delegable_set(self) -> None:
+        self.assertEqual(DELEGABLE_TOOLS, TurnWorkerChildExecutor.allowed_tools(()))
+        self.assertEqual(
+            frozenset({"read_file", "search_text"}),
+            TurnWorkerChildExecutor.allowed_tools(("search_text", "read_file", "search_text")),
+        )
+        # 名单里写了调研面之外的工具:只留交集,一个都不越界。
+        self.assertEqual(
+            frozenset({"read_file"}),
+            TurnWorkerChildExecutor.allowed_tools(("read_file", "apply_patch", "dispatch_child_task")),
+        )
+        self.assertEqual(frozenset(), TurnWorkerChildExecutor.allowed_tools(("apply_patch",)))
+        for name in ("apply_patch", "run_test_profile", "dispatch_child_task", "finalize_task"):
+            self.assertNotIn(name, DELEGABLE_TOOLS)
+
+    def test_the_worker_is_built_from_the_durable_record_not_the_request(self) -> None:
+        built: list[dict] = []
+        record = _child_record(tool_scope=("read_file",), change_scope=("src/", "docs/"))
+
+        def build(**options):
+            built.append(options)
+            return _built_worker("completed", final_text="  done  ")
+
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(), child_record=lambda agent_id: record, build_worker=build,
+        )
+
+        outcome = executor.execute(_child_request())
+
+        self.assertEqual(("completed", "done"), (outcome.status, outcome.result))
+        (options,) = built
+        self.assertEqual(frozenset({"read_file"}), options["allowed_tools"])
+        # 父级声明的路径作为阅读重点提示交给子回合;任务正文不放种子。
+        (hint,) = options["initial_context"]
+        self.assertEqual(InstructionRole.DEVELOPER, hint.role)
+        self.assertIn("src/", hint.content)
+        self.assertIn("docs/", hint.content)
+
+    def test_no_paths_means_no_hint_and_the_whole_read_only_surface(self) -> None:
+        built: list[dict] = []
+
+        def build(**options):
+            built.append(options)
+            return _built_worker("completed", final_text="ok")
+
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(), child_record=lambda agent_id: _child_record(),
+            build_worker=build,
+        )
+
+        executor.execute(_child_request())
+
+        (options,) = built
+        self.assertEqual(DELEGABLE_TOOLS, options["allowed_tools"])
+        self.assertEqual((), options["initial_context"])
+
+    def test_a_child_without_a_durable_record_fails_without_building_a_worker(self) -> None:
+        def missing(agent_id):
+            raise AgentError("agent_missing")
+
+        built: list[dict] = []
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(), child_record=missing,
+            build_worker=lambda **options: built.append(options),
+        )
+
+        outcome = executor.execute(_child_request())
+
+        self.assertEqual(("failed", "agent_missing"), (outcome.status, outcome.error_code))
+        self.assertEqual([], built)
 
     def test_only_a_turn_bound_to_a_child_message_counts_as_a_child_turn(self) -> None:
         from tests.test_delegation_recovery import open_process
@@ -680,7 +873,7 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
 
     def test_the_result_note_follows_the_child_state(self) -> None:
         for state, expected in (
-            ("completed", "子 Agent 已完成委派回合"),
+            ("completed", "子 Agent 已完成只读调研回合"),
             ("failed", "子回合失败"),
             ("waiting", "子回合仍在等待"),
             ("outcome_unknown", "子回合的结果未知"),
@@ -704,12 +897,102 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
                 self.assertIn(expected, payload["note"])
                 self.assertNotIn("error_code", payload)
                 if state != "completed":
-                    # 没完成就不许说"已完成委派回合"。
-                    self.assertNotIn("子 Agent 已完成委派回合", payload["note"])
+                    # 没完成就不许说成子 Agent 已完成了委派回合。
+                    self.assertNotIn("子 Agent 已完成", payload["note"])
 
 
-def _raise_prepare_failure(**kwargs):
-    raise RuntimeError("candidate workspace cannot be prepared")
+class DelegationDeclarationTest(unittest.TestCase):
+    """派单声明 → 子 Agent 的持久权限事实;被拒的派单零写入;任务不截断。"""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="koawa-delegation-declare-")
+        self.addCleanup(temporary.cleanup)
+        self.store = SqliteEventStore(Path(temporary.name) / "delegation.sqlite3")
+        self.control = AgentControlPlane(
+            self.store,
+            limits=AgentBudgetLimits(
+                max_depth=4, max_total_agents=16, max_concurrent_children=8,
+            ),
+            owner_id="operator-7",
+        )
+        self.runtime = ThreadRuntime(self.store, actor="declare", owner_id="operator-7")
+        delegation = ThreadDelegationRuntime(
+            self.control, self.runtime, client=_TextModel(),
+            provider="lane-f", model="lane-f-model", turn_executor=_StubTurnExecutor(),
+        )
+        self.delegation = delegation
+        self.addCleanup(delegation.scheduler.close)
+        thread = self.runtime.create_thread("repo")
+        self.turn = self.runtime.create_turn(
+            thread.thread_id, "delegate", expected_thread_version=thread.version,
+        )
+
+    def _events(self) -> int:
+        return len(self.store.read_all(after_position=0, limit=10_000))
+
+    def _child(self, outcome):
+        return self.control.graph.load(UUID(outcome["child_agent_id"]))
+
+    def test_declared_tools_and_paths_become_the_child_record(self) -> None:
+        outcome = self.delegation.run_delegation(
+            turn_id=self.turn.turn_id, task="inspect",
+            tools=["search_text", "read_file", "search_text"],
+            paths=["src/"], scopes=["workspace.read"],
+        )
+        child = self._child(outcome)
+
+        self.assertEqual(("read_file", "search_text"), child.tool_scope)
+        self.assertEqual(("src/",), child.change_scope)
+        self.assertEqual(("workspace.read",), child.scopes)
+        self.assertEqual("stub-done", outcome["result"])
+
+    def test_undeclared_tools_mean_the_whole_read_only_surface(self) -> None:
+        child = self._child(
+            self.delegation.run_delegation(turn_id=self.turn.turn_id, task="inspect")
+        )
+
+        self.assertEqual(tuple(sorted(DELEGABLE_TOOLS)), child.tool_scope)
+
+    def test_anything_outside_the_read_only_surface_is_refused_without_writes(self) -> None:
+        before = self._events()
+        for tools in (
+            ["apply_patch"], ["read_file", "run_test_profile"],
+            ["dispatch_child_task"], ["mcp:whatever"],
+        ):
+            with self.subTest(tools=tools):
+                with self.assertRaises(AgentError) as failure:
+                    self.delegation.run_delegation(
+                        turn_id=self.turn.turn_id, task="inspect", tools=tools,
+                    )
+                self.assertEqual("delegation_tool_not_delegable", failure.exception.code)
+        self.assertEqual(before, self._events())
+        self.assertIsNone(self.control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=f"session-root:{self.turn.thread_id}",
+        ))
+
+    def test_an_oversized_task_is_refused_instead_of_truncated(self) -> None:
+        before = self._events()
+
+        with self.assertRaises(AgentError) as failure:
+            self.delegation.run_delegation(
+                turn_id=self.turn.turn_id, task="长" * (MAX_TASK_CHARS + 1),
+            )
+
+        self.assertEqual("delegation_task_too_long", failure.exception.code)
+        self.assertEqual(before, self._events())
+
+    def test_the_task_reaches_the_child_intact(self) -> None:
+        # 超过旧的 512 字符截断线,仍在上限之内。
+        task = "调研 " + "细节;" * 300
+        self.assertGreater(len(task), 512)
+
+        outcome = self.delegation.run_delegation(turn_id=self.turn.turn_id, task=task)
+
+        child_id = UUID(outcome["child_agent_id"])
+        self.assertEqual(task, self.control.mailbox.load(child_id)[0].body_ref)
+        turn = self.runtime.get_turn(child_turn_id(UUID(outcome["message_id"])))
+        self.assertEqual(task, turn.user_input)
 
 
 class _TurnRuntimeStub:

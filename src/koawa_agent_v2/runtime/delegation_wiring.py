@@ -22,12 +22,18 @@ from .delegation import (
 
 DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "dispatch_child_task",
-    "把只读调研子任务派给子 Agent；子权限必须 ⊆ 父权限。",
+    "把一项只读调研派给子 Agent，同步等它完成。子 Agent 只能用只读工具"
+    "（list_files/read_file/search_text/repo_map/git_status/git_diff）读仓库并"
+    "交回结论：它不能修改文件、运行测试或再派单，需要改动时由你自己做。"
+    "task 写清要查什么、要什么形式的结论；paths 是建议它优先查看的路径；"
+    "tools 是允许它使用的只读工具子集，留空表示全部；scopes 必须是父权限的"
+    "子集。",
     DelegationArguments,
     {
         "type": "object",
         "properties": {
-            "task": {"type": "string", "minLength": 1, "maxLength": 4096},
+            # 上限与邮箱 body_ref 一致：更长的任务会被明确拒绝，而不是被截断。
+            "task": {"type": "string", "minLength": 1, "maxLength": 2048},
             "paths": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1, "maxLength": 512},
@@ -38,7 +44,6 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
                 "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 "maxItems": 64,
             },
-            "start_commit": {"type": "string", "minLength": 0, "maxLength": 128},
             "scopes": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -118,10 +123,17 @@ def build_delegation(
     build_worker=None,
     child_workspace=None,
 ) -> ThreadDelegationRuntime:
-    """构造线程级委派运行时；不签发 Agent、不产生任何事件。"""
+    """构造线程级委派运行时；不签发 Agent、不产生任何事件。
+
+    ``build_worker`` 与 ``child_workspace`` 只为装配层的调用点保留，都不转发：
+    子回合的 worker 工厂由 ``attach(assembled)`` 按只读工具面从装配结果上派生
+    （没 attach 时子回合以 ``delegation:worker_not_attached`` 失败闭合）；v1
+    的子回合是只读调研，与父回合读同一棵树，不准备子工作区。
+    """
 
     if control is None:
         raise TypeError("control must be AgentControlPlane")
+    del build_worker, child_workspace
     return ThreadDelegationRuntime(
         control,
         runtime,
@@ -129,8 +141,6 @@ def build_delegation(
         provider=provider,
         model=model,
         max_in_flight=max_in_flight,
-        build_worker=build_worker,
-        child_workspace=child_workspace,
     )
 
 
