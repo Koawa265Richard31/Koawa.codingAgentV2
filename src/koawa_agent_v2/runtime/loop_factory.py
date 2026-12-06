@@ -28,6 +28,10 @@ class AgentLoopFactory:
     trace_sink: object | None
     correlation_id: object | None
     result_projection_publisher: object | None = None
+    #: 工具面白名单：None = 整个已注册目录；否则每个 Loop 只看得见、只执行
+    #: 名单内的工具（名字必须非空字符串，名单外的已注册工具不进入模型请求）。
+    #: 被委派的子回合用它收窄工具面；执行器与策略引擎保持装配时的那一份。
+    tool_allowlist: tuple[str, ...] | None = None
 
     def build(self, *, task_mode: bool = True, claim_gate: bool = False) -> AgentLoop:
         """构造一个独立 Loop。
@@ -62,6 +66,7 @@ class AgentLoopFactory:
             trace_sink=self.trace_sink,
             correlation_id=self.correlation_id,
             result_projection_publisher=self.result_projection_publisher,
+            tool_allowlist=self.tool_allowlist,
         )
 
 

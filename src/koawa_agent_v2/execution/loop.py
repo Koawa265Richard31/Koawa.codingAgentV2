@@ -245,6 +245,7 @@ class AgentLoop:
         compaction_sink: object | None = None,
         ancestor_turn_ids: tuple[UUID, ...] = (),
         result_projection_publisher=None,
+        tool_allowlist: Iterable[str] | None = None,
     ) -> None:
         if not hasattr(client, "stream"):
             raise TypeError("client must implement ModelClient")
@@ -287,8 +288,19 @@ class AgentLoop:
             raise TypeError("tool executor definitions contain an invalid item")
         if len({item.name for item in definitions}) != len(definitions):
             raise ValueError("tool executor definitions contain duplicate names")
-        self._tool_definitions = definitions
-        self._available_tools = frozenset(item.name for item in definitions)
+        # 工具面白名单（#36 子回合契约）：None = 不限制；否则本 Loop 只看得见、
+        # 也只执行名单内的工具。名单外的名字即使执行器注册了也不进入模型请求，
+        # 模型硬点名时在第一个副作用之前整批拒绝（含恢复重放）。
+        if tool_allowlist is None:
+            self._tool_allowlist: frozenset[str] | None = None
+        else:
+            if isinstance(tool_allowlist, str) or not all(
+                isinstance(name, str) and name for name in tool_allowlist
+            ):
+                raise TypeError("tool_allowlist must be an iterable of tool names")
+            self._tool_allowlist = frozenset(tool_allowlist)
+        self._tool_definitions = self._visible_definitions(definitions)
+        self._available_tools = frozenset(item.name for item in self._tool_definitions)
         # I6 §8.8: the snapshot consumed by the most recent model round.
         self._last_snapshot = None
         self._limits = limits or AgentLoopLimits()
@@ -507,6 +519,16 @@ class AgentLoop:
         # Epoch cap reached while still over budget -> fail closed.
         if self._request_estimate(context) + reserve > hard:
             raise AgentLoopError("context_capacity_exhausted")
+
+    def _visible_definitions(self, definitions):
+        """Apply this Loop's tool allowlist to a catalog; ``None`` keeps all."""
+
+        if self._tool_allowlist is None:
+            return definitions
+        return tuple(
+            item for item in definitions
+            if item.name in self._tool_allowlist
+        )
 
     def _tool_count_known(self) -> int:
         sink = self._compaction_sink
@@ -793,7 +815,7 @@ class AgentLoop:
             # every tool call produced by this response.
             snapshot = self._take_snapshot()
             self._last_snapshot = snapshot
-            round_definitions = (
+            round_definitions = self._visible_definitions(
                 self._tool_definitions
                 if snapshot is None
                 else snapshot.definitions
