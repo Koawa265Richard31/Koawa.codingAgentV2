@@ -597,6 +597,28 @@ class RealDelegationPathTest(_AssembledFixture):
         }
         return [record for record in map(control.graph.load, sorted(ids)) if record]
 
+    def test_the_tool_trace_names_the_child_turn_tools_too(self) -> None:
+        # 交互层只收到父回合的模型事件,它的 calls 表里没有子回合的调用。工具
+        # 轨迹此前把这些执行打成 "✓ ?";名字要从账本的持久事实取。
+        import contextlib
+        import io
+
+        from koawa_agent_v2.runtime.cli import _print_tool_trace
+
+        app = self._app(_DelegatingModel())
+        app.run("delegate the reading")
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            # 只有父回合自己那次派单调用是交互层认识的。
+            _print_tool_trace(
+                app, 0, {"call-dispatch_child_task": "dispatch_child_task"},
+            )
+        lines = [line for line in buffer.getvalue().splitlines() if "✓" in line]
+
+        self.assertEqual(["  ✓ read_file", "  ✓ dispatch_child_task"], lines)
+        self.assertNotIn("?", buffer.getvalue())
+
 
 class WiringSourceGuardTest(unittest.TestCase):
     """源码守卫：wiring 必须在生产调用点，防止再次出现「测试有、生产没有」。"""

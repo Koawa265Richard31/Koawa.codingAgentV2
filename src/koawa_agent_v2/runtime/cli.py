@@ -1090,6 +1090,7 @@ def _print_tool_trace(app, after_position: int, calls: dict[str, str]) -> None:
     """
     store = app.assembled.store
     exec_to_call: dict[str, str] = {}
+    exec_to_name: dict[str, str] = {}
     lines: list[str] = []
     cursor = after_position
     try:
@@ -1101,17 +1102,25 @@ def _print_tool_trace(app, after_position: int, calls: dict[str, str]) -> None:
                 try:
                     payload = event.payload
                     if event.event_type == "tool.execution-prepared.v1":
-                        exec_to_call[payload.get("execution_id")] = payload.get(
-                            "call_id"
-                        )
+                        execution_id = payload.get("execution_id")
+                        exec_to_call[execution_id] = payload.get("call_id")
+                        # 子回合的工具调用不在父回合的 calls 里(子回合的模型事件
+                        # 不接到交互层),名字从账本的持久事实取,不打成 "?"。
+                        exec_to_name[execution_id] = payload.get("tool_name")
                     elif event.event_type == "tool.execution-succeeded.v1":
-                        name = calls.get(
-                            exec_to_call.get(payload.get("execution_id")), "?"
+                        execution_id = payload.get("execution_id")
+                        name = (
+                            calls.get(exec_to_call.get(execution_id))
+                            or exec_to_name.get(execution_id)
+                            or "?"
                         )
                         lines.append(f"  ✓ {name}")
                     elif event.event_type == "tool.execution-failed.v1":
-                        name = calls.get(
-                            exec_to_call.get(payload.get("execution_id")), "?"
+                        execution_id = payload.get("execution_id")
+                        name = (
+                            calls.get(exec_to_call.get(execution_id))
+                            or exec_to_name.get(execution_id)
+                            or "?"
                         )
                         code = _tool_error_code(
                             payload.get("result", {}).get("content")
