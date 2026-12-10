@@ -61,6 +61,33 @@ def model_instructions(
     return (system, mode_instruction)
 
 
+def test_profiles_instruction(config) -> InstructionMessage | None:
+    """Name the registered test profiles so the model never has to guess one.
+
+    ``run_test_profile`` only accepts administrator-configured ids, and
+    neither the system prompt nor the tool description enumerates them.  A
+    real model was observed guessing ids ("default", "test", "all", ...) until
+    one happened to exist.  The list is a runtime-owned fact, not repository
+    or user data, so it rides as a developer instruction.  ``None`` when the
+    configuration registers no test profile (read_only).
+    """
+
+    profiles = tuple(getattr(config, "test_profiles", ()) or ())
+    if not profiles:
+        return None
+    names = ", ".join(f'"{profile.profile_id}"' for profile in profiles)
+    text = (
+        "Runtime configuration: the registered test profiles are "
+        f"{names}. These are the only valid run_test_profile profile_id values."
+    )
+    required = tuple(getattr(config, "required_test_profiles", None) or ())
+    if required:
+        text += " finalize_task requires: " + ", ".join(
+            f'"{name}"' for name in required
+        ) + "."
+    return InstructionMessage(InstructionRole.DEVELOPER, text)
+
+
 def delivery_instruction(delivery: Mapping[str, object]) -> InstructionMessage:
     """Render a previously projected, patch-bound delivery receipt."""
     return InstructionMessage(

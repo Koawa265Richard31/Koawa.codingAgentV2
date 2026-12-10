@@ -25,6 +25,7 @@ from .app_base import (
 )
 from .assembly import RuntimeAssemblyError
 from .config import RuntimeConfigError
+from .modes.model_context import test_profiles_instruction
 from .session import SessionHistory, SessionHistoryError
 from .truth import RuntimeTruthVerifier
 
@@ -55,7 +56,7 @@ class TurnCommands:
                 # Mode-specific workspace facts are captured once before the
                 # first model round, including any settled delivery approval.
                 worker = execution.build_worker(
-                    facade.context(),
+                    (*self._standing_context(), *facade.context()),
                     task_mode=True,
                     claim_gate=True,
                 )
@@ -106,6 +107,7 @@ class TurnCommands:
             )
             facade = getattr(execution, "mode_facade", None)
             initial_context = (
+                *self._standing_context(),
                 *base_context,
                 *(() if facade is None else facade.context()),
             )
@@ -261,13 +263,16 @@ class TurnCommands:
         event_sink: EventSink | None,
     ) -> TurnWorkerResult:
         execution = self._ensure_execution_plane()
+        standing = self._standing_context()
         worker = (
             # Audit F16: chat/resume turns must keep the D22 anti-hallucination
             # claim gate the first chat turn already has (chat passes
             # claim_gate=True); the resume path used the default False.
-            execution.build_worker((), task_mode=False, claim_gate=True)
+            execution.build_worker(standing, task_mode=False, claim_gate=True)
             if turn_id in self._chat_turn_ids
-            else execution.worker
+            # A task turn gets the same factory and gates as the assembled
+            # ``execution.worker`` plus the standing runtime facts.
+            else execution.build_worker(standing, task_mode=True)
         )
         result = worker.execute(
             turn_id,
@@ -277,6 +282,18 @@ class TurnCommands:
         self._record_turn_conclusion(result.turn)
         self._publish_result_projections(result.turn)
         return result
+
+    def _standing_context(self) -> tuple:
+        """Runtime-owned facts the model needs before its first tool call.
+
+        Today that is the list of registered test profiles: without it a model
+        can only guess ``run_test_profile`` ids.  It is a developer instruction
+        at the front of the context (stable prefix across chat turns); a
+        resumed turn replays its recorded context instead.
+        """
+
+        instruction = test_profiles_instruction(self.config)
+        return () if instruction is None else (instruction,)
 
     def _finalize_write_delivery(
         self, payload: dict, turn_id: UUID,
