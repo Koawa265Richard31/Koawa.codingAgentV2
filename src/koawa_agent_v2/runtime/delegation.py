@@ -41,6 +41,7 @@ from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
 from ..control.models import TurnStatus
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
+from ..execution.worker import TurnWorker
 from ..model.protocol import (
     InstructionMessage,
     InstructionRole,
@@ -48,6 +49,7 @@ from ..model.protocol import (
     UserMessage,
 )
 from ..model.stream import assemble_model_stream
+from .loop_factory import build_agent_loop
 
 _DELEGATE_SYSTEM = (
     "你是被父 Agent 委派的子 Agent,负责一项只读调研:阅读代码、回答问题、"
@@ -93,8 +95,39 @@ def _focus_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, .
     )
 
 
+def _child_worker(assembled, *, initial_context, factory, system_prompt):
+    """在装配好的运行时上构造一个子回合 worker。
+
+    构造参数与 ``AssembledRuntime.build_worker`` 保持一致(同一个 runtime、
+    模型标识、输出上限、检查点库、owner 与租约),只有两处不同:Loop 来自传入
+    的工厂(工具面按白名单收窄),系统指令换成委派说明。
+
+    子回合不带父回合那条档位"写目标"说明:它描述的是父回合的写入目标,对只读
+    调研是噪声,对在隔离副本里改代码的子回合是错的。本模块因此不读也不改
+    配置上的档位字段——档位词汇只属于 config / assembly / modes 门面;改
+    配置去掉那条说明还会重跑配置校验,read_only 且没登记测试 profile 的
+    配置会在派子回合时被拒。
+
+    会话面回合:没有任务完成门,也不启用 claim gate(调研结论里出现"修改了"
+    多半是在描述代码的改动,不是在声称自己改了文件)。
+    """
+
+    return TurnWorker(
+        assembled.runtime,
+        build_agent_loop(factory, task_mode=False, claim_gate=False),
+        provider=assembled.config.provider.provider,
+        model=assembled.config.provider.model,
+        instructions=(InstructionMessage(InstructionRole.SYSTEM, system_prompt),),
+        initial_context=tuple(initial_context),
+        max_output_tokens=assembled.config.provider.max_output_tokens,
+        checkpoint_store=assembled.checkpoint_store,
+        owner_id=assembled.config.owner_id,
+        lease_seconds=assembled.config.lease_seconds,
+    )
+
+
 def _scoped_builder(assembled):
-    """在装配好的运行时上派生子回合的 worker 工厂:只读工具面 + 委派说明。
+    """在装配好的运行时上派生只读调研子回合的 worker 工厂。
 
     子回合与父回合共用同一个模型客户端、账本执行器和检查点库(同一次装配的
     那几份);只有两处不同——系统指令换成委派说明,工具面按白名单收窄。收窄
@@ -106,21 +139,14 @@ def _scoped_builder(assembled):
         factory = assembled.loop_factory
         if factory is None:
             raise AgentError("delegation_worker_not_attached")
-        scoped = replace(
+        return _child_worker(
             assembled,
-            config=replace(
-                assembled.config,
-                system_prompt=_DELEGATE_SYSTEM,
-                # 只读调研不涉及写目标与交付,不带档位的"写目标"说明。
-                workspace_mode=None,
-            ),
-            loop_factory=replace(
+            initial_context=initial_context,
+            factory=replace(
                 factory, tool_allowlist=tuple(sorted(allowed_tools)),
             ),
+            system_prompt=_DELEGATE_SYSTEM,
         )
-        # 会话面回合:没有任务完成门,也不启用 claim gate(调研结论里出现
-        # "修改了"多半是在描述代码的改动,不是在声称自己改了文件)。
-        return scoped.build_worker(initial_context, task_mode=False, claim_gate=False)
 
     return build
 

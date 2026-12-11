@@ -65,6 +65,8 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
 )
 from koawa_agent_v2.runtime.delegation import (
+    _DELEGATE_SYSTEM,
+    _scoped_builder,
     DELEGABLE_TOOLS,
     MAX_TASK_CHARS,
     DelegationArguments,
@@ -618,6 +620,64 @@ class RealDelegationPathTest(_AssembledFixture):
 
         self.assertEqual(["  ✓ read_file", "  ✓ dispatch_child_task"], lines)
         self.assertNotIn("?", buffer.getvalue())
+
+
+class ChildWorkerConstructionTest(_AssembledFixture):
+    """子回合 worker 与父回合 worker 用同一套装配,只有系统指令与工具面不同。
+
+    子回合的 worker 由委派模块直接构造(不经 ``build_worker``),所以这里把
+    两边的构造结果逐项对齐:装配层以后给 worker 加参数而委派这边没跟上,
+    这组断言会先红。
+    """
+
+    _SHARED = (
+        "_runtime",
+        "_provider",
+        "_model",
+        "_max_output_tokens",
+        "_checkpoint_store",
+        "_owner_id",
+        "_lease_seconds",
+    )
+
+    def _child(self):
+        return _scoped_builder(self.assembled)(
+            allowed_tools=DELEGABLE_TOOLS, initial_context=(),
+        )
+
+    def test_the_child_worker_shares_the_assembly_with_the_parent_worker(self) -> None:
+        parent = self.assembled.build_worker((), task_mode=False, claim_gate=False)
+        child = self._child()
+
+        for name in self._SHARED:
+            with self.subTest(attribute=name):
+                self.assertEqual(getattr(parent, name), getattr(child, name))
+        # 每 Turn 一份独立 Loop(同一次装配不共用可变状态)。
+        self.assertIsNot(child._loop, parent._loop)
+        # 会话面回合:没有任务完成门,也不启用 claim gate。
+        self.assertIsNone(child._loop._completion_gate)
+        self.assertFalse(child._loop._claim_gate)
+
+    def test_the_child_instructions_are_the_delegate_prompt_and_nothing_else(self) -> None:
+        # 父回合那条档位"写目标"说明描述的是父回合的写入目标,不进子回合。
+        child = self._child()
+
+        self.assertEqual(
+            (InstructionMessage(InstructionRole.SYSTEM, _DELEGATE_SYSTEM),),
+            child._instructions,
+        )
+        self.assertEqual((), child._initial_context)
+
+    def test_the_child_loop_sees_only_the_delegable_tools(self) -> None:
+        parent = self.assembled.build_worker((), task_mode=False, claim_gate=False)
+        child = self._child()
+
+        self.assertEqual(
+            DELEGABLE_TOOLS & parent._loop._available_tools,
+            child._loop._available_tools,
+        )
+        self.assertIn("apply_patch", parent._loop._available_tools)
+        self.assertNotIn("apply_patch", child._loop._available_tools)
 
 
 class WiringSourceGuardTest(unittest.TestCase):
