@@ -208,6 +208,17 @@ Workspace and collaboration rules: [AGENTS.md](AGENTS.md) — typed events only,
 JSON persistence only, slice-scoped commits, evidence discipline (skipped
 tests are not passes; audit conclusions are graded 实测确认 / 代码推断 / 待验证).
 
+## License
+
+KoawaAgent V2 is free software under the **GNU Affero General Public License,
+version 3 or any later version** (SPDX: `AGPL-3.0-or-later`). The full text is
+in [LICENSE](LICENSE); that text governs. In short: you may use, study, share,
+and modify it; if you distribute it, or run a **modified** version as a service
+people interact with over a network, you must offer the corresponding source
+code under the same license. It comes with no warranty (sections 15–16).
+
+Copyright © 2026 KoawaAgent contributors.
+
 ---
 
 ## 简体中文
@@ -227,3 +238,11 @@ KoawaAgent V2 是一个可审计、事件溯源的本地编码代理运行时。
   status 与 [自审表](docs/open-active/hardening-memory-retrieval-2026-09-19/implementation/r1r5-self-audit.md)）。
 
 协作与提交纪律见 [AGENTS.md](AGENTS.md)。
+
+## 许可证
+
+KoawaAgent V2 以 **GNU Affero 通用公共许可证第 3 版（或任何更新版本）**发布
+（SPDX：`AGPL-3.0-or-later`），完整条款见 [LICENSE](LICENSE)，以该文本为准。
+简述：可以依条款使用、学习、共享和修改；再分发时，或者把**修改后**的版本
+作为服务供他人通过网络使用时，必须以同一协议提供对应的源代码。本软件不
+提供任何担保（第 15–16 节）。
