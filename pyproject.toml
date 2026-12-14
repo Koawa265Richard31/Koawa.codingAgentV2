@@ -1,11 +1,14 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "koawa-agent-v2"
 version = "0.1.0"
 description = "A production-oriented local coding-agent runtime built as executable learning slices."
+# PEP 639: SPDX 表达式 + 许可文件;AGPL-3.0-or-later 的完整条款见 LICENSE。
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
 
