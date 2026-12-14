@@ -306,6 +306,55 @@ class WorkspaceModeConfigTest(unittest.TestCase):
         self.assertEqual([], offenders)
 
 
+class ToolSurfaceRootTest(unittest.TestCase):
+    """父回合工具面读写的目录随档位不同;这个判断只住在门面里。
+
+    各档位按装配结果的形状回答:哪个档位对象在,就用它的目录。这里用替身
+    对象逐个形状验;默认档的真实装配由编码子回合的真实路径测试覆盖。
+    """
+
+    def test_each_mode_answers_with_its_own_directory(self) -> None:
+        from types import SimpleNamespace
+
+        from koawa_agent_v2.runtime.modes.facade import tool_surface_root
+
+        config = SimpleNamespace(repo=Path("repo"))
+        # 默认档与 user_trust:配置里的仓库。
+        self.assertEqual(Path("repo"), tool_surface_root(SimpleNamespace(config=config)))
+        # workspace_write:候选 worktree。
+        self.assertEqual(
+            Path("candidate"),
+            tool_surface_root(
+                SimpleNamespace(config=config, workspace_write_candidate=Path("candidate")),
+            ),
+        )
+        # sandbox_write:私有副本(经档位对象的工具绑定拿,不看宿主仓库)。
+        sandbox = SimpleNamespace(
+            tool_binding=lambda: SimpleNamespace(workspace_root=Path("private")),
+        )
+        self.assertEqual(
+            Path("private"),
+            tool_surface_root(SimpleNamespace(config=config, sandbox_write_mode=sandbox)),
+        )
+        # read_only:没有写工具面。
+        self.assertIsNone(
+            tool_surface_root(SimpleNamespace(config=config, read_only_mode=object())),
+        )
+
+    def test_the_delegation_layer_never_touches_mode_objects_itself(self) -> None:
+        # 委派层要父级工具面的目录时只能问门面;直接去读档位对象是被约束 b
+        # 禁止的(上面的 AST 扫描对 delegation.py 同样生效)。这里再钉一次
+        # 调用方向,免得以后有人把分支抄回委派层。
+        source_root = Path(__file__).resolve().parents[1] / "src" / "koawa_agent_v2"
+        delegation = (source_root / "runtime" / "delegation.py").read_text(encoding="utf-8")
+        self.assertIn("tool_surface_root", delegation)
+        for name in (
+            "sandbox_write_mode", "workspace_write_candidate", "read_only_mode",
+            "user_trust_mode", "sandbox_private_root",
+        ):
+            self.assertNotIn(name, delegation)
+
+
 # 同一组边界字符串：配置面（runtime.config）与授权规则层
 # （workspace.task_grant_rules）必须给出相同的接受/拒绝结论。两侧共用同一份
 # 正则来源，本测试只比较结论，不断言对象身份。

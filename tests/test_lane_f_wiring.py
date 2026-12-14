@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -30,9 +31,11 @@ from koawa_agent_v2.agents.graph import AgentError, AgentState
 from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
 from koawa_agent_v2.agents.scheduler import ChildTurnOutcome, child_turn_id
 from koawa_agent_v2.agents.turn_recovery import ChildTurnRecovery
+from koawa_agent_v2.authorization.policy import Decision
 from koawa_agent_v2.control.models import TurnStatus
 from koawa_agent_v2.control.runtime import ThreadRuntime
 from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from koawa_agent_v2.editing.protocol import parse_patch_document
 from koawa_agent_v2.execution.loop import ToolExecutionContext
 from koawa_agent_v2.model.protocol import (
     AssistantTextItem,
@@ -64,9 +67,12 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
+from koawa_agent_v2.runtime.child_workspace import ChildPatch
 from koawa_agent_v2.runtime.delegation import (
     _DELEGATE_SYSTEM,
     _scoped_builder,
+    ALL_DELEGABLE_TOOLS,
+    CODING_TOOLS,
     DELEGABLE_TOOLS,
     MAX_TASK_CHARS,
     DelegationArguments,
@@ -78,6 +84,7 @@ from koawa_agent_v2.runtime.delegation_wiring import (
     DelegationHolder,
     delegation_registrar,
 )
+from koawa_agent_v2.runtime.modes.facade import tool_surface_root
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -447,6 +454,136 @@ class _ParentWritingModel:
         )
 
 
+_CODING_SYSTEM_PREFIX = "你是被父 Agent 委派的子 Agent,负责完成一项编码任务"
+_CHILD_CODING_SUMMARY = "changed VALUE to 2 in src.py; tests were not run."
+_CHILD_CODING_TASK = "change VALUE to 2 in src.py"
+
+
+def _update_patch(base_sha256: str) -> str:
+    """子回合交回的那种补丁:把 src.py 的 VALUE 改成 2。"""
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "changes": [
+                {
+                    "operation": "update", "path": "src.py",
+                    "base_sha256": base_sha256,
+                    "hunks": [
+                        {"old_start": 1, "old_lines": ["VALUE = 1"], "new_lines": ["VALUE = 2"]},
+                    ],
+                }
+            ],
+        }
+    )
+
+
+_OUT_OF_SCOPE_PATCH = json.dumps(
+    {
+        "schema_version": 1,
+        "changes": [
+            {
+                "operation": "add", "path": "elsewhere.txt",
+                "content": "nope\n", "newline": "lf", "utf8_bom": False,
+            }
+        ],
+    }
+)
+
+
+class _CodingModel:
+    """父回合派一个编码子回合(``mode="patch"``);拿到结果后 ``apply`` 决定
+    它是否用自己的 apply_patch 落盘。子回合按 ``child_first`` 走:
+
+    - ``read``:读 src.py → 用 apply_patch 改它 → 交说明。
+    - ``test``:一上来就点名 run_test_profile(不在它的工具面里)。
+    - ``out_of_scope``:先试着往范围外加文件,被拒后照常读、改、交说明。
+    - ``only_out_of_scope``:只试着往范围外加文件,被拒后直接交说明。
+    """
+
+    _STEPS = {
+        "read": ("read", "patch"),
+        "test": ("test",),
+        "out_of_scope": ("out_of_scope", "read", "patch"),
+        "only_out_of_scope": ("out_of_scope",),
+    }
+
+    def __init__(self, *, apply: bool = False, child_first: str = "read") -> None:
+        self.requests: list[tuple[str, ModelRequest]] = []
+        self.labels: list[str] = []
+        self.apply = apply
+        self.child_first = child_first
+        self.parent_patch_arguments: list[str] = []
+
+    def stream(self, request: ModelRequest):
+        label = "child" if _is_child_request(request) else "parent"
+        number = 1 + sum(item.startswith(label) for item in self.labels)
+        self.labels.append(f"{label}#{number}")
+        self.requests.append((label, request))
+        results = _tool_results(request)
+        if label == "child":
+            steps = self._STEPS[self.child_first]
+            if number > len(steps):
+                return _text_stream(request, _CHILD_CODING_SUMMARY)
+            step = steps[number - 1]
+            if step == "test":
+                return _tool_call_stream(
+                    request, "run_test_profile", json.dumps({"profile_id": "unit"}),
+                )
+            if step == "out_of_scope":
+                return _tool_call_stream(
+                    request, "apply_patch",
+                    json.dumps({"patch_json": _OUT_OF_SCOPE_PATCH}),
+                )
+            if step == "read":
+                return _tool_call_stream(request, "read_file", _READ_FILE_CALL)
+            read = next(
+                item for item in reversed(results)
+                if item.call_ref.call_id == "call-read_file"
+            )
+            return _tool_call_stream(
+                request, "apply_patch",
+                json.dumps({"patch_json": _update_patch(json.loads(read.content)["sha256"])}),
+            )
+        if not results:
+            return _tool_call_stream(
+                request, "dispatch_child_task",
+                json.dumps({"task": _CHILD_CODING_TASK, "paths": ["src.py"], "mode": "patch"}),
+            )
+        if self.apply and results[-1].call_ref.call_id == "call-dispatch_child_task":
+            patch_json = json.loads(results[-1].content)["patch_json"]
+            self.parent_patch_arguments.append(patch_json)
+            return _tool_call_stream(
+                request, "apply_patch", json.dumps({"patch_json": patch_json}),
+            )
+        return _text_stream(request, "done")
+
+
+def _requests(model, label: str) -> list[ModelRequest]:
+    """脚本模型收到的某一侧(``parent`` / ``child``)的请求,按先后顺序。"""
+
+    return [item for name, item in model.requests if name == label]
+
+
+def _porcelain(repo: Path) -> str:
+    executable = shutil.which("git")
+    if executable is None:
+        raise unittest.SkipTest("git is not installed")
+    return subprocess.run(
+        [executable, "-C", str(repo), "status", "--porcelain"],
+        check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    ).stdout
+
+
+def _agent_records(app: AppRuntime) -> list:
+    control = app.assembled.agent_control
+    ids = {
+        event.stream_id.aggregate_id
+        for event in app.assembled.store.read_all(after_position=0, limit=10_000)
+        if event.stream_id.category == "agent"
+    }
+    return [record for record in map(control.graph.load, sorted(ids)) if record]
+
+
 class RealDelegationPathTest(_AssembledFixture):
     """真实路径：模型的工具调用经生产 Loop 与账本到达 dispatch_child_task，
     子回合由真实 TurnWorker 执行，结果回到父回合的下一轮。"""
@@ -622,6 +759,189 @@ class RealDelegationPathTest(_AssembledFixture):
         self.assertNotIn("?", buffer.getvalue())
 
 
+class CodingDelegationPathTest(_AssembledFixture):
+    """真实路径上的编码子回合:在隔离副本里改 → 导成补丁交回 → 父级自己落盘。
+
+    模型的工具调用经生产 Loop 与账本到达 dispatch_child_task;子回合由真实
+    TurnWorker 执行,它的 apply_patch 走自己的注册表与策略链,写在副本上。
+    """
+
+    def _app(self, model, config: RuntimeConfig | None = None) -> AppRuntime:
+        app = AppRuntime(config or self.config, model_client=model)
+        self.addCleanup(app.close)
+        return app
+
+    def _child_copies(self) -> set[str]:
+        return {
+            path.name
+            for path in Path(tempfile.gettempdir()).glob("koawa-child-*")
+        }
+
+    def _dispatch_payload(self, model: _CodingModel) -> dict:
+        results = _tool_results(_requests(model, "parent")[1])
+        return json.loads(results[0].content)
+
+    def test_a_coding_child_hands_back_a_patch_and_leaves_the_real_directory_alone(self) -> None:
+        model = _CodingModel()
+        app = self._app(model)
+        copies_before = self._child_copies()
+
+        app.run("delegate the fix")
+
+        # 父回合两轮(派单、收尾);子回合三轮(读、改、交说明)。
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "child#3", "parent#2"],
+            model.labels,
+        )
+        child_first = _requests(model, "child")[0]
+
+        # 工具面 = 读三个 + apply_patch:没有测试、派单、收尾,也没有 git 类工具。
+        self.assertEqual(sorted(CODING_TOOLS), _tool_names(child_first))
+        instructions = [
+            item for item in child_first.input_items
+            if isinstance(item, InstructionMessage)
+        ]
+        self.assertEqual(
+            [InstructionRole.SYSTEM, InstructionRole.DEVELOPER],
+            [item.role for item in instructions],
+        )
+        self.assertTrue(instructions[0].content.startswith(_CODING_SYSTEM_PREFIX))
+        self.assertIn("允许改动的范围", instructions[1].content)
+        self.assertIn("src.py", instructions[1].content)
+        # 任务正文只出现一次。
+        self.assertEqual(
+            [_CHILD_CODING_TASK],
+            [item.content for item in child_first.input_items if isinstance(item, UserMessage)],
+        )
+
+        payload = self._dispatch_payload(model)
+        self.assertEqual(
+            ("completed", _CHILD_CODING_SUMMARY),
+            (payload["child_state"], payload["result"]),
+        )
+        self.assertEqual(["src.py"], payload["changed_files"])
+        self.assertNotIn("error_code", payload)
+        self.assertIn("真实目录现在还没有任何变化", payload["note"])
+        patch = parse_patch_document(payload["patch_json"])
+        self.assertEqual(patch.document_sha256, payload["patch_sha256"])
+        self.assertEqual("src.py", patch.changes[0].path)
+        self.assertTrue(payload["preview"]["ok"])
+
+        # 父级没有落盘:真实目录一个字节都没动,也没有多出文件。
+        self.assertEqual("VALUE = 1\n", (self.repo / "src.py").read_text(encoding="utf-8"))
+        self.assertEqual("", _porcelain(self.repo))
+        # 隔离副本和试放样本都已清掉,临时目录里没有留下东西。
+        self.assertEqual(copies_before, self._child_copies())
+        # 默认档:父级工具面的目录就是配置里的仓库(真实装配,不是替身)。
+        self.assertEqual(self.repo.resolve(), tool_surface_root(app.assembled))
+        # 没声明 tools = 整个编码面,作为持久权限事实落在子 Agent 记录上。
+        child = app.assembled.agent_control.graph.load(
+            UUID(payload["child_agent_id"]),
+        )
+        self.assertEqual(tuple(sorted(CODING_TOOLS)), child.tool_scope)
+        self.assertEqual(("src.py",), child.change_scope)
+        self.assertEqual(AgentState.COMPLETED, child.state)
+
+    def test_the_parent_lands_the_childs_patch_through_its_own_apply_patch(self) -> None:
+        model = _CodingModel(apply=True)
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "child#3", "parent#2", "parent#3"],
+            model.labels,
+        )
+        handed_over = self._dispatch_payload(model)
+        # 父级原样传给自己的 apply_patch 的,就是交回的那份补丁。
+        self.assertEqual([handed_over["patch_json"]], model.parent_patch_arguments)
+        # 第三轮的请求里带着两个结果(派单的、落盘的),要的是落盘那个。
+        applied = json.loads(next(
+            item for item in _tool_results(_requests(model, "parent")[2])
+            if item.call_ref.call_id == "call-apply_patch"
+        ).content)
+        self.assertTrue(applied["ok"], applied)
+        # 父级落盘回执里的补丁摘要 = 交回时的摘要:同一份补丁,没有走样。
+        self.assertEqual(handed_over["patch_sha256"], applied["patch_sha256"])
+        self.assertEqual(
+            "VALUE = 2\n", (self.repo / "src.py").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(" M src.py\n", _porcelain(self.repo))
+
+    def test_a_coding_child_cannot_run_tests_or_dispatch(self) -> None:
+        model = _CodingModel(child_first="test")
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        # 子回合点名 run_test_profile:第一轮就被拒,没有第二轮。
+        self.assertEqual(["parent#1", "child#1", "parent#2"], model.labels)
+        payload = self._dispatch_payload(model)
+        self.assertEqual(
+            ("failed", "d2_unknown_tool_requested"),
+            (payload["child_state"], payload["error_code"]),
+        )
+        self.assertNotIn("patch_json", payload)
+        self.assertEqual("", _porcelain(self.repo))
+
+    def test_an_out_of_scope_write_is_refused_in_the_copy_on_the_spot(self) -> None:
+        model = _CodingModel(child_first="out_of_scope")
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        child_requests = _requests(model, "child")
+        self.assertEqual(4, len(child_requests))
+        refused = _tool_results(child_requests[1])[0]
+        self.assertTrue(refused.is_error)
+        self.assertIn("delegation_patch_outside_scope", refused.content)
+        # 越界的那次没有留下痕迹:交回的补丁里只有范围内的文件。
+        payload = self._dispatch_payload(model)
+        self.assertEqual(
+            ("completed", ["src.py"]),
+            (payload["child_state"], payload["changed_files"]),
+        )
+        self.assertEqual("", _porcelain(self.repo))
+
+    def test_a_child_that_changed_nothing_in_scope_hands_back_no_patch(self) -> None:
+        model = _CodingModel(child_first="only_out_of_scope")
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        payload = self._dispatch_payload(model)
+        self.assertEqual(
+            ("completed", []), (payload["child_state"], payload["changed_files"]),
+        )
+        self.assertNotIn("patch_json", payload)
+        self.assertIn("没有改动任何文件", payload["note"])
+        self.assertEqual("", _porcelain(self.repo))
+
+    def test_patch_mode_is_refused_when_the_parent_cannot_write(self) -> None:
+        # 父级自己的 apply_patch 被策略拒绝:编码子回合的补丁没有去处。
+        config = replace(
+            self.config,
+            policy=replace(self.config.policy, patch_decision=Decision.DENY),
+        )
+        model = _CodingModel()
+        app = self._app(model, config)
+
+        app.run("delegate the fix")
+
+        self.assertEqual(["parent#1", "parent#2"], model.labels)
+        refused = _tool_results(_requests(model, "parent")[1])[0]
+        self.assertTrue(refused.is_error)
+        self.assertEqual(
+            {"error": {"code": "delegation_coding_unavailable"}},
+            json.loads(refused.content),
+        )
+        # 被拒的派单零写入:没有签发任何子 Agent,仓库没动。
+        self.assertEqual(
+            [], [r for r in _agent_records(app) if r.principal_id.startswith("delegate-")],
+        )
+        self.assertEqual("", _porcelain(self.repo))
+
+
 class ChildWorkerConstructionTest(_AssembledFixture):
     """子回合 worker 与父回合 worker 用同一套装配,只有系统指令与工具面不同。
 
@@ -784,6 +1104,28 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
         delegation.run_delegation.assert_called_once_with(
             turn_id=mock.ANY, task="inspect src.py",
             paths=("src/",), tools=("read_file",), scopes=("workspace.read",),
+            mode="research",
+        )
+
+    def test_the_dispatch_tool_hands_the_patch_mode_to_the_runtime(self) -> None:
+        delegation = SimpleNamespace(
+            run_delegation=mock.Mock(
+                return_value={
+                    "child_agent_id": str(uuid4()), "child_state": "completed",
+                    "result": "", "error_code": None, "patch": None,
+                }
+            )
+        )
+
+        result = DelegationTool(delegation)(
+            DelegationArguments(task="fix it", mode="patch"),
+            context=SimpleNamespace(turn_id=uuid4()),
+        )
+
+        self.assertFalse(result.is_error)
+        delegation.run_delegation.assert_called_once_with(
+            turn_id=mock.ANY, task="fix it", paths=(), tools=(), scopes=(),
+            mode="patch",
         )
 
     def test_a_failed_child_turn_keeps_its_failure_reason(self) -> None:
@@ -834,20 +1176,139 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
             (outcome.status, outcome.error_code),
         )
 
+    def test_a_coding_child_without_a_runner_is_unavailable(self) -> None:
+        executor = TurnWorkerChildExecutor(
+            _TurnRuntimeStub(),
+            child_record=lambda agent_id: _child_record(tool_scope=("apply_patch",)),
+            build_worker=lambda **options: self.fail("no worker may be built"),
+        )
+
+        with self.assertRaises(AgentError) as raised:
+            executor.execute(_child_request())
+
+        self.assertEqual("delegation_coding_unavailable", raised.exception.code)
+
+    def test_a_coding_child_turn_is_never_resumed(self) -> None:
+        # 隔离副本只活一次:等过审批或进程重启之后的续跑,副本已经不在了。
+        for resumed in ({"attempt": 1}, {"last_resume_response": "paused"}):
+            with self.subTest(resumed=resumed):
+                opened: list[dict] = []
+
+                class _ResumedRuntime:
+                    def get_turn(self, turn_id):
+                        return SimpleNamespace(
+                            version=3, current_run_id=uuid4(),
+                            status=TurnStatus.QUEUED,
+                            **{"attempt": 0, "last_resume_response": None, **resumed},
+                        )
+
+                executor = TurnWorkerChildExecutor(
+                    _ResumedRuntime(),
+                    child_record=lambda agent_id: _child_record(tool_scope=("apply_patch",)),
+                )
+                executor.set_builder(
+                    lambda **options: self.fail("no worker may be built"),
+                    coding=SimpleNamespace(open=lambda **options: opened.append(options)),
+                )
+
+                with self.assertRaises(AgentError) as raised:
+                    executor.execute(_child_request())
+
+                self.assertEqual(
+                    "delegation_coding_turn_not_resumable", raised.exception.code,
+                )
+                self.assertEqual([], opened)
+
+    def test_a_handed_over_patch_travels_to_the_parent_verbatim(self) -> None:
+        patch_json = _update_patch("0" * 64)
+        delegation = SimpleNamespace(
+            run_delegation=mock.Mock(
+                return_value={
+                    "child_agent_id": str(uuid4()), "child_state": "completed",
+                    "result": "changed", "error_code": None,
+                    "patch": ChildPatch(
+                        document={"schema_version": 1, "changes": []},
+                        patch_json=patch_json, patch_sha256="1" * 64,
+                        changed_files=("src.py",), preview={"ok": True},
+                    ),
+                }
+            )
+        )
+
+        payload = json.loads(DelegationTool(delegation)(
+            DelegationArguments(task="fix", mode="patch"),
+            context=SimpleNamespace(turn_id=uuid4()),
+        ).content)
+
+        self.assertEqual(
+            ("completed", "changed", ["src.py"]),
+            (payload["child_state"], payload["result"], payload["changed_files"]),
+        )
+        self.assertEqual(patch_json, payload["patch_json"])
+        self.assertEqual("1" * 64, payload["patch_sha256"])
+        self.assertEqual({"ok": True}, payload["preview"])
+        self.assertIn("真实目录现在还没有任何变化", payload["note"])
+        self.assertNotIn("error_code", payload)
+
+    def test_a_completed_coding_child_whose_patch_was_refused_reports_why(self) -> None:
+        delegation = SimpleNamespace(
+            run_delegation=mock.Mock(
+                return_value={
+                    "child_agent_id": str(uuid4()), "child_state": "completed",
+                    "result": "I edited docs.", "error_code": "delegation_patch_outside_scope",
+                    "patch": ChildPatch(
+                        document={"schema_version": 1, "changes": []},
+                        patch_json="", patch_sha256="", changed_files=(), preview={},
+                    ),
+                }
+            )
+        )
+
+        payload = json.loads(DelegationTool(delegation)(
+            DelegationArguments(task="fix", mode="patch"),
+            context=SimpleNamespace(turn_id=uuid4()),
+        ).content)
+
+        self.assertEqual([], payload["changed_files"])
+        self.assertNotIn("patch_json", payload)
+        self.assertEqual("delegation_patch_outside_scope", payload["error_code"])
+        self.assertIn("没有通过核对(delegation_patch_outside_scope)", payload["note"])
+        self.assertIn("整份改动都没有交回", payload["note"])
+
     def test_the_child_tool_surface_is_the_durable_scope_within_the_delegable_set(self) -> None:
         self.assertEqual(DELEGABLE_TOOLS, TurnWorkerChildExecutor.allowed_tools(()))
         self.assertEqual(
             frozenset({"read_file", "search_text"}),
             TurnWorkerChildExecutor.allowed_tools(("search_text", "read_file", "search_text")),
         )
-        # 名单里写了调研面之外的工具:只留交集,一个都不越界。
+        # 只读调研的名单里写了调研面之外的工具:只留交集,一个都不越界。
         self.assertEqual(
             frozenset({"read_file"}),
-            TurnWorkerChildExecutor.allowed_tools(("read_file", "apply_patch", "dispatch_child_task")),
+            TurnWorkerChildExecutor.allowed_tools(
+                ("read_file", "dispatch_child_task", "run_test_profile"),
+            ),
         )
-        self.assertEqual(frozenset(), TurnWorkerChildExecutor.allowed_tools(("apply_patch",)))
         for name in ("apply_patch", "run_test_profile", "dispatch_child_task", "finalize_task"):
             self.assertNotIn(name, DELEGABLE_TOOLS)
+
+    def test_a_scope_naming_apply_patch_is_a_coding_child(self) -> None:
+        # 持久名单里有 apply_patch = 编码子回合:读三个 + apply_patch;派单、
+        # 跑测试、收尾这些照旧一个都不带。
+        self.assertEqual(
+            frozenset({"read_file", "apply_patch"}),
+            TurnWorkerChildExecutor.allowed_tools(
+                ("read_file", "apply_patch", "dispatch_child_task", "finalize_task"),
+            ),
+        )
+        self.assertEqual(
+            frozenset({"apply_patch"}),
+            TurnWorkerChildExecutor.allowed_tools(("apply_patch",)),
+        )
+        self.assertEqual(CODING_TOOLS, TurnWorkerChildExecutor.allowed_tools(tuple(CODING_TOOLS)))
+        for name in ("dispatch_child_task", "run_test_profile", "finalize_task", "git_diff"):
+            self.assertNotIn(name, CODING_TOOLS)
+        self.assertTrue(CODING_TOOLS <= ALL_DELEGABLE_TOOLS)
+        self.assertTrue(DELEGABLE_TOOLS <= ALL_DELEGABLE_TOOLS)
 
     def test_the_worker_is_built_from_the_durable_record_not_the_request(self) -> None:
         built: list[dict] = []
@@ -1034,6 +1495,82 @@ class DelegationDeclarationTest(unittest.TestCase):
         )
 
         self.assertEqual(tuple(sorted(DELEGABLE_TOOLS)), child.tool_scope)
+
+    def _attach_writable_parent(self, policy: PolicyConfig = PolicyConfig()) -> None:
+        """接上一个"父级可以写"的最小装配:编码子回合的派单前置检查只看这些。"""
+
+        self.delegation.attach(SimpleNamespace(
+            config=SimpleNamespace(repo=Path(tempfile.gettempdir()), policy=policy),
+        ))
+
+    def test_patch_mode_declares_the_coding_surface_and_the_change_scope(self) -> None:
+        self._attach_writable_parent()
+
+        outcome = self.delegation.run_delegation(
+            turn_id=self.turn.turn_id, task="fix", mode="patch", paths=["src/"],
+        )
+        child = self._child(outcome)
+
+        self.assertEqual(tuple(sorted(CODING_TOOLS)), child.tool_scope)
+        self.assertEqual(("src/",), child.change_scope)
+        self.assertEqual("stub-done", outcome["result"])
+        self.assertIsNone(outcome["patch"])
+
+    def test_patch_mode_refuses_tools_outside_both_surfaces(self) -> None:
+        self._attach_writable_parent()
+        before = self._events()
+
+        for tools in (["mcp:whatever"], ["run_test_profile"], ["dispatch_child_task"]):
+            with self.subTest(tools=tools):
+                with self.assertRaises(AgentError) as failure:
+                    self.delegation.run_delegation(
+                        turn_id=self.turn.turn_id, task="fix",
+                        mode="patch", tools=tools,
+                    )
+                self.assertEqual("delegation_tool_not_delegable", failure.exception.code)
+
+        self.assertEqual(before, self._events())
+
+    def test_an_unknown_mode_is_refused_without_writes(self) -> None:
+        self._attach_writable_parent()
+        before = self._events()
+
+        with self.assertRaises(AgentError) as failure:
+            self.delegation.run_delegation(
+                turn_id=self.turn.turn_id, task="fix", mode="review",
+            )
+
+        self.assertEqual("delegation_mode_invalid", failure.exception.code)
+        self.assertEqual(before, self._events())
+
+    def test_patch_mode_needs_an_assembled_parent(self) -> None:
+        before = self._events()
+
+        with self.assertRaises(AgentError) as failure:
+            self.delegation.run_delegation(
+                turn_id=self.turn.turn_id, task="fix", mode="patch",
+            )
+
+        self.assertEqual("delegation_coding_unavailable", failure.exception.code)
+        self.assertEqual(before, self._events())
+
+    def test_patch_mode_is_unavailable_when_the_parent_cannot_write(self) -> None:
+        # 父级自己落不了盘时,编码子回合的补丁没有去处:策略拒绝补丁,或者
+        # 主体根本没有写权限。
+        denied = replace(PolicyConfig(), patch_decision=Decision.DENY)
+        no_write_scope = replace(
+            PolicyConfig(), principal_scopes=("workspace.read", "sandbox.test"),
+        )
+        for policy in (denied, no_write_scope):
+            with self.subTest(policy=policy):
+                self._attach_writable_parent(policy)
+                before = self._events()
+                with self.assertRaises(AgentError) as failure:
+                    self.delegation.run_delegation(
+                        turn_id=self.turn.turn_id, task="fix", mode="patch",
+                    )
+                self.assertEqual("delegation_coding_unavailable", failure.exception.code)
+                self.assertEqual(before, self._events())
 
     def test_anything_outside_the_read_only_surface_is_refused_without_writes(self) -> None:
         before = self._events()

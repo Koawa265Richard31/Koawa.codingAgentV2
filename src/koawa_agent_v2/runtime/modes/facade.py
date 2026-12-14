@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from ...authorization.approval_service import (
@@ -43,6 +44,7 @@ __all__ = [
     "build_mode_facade",
     "pending_subject_documents",
     "subject_document",
+    "tool_surface_root",
 ]
 
 
@@ -302,6 +304,26 @@ class ModeRuntimeFacade:
     request_read_expansion = request_expansion
     resolve_read_expansion = resolve_expansion
     request_mcp_expansion = mcp_expansion
+
+
+def tool_surface_root(assembled: object) -> Path | None:
+    """父回合工具面读写的那个目录；没有写工具面的档位返回 ``None``。
+
+    被委派的编码子回合要给这个目录拍快照。各档位的目录不同——默认档与
+    user_trust 是配置里的仓库，workspace_write 是候选 worktree，
+    sandbox_write 是私有副本，read_only 没有写工具面。档位相关的判断只在
+    这里做，委派层只拿结果。
+    """
+
+    sandbox = getattr(assembled, "sandbox_write_mode", None)
+    if sandbox is not None:
+        return Path(sandbox.tool_binding().workspace_root)
+    candidate = getattr(assembled, "workspace_write_candidate", None)
+    if candidate is not None:
+        return Path(candidate)
+    if getattr(assembled, "read_only_mode", None) is not None:
+        return None
+    return Path(assembled.config.repo)
 
 
 def build_mode_facade(

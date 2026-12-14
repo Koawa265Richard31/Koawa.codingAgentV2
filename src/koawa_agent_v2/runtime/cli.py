@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
@@ -20,6 +22,7 @@ from ..ledger import (
     LedgerExecutor,
     ToolLedgerStore,
 )
+from ..model.openai_client import reasoning_sink_override
 from ..model.protocol import (
     AssistantTextItem,
     FinishReason,
@@ -693,18 +696,46 @@ EOF (Ctrl+Z) and Ctrl+C also quit cleanly."""
 class _ThinkingDisplay:
     """Streams model reasoning fragments to stdout with a lazy header."""
 
-    def __init__(self) -> None:
+    def __init__(self, label: str = "思考") -> None:
+        self.label = label
         self.started = False
+        # 光标是否已经停在一行的开头:是的话,下一段思考的标题前不用再换行。
+        self.at_line_start = False
 
     def __call__(self, fragment: str) -> None:
         if not self.started:
-            print("\n  … 思考: ", end="", flush=True)
+            print(
+                "" if self.at_line_start else "\n",
+                end=f"  … {self.label}: ",
+                flush=True,
+            )
             self.started = True
+            self.at_line_start = False
         print(fragment, end="", flush=True)
 
     def finish(self) -> None:
         if self.started:
             print(flush=True)
+            self.at_line_start = True
+
+    @contextmanager
+    def scoped(self, label: str) -> Iterator[None]:
+        """这一段时间里,模型流的 reasoning 交给另一份带标签的显示。
+
+        被委派的子回合与父回合共用同一个客户端,也就共用这一份显示;不区分
+        的话,子回合的思考会接着父回合那一行往下打。子回合的思考另起一行并
+        标明是谁的;它结束后父回合下一段思考重新带头衔。
+        """
+
+        child = _ThinkingDisplay(label)
+        try:
+            with reasoning_sink_override(child):
+                yield
+        finally:
+            child.finish()
+            if child.started:
+                self.started = False
+                self.at_line_start = True
 
 
 def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:

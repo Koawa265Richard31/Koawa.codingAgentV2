@@ -14,6 +14,8 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from threading import Lock
@@ -54,7 +56,39 @@ from .protocol import (
 )
 
 
-__all__ = ["OpenAICompatibleChatClient", "OpenAICompatibleClientError"]
+__all__ = [
+    "OpenAICompatibleChatClient",
+    "OpenAICompatibleClientError",
+    "reasoning_sink_override",
+]
+
+
+_NO_OVERRIDE = object()
+
+#: 当前作用域里顶替 ``reasoning_sink`` 的显示对象。被委派的子回合与父回合
+#: 共用同一个客户端,用它把子回合的 reasoning 片段交给另一份显示(终端上
+#: 标明是谁的),作用域一退出就恢复。ContextVar 只在当前线程的执行上下文里
+#: 有效:子回合在自己的执行线程里发起模型流,不会影响别的线程。
+_REASONING_SINK_OVERRIDE: ContextVar[Callable[[str], None] | object] = ContextVar(
+    "koawa_reasoning_sink_override", default=_NO_OVERRIDE
+)
+
+
+@contextmanager
+def reasoning_sink_override(
+    sink: Callable[[str], None] | None,
+) -> Iterator[None]:
+    """在这个作用域里,本线程发起的模型流把 reasoning 片段交给 ``sink``。
+
+    只影响显示,不改变发给模型的请求,也不改变落库的内容(reasoning 本来就
+    不进 canonical 事件与持久化)。``None`` 表示这段时间不显示。
+    """
+
+    token = _REASONING_SINK_OVERRIDE.set(sink)
+    try:
+        yield
+    finally:
+        _REASONING_SINK_OVERRIDE.reset(token)
 
 
 class OpenAICompatibleClientError(ModelError):
@@ -254,6 +288,18 @@ class OpenAICompatibleChatClient:
             f"max_stream_seconds={self._max_stream_seconds})"
         )
 
+    @property
+    def reasoning_sink(self) -> Callable[[str], None] | None:
+        """装配时传入的 reasoning 显示对象;不随作用域内的顶替而变。"""
+
+        return self._reasoning_sink
+
+    def _effective_reasoning_sink(self) -> Callable[[str], None] | None:
+        """这一次请求实际使用的显示对象:有作用域内的顶替就用它,否则用装配时那个。"""
+
+        override = _REASONING_SINK_OVERRIDE.get()
+        return self._reasoning_sink if override is _NO_OVERRIDE else override
+
     def stream(self, request: ModelRequest) -> Iterator[ModelStreamEvent]:
         """无外部控制器的直接调用；仍受 transport 与整流 deadline 约束。"""
         return self._stream(request, progress_guard=None)
@@ -356,16 +402,19 @@ class OpenAICompatibleChatClient:
         capture_reasoning: bool,
     ) -> Iterator[ModelStreamEvent]:
         """一次 HTTP+解码尝试；首个内容事件出现前缓冲 TurnStarted。"""
+        # 每次尝试开始时解析一次:作用域内的顶替(子回合的带标签显示)在这次
+        # 请求期间保持不变。
+        sink = self._effective_reasoning_sink()
         fragments: list[str] = []
 
         def receive_reasoning(fragment: str) -> None:
             fragments.append(fragment)
-            if self._reasoning_sink is not None:
-                self._reasoning_sink(fragment)
+            if sink is not None:
+                sink(fragment)
 
         decoder = _ChatStreamDecoder(
             request,
-            reasoning_sink=receive_reasoning if capture_reasoning else self._reasoning_sink,
+            reasoning_sink=receive_reasoning if capture_reasoning else sink,
         )
         pending: list[ModelStreamEvent] = []
         flushed = False

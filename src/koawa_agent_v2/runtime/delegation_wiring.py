@@ -22,22 +22,42 @@ from .delegation import (
 
 DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "dispatch_child_task",
-    "把一项只读调研派给子 Agent，同步等它完成。子 Agent 只能用只读工具"
+    "把一项任务派给子 Agent，同步等它完成。mode 有两种。\n"
+    "research（默认）是只读调研：子 Agent 只能用只读工具"
     "（list_files/read_file/search_text/repo_map/git_status/git_diff）读仓库并"
-    "交回结论：它不能修改文件、运行测试或再派单，需要改动时由你自己做。"
-    "task 写清要查什么、要什么形式的结论；paths 是建议它优先查看的路径；"
-    "tools 是允许它使用的只读工具子集，留空表示全部；scopes 必须是父权限的"
-    "子集。",
+    "交回结论，它不能修改文件、运行测试或再派单，需要改动时由你自己做；"
+    "paths 是建议它优先查看的路径。\n"
+    "patch 是编码：子 Agent 在工作目录的一份隔离副本里用 "
+    "list_files/search_text/read_file/apply_patch 改代码（不能运行测试、不能再"
+    "派单）。回合结束后它的改动被导成一份补丁交回给你，真实目录此时还没有"
+    "变化——补丁已经试放验证过，把结果里的 patch_json 原样作为 patch_json "
+    "参数调用 apply_patch 即可落盘，不认可就不要调用；测试由你来跑。此时 "
+    "paths 是允许它改动的范围（目录以 / 结尾，或完整的相对路径；留空 = 不"
+    "限制），范围外的改动会让整份补丁被拒。\n"
+    "task 写清要做什么、要什么形式的结论；tools 是允许它使用的工具子集，"
+    "留空表示该模式下的全部；scopes 必须是父权限的子集。",
     DelegationArguments,
     {
         "type": "object",
         "properties": {
             # 上限与邮箱 body_ref 一致：更长的任务会被明确拒绝，而不是被截断。
             "task": {"type": "string", "minLength": 1, "maxLength": 2048},
+            # 工具 schema 是 D3 子集,没有 enum:取值在 run_delegation 里校验,
+            # 不认识的值以 delegation_mode_invalid 拒绝。
+            "mode": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16,
+                "description": "research（默认，只读调研）或 patch（在隔离副本里改代码）。",
+            },
             "paths": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1, "maxLength": 512},
                 "maxItems": 64,
+                "description": (
+                    "research 下是建议优先查看的路径；patch 下是允许改动的"
+                    "范围（目录以 / 结尾，或完整的相对路径）。"
+                ),
             },
             "tools": {
                 "type": "array",
@@ -126,9 +146,10 @@ def build_delegation(
     """构造线程级委派运行时；不签发 Agent、不产生任何事件。
 
     ``build_worker`` 与 ``child_workspace`` 只为装配层的调用点保留，都不转发：
-    子回合的 worker 工厂由 ``attach(assembled)`` 按只读工具面从装配结果上派生
-    （没 attach 时子回合以 ``delegation:worker_not_attached`` 失败闭合）；v1
-    的子回合是只读调研，与父回合读同一棵树，不准备子工作区。
+    子回合的 worker 工厂由 ``attach(assembled)`` 按工具面从装配结果上派生
+    （没 attach 时子回合以 ``delegation:worker_not_attached`` 失败闭合）。
+    编码子回合的隔离副本同样在 attach 之后按需现拍，不走装配层那个旧的
+    ``child_workspace`` provider。
     """
 
     if control is None:

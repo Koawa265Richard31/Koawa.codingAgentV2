@@ -10,19 +10,34 @@
   方身份投递 TASK,权限必须 ⊆ 父权限。
 - ``ThreadDelegationRuntime`` —— 线程级惰性装配:根 Agent 签发 + 调度器。
 
-子回合契约(#36,v1 = 只读调研)
---------------------------------
-父级派单时声明的 ``tools`` 落成子 Agent 的持久 ``tool_scope``,执行面按它裁剪
-子回合的工具面:子回合只能用只读工具读仓库并把结论交回父级——不改文件、不
-跑测试、不再派单。``paths`` 是给子回合的阅读重点提示(持久 ``change_scope``
-照旧记录),``task`` 原样成为子回合的用户输入,只出现一次。子回合是会话面
-回合(没有任务完成门):调研结论就是它的交付物,所以它不该、也不能拿出
-"改了文件并验证过"的证据。
+子回合契约(#36)
+----------------
+两种子回合,由派单时的 ``mode`` 决定。两种都落成子 Agent 的持久
+``tool_scope``——执行面按这份持久事实重建工具面,不取调用方参数。
+
+**只读调研**(默认,``mode="research"``):子回合只能用只读工具读仓库并把
+结论交回父级——不改文件、不跑测试、不再派单。``paths`` 是阅读重点提示,
+``task`` 原样成为子回合的用户输入,只出现一次。
+
+**编码**(``mode="patch"``):子回合在父级工作目录的一份**隔离副本**里用
+list_files/search_text/read_file/apply_patch 改代码——不能运行测试、不能再
+派单。回合结束后,副本相对快照的改动被导成一份 apply_patch 补丁,先在一份
+干净样本上试放验证,再经工具结果交回父级;此时真实目录没有任何变化。落盘
+由父级调用自己的 apply_patch 完成:它仍是真实目录唯一的写入者,审批与档位
+门照旧生效。补丁里的每一处改动都必须落在派单时声明的 ``paths`` 里。
+
+两种子回合都是会话面回合(没有任务完成门):交付物是结论或补丁,所以子回合
+不该、也不能拿出"改了文件并验证过"的证据。
+
+本模块不读也不改配置上的档位字段——档位相关的判断(比如父级的工具面在哪个
+目录)只在 config / assembly / modes 门面里做。
 """
 
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Final
 from uuid import UUID, uuid4
@@ -39,7 +54,9 @@ from ..agents.scheduler import (
 from ..agents.turn_dispatch import TaskDispatcher
 from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
+from ..authorization.policy import Decision
 from ..control.models import TurnStatus
+from ..editing.protocol import PatchLimits
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..execution.worker import TurnWorker
 from ..model.protocol import (
@@ -49,7 +66,18 @@ from ..model.protocol import (
     UserMessage,
 )
 from ..model.stream import assemble_model_stream
+from .child_workspace import (
+    CODING_TOOLS,
+    ChildPatch,
+    ChildWorkspace,
+    build_child_registry,
+    export_child_patch,
+    open_child_workspace,
+    parent_patch_limits,
+)
 from .loop_factory import build_agent_loop
+
+_logger = logging.getLogger(__name__)
 
 _DELEGATE_SYSTEM = (
     "你是被父 Agent 委派的子 Agent,负责一项只读调研:阅读代码、回答问题、"
@@ -60,15 +88,43 @@ _DELEGATE_SYSTEM = (
     "实际读到的内容;读不到或不确定就如实说明。"
 )
 
-#: 被委派的子回合最多能拿到的工具:全部是只读工具。派单时声明的 ``tools``
+_CODING_SYSTEM = (
+    "你是被父 Agent 委派的子 Agent,负责完成一项编码任务:在你自己的工作副本里"
+    "读代码、用 apply_patch 改代码,然后交回说明。\n"
+    "你工作在一个隔离副本上——它是派单那一刻父 Agent 工作目录的快照。你在副本"
+    "里的改动不会直接落到真实目录:回合结束后改动会被导成一份补丁,由父 Agent "
+    "决定是否落盘。\n"
+    "你可以使用 list_files、search_text、read_file 和 apply_patch。你不能运行"
+    "测试、提交或再派单,也不要声称自己做过这些。\n"
+    "用与任务相同的语言作答。做完后说明:改了哪些文件、每处改动的意图、哪些你"
+    "没有验证(比如没跑过测试)、以及你注意到的风险。只报告你实际做过的事。"
+)
+
+#: 子回合的两种形态。派单参数 ``mode`` 取这两个值之一。
+MODE_RESEARCH: Final[str] = "research"
+MODE_PATCH: Final[str] = "patch"
+DELEGATION_MODES: Final[frozenset[str]] = frozenset({MODE_RESEARCH, MODE_PATCH})
+
+#: 只读调研子回合最多能拿到的工具:全部是只读工具。派单时声明的 ``tools``
 #: 必须是它的子集;没声明时子回合拿到整个集合(再与当前档位实际注册的取交)。
 DELEGABLE_TOOLS: Final[frozenset[str]] = (
     D11_READ_ONLY_TOOLS | frozenset({"repo_map", "git_status", "git_diff"})
 )
 
+#: 两种子回合加起来,派单时允许声明的全部工具。编码子回合的持久 ``tool_scope``
+#: 里有 ``apply_patch``——执行面据此认出它是编码子回合。
+ALL_DELEGABLE_TOOLS: Final[frozenset[str]] = DELEGABLE_TOOLS | CODING_TOOLS
+
 #: 任务正文上限 = 邮箱 body_ref 上限(agents/message_service.py)。超过即明确
 #: 拒绝,不截断:截断会让子回合拿到半份任务而不自知。
 MAX_TASK_CHARS: Final[int] = 2048
+
+#: 经工具结果交给父级的补丁上限(字符)。协议上限之外再收一道:补丁要进父级
+#: 的模型上下文,再由父级原样传给 apply_patch。超过即拒绝,该把任务拆小。
+MAX_HANDOVER_PATCH_CHARS: Final[int] = 48_000
+
+#: 每个执行器最多记住这么多子回合的结果(按回合取走;没人来取的不会一直堆着)。
+_MAX_KEPT_RESULTS = 64
 
 
 def _session_root_key(thread_id) -> str:
@@ -78,7 +134,7 @@ def _session_root_key(thread_id) -> str:
 
 
 def _focus_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, ...]:
-    """父级声明的路径作为阅读重点提示交给子回合。
+    """父级声明的路径作为阅读重点提示交给只读调研子回合。
 
     只是提示:只读工具按仓库根工作,没有按 Agent 的路径过滤,所以这里不写
     "只能看这些路径"。
@@ -95,6 +151,25 @@ def _focus_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, .
     )
 
 
+def _coding_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, ...]:
+    """父级声明的路径作为改动范围告诉编码子回合(它在这里是有强制力的)。"""
+
+    if not change_scope:
+        return (
+            InstructionMessage(
+                InstructionRole.DEVELOPER,
+                "父 Agent 没有限定改动范围;只改完成任务确实需要的文件。",
+            ),
+        )
+    return (
+        InstructionMessage(
+            InstructionRole.DEVELOPER,
+            "允许改动的范围(apply_patch 会拒绝范围外的路径,范围外的改动也会让"
+            "整份补丁被拒):" + "、".join(change_scope),
+        ),
+    )
+
+
 def _child_worker(assembled, *, initial_context, factory, system_prompt):
     """在装配好的运行时上构造一个子回合 worker。
 
@@ -105,8 +180,7 @@ def _child_worker(assembled, *, initial_context, factory, system_prompt):
     子回合不带父回合那条档位"写目标"说明:它描述的是父回合的写入目标,对只读
     调研是噪声,对在隔离副本里改代码的子回合是错的。本模块因此不读也不改
     配置上的档位字段——档位词汇只属于 config / assembly / modes 门面;改
-    配置去掉那条说明还会重跑配置校验,read_only 且没登记测试 profile 的
-    配置会在派子回合时被拒。
+    配置去掉那条说明还会重跑配置校验。
 
     会话面回合:没有任务完成门,也不启用 claim gate(调研结论里出现"修改了"
     多半是在描述代码的改动,不是在声称自己改了文件)。
@@ -149,6 +223,137 @@ def _scoped_builder(assembled):
         )
 
     return build
+
+
+def _bind_child_policy(assembled, registry):
+    """编码子回合的执行器:与父级同一个构造函数、同一套规则,只放开 apply_patch。
+
+    在隔离副本里改文件不是对真实工作区的写入;真正的写入闸门在父级用自己的
+    apply_patch 落盘那一步(审批、档位门照旧)。所以子回合的补丁决策固定为
+    允许——否则操作者配了"写入要审批",就得有人去审批一次对废弃副本的写入。
+    读决策沿用配置,不放宽:副本的内容就是父级目录的内容,读它要不要审批,
+    应与父级一致(否则"读要审批"的配置可以被一句委派绕开)。
+
+    复用装配层那个构造函数,规则(作用域、主体、金丝雀门、额度)不会在这里
+    长出第二份。它是 assembly 的私有函数:那里改了签名,真实路径测试会先红。
+    """
+
+    from .assembly import _bind_ledger_policy
+
+    config = assembled.config
+    # 配置对象不可变;replace 会把配置校验重跑一遍(纯校验,没有 I/O)。
+    child_config = replace(
+        config,
+        policy=replace(config.policy, patch_decision=Decision.ALLOW),
+    )
+    return _bind_ledger_policy(
+        child_config,
+        registry,
+        assembled.ledger,
+        assembled.approvals,
+        assembled.trace_sink,
+        assembled.correlation_id,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CodingSession:
+    """一次编码子回合的执行环境:隔离副本 + 绑定在副本上的工具面。"""
+
+    worker: TurnWorker
+    workspace: ChildWorkspace
+    registry: object
+    change_scope: tuple[str, ...]
+    limits: PatchLimits
+
+    def export(self) -> ChildPatch:
+        return export_child_patch(
+            self.workspace,
+            change_scope=self.change_scope,
+            limits=self.limits,
+            max_patch_chars=MAX_HANDOVER_PATCH_CHARS,
+        )
+
+    def close(self) -> None:
+        self.registry.close()
+        self.workspace.close()
+
+
+class CodingChildRunner:
+    """给编码子回合准备隔离副本,并在副本上配出工具面。"""
+
+    def __init__(self, assembled) -> None:
+        self._assembled = assembled
+
+    def open(self, *, allowed_tools, change_scope) -> _CodingSession:
+        from .modes.facade import tool_surface_root
+
+        assembled = self._assembled
+        try:
+            root = tool_surface_root(assembled)
+        except Exception as error:  # noqa: BLE001 - 归成一个稳定码交回父级
+            _logger.warning("delegation tool surface root failed: %r", error)
+            raise AgentError("delegation_coding_unavailable") from None
+        if root is None:
+            raise AgentError("delegation_coding_unavailable")
+        try:
+            workspace = open_child_workspace(root)
+        except AgentError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            _logger.warning("delegation child workspace failed: %r", error)
+            raise AgentError("delegation_coding_unavailable") from None
+        registry = None
+        try:
+            registry = build_child_registry(
+                workspace.root,
+                change_scope=tuple(change_scope),
+                protected_patterns=tuple(
+                    assembled.config.policy.protected_paths
+                ),
+            )
+            factory = assembled.loop_factory
+            if factory is None:
+                raise AgentError("delegation_worker_not_attached")
+            worker = _child_worker(
+                assembled,
+                initial_context=_coding_context(tuple(change_scope)),
+                factory=replace(
+                    factory,
+                    tool_executor=_bind_child_policy(assembled, registry),
+                    tool_allowlist=tuple(sorted(allowed_tools)),
+                ),
+                system_prompt=_CODING_SYSTEM,
+            )
+        except BaseException:
+            if registry is not None:
+                registry.close()
+            workspace.close()
+            raise
+        return _CodingSession(
+            worker=worker,
+            workspace=workspace,
+            registry=registry,
+            change_scope=tuple(change_scope),
+            limits=parent_patch_limits(assembled.registry),
+        )
+
+
+@contextmanager
+def _child_reasoning(client):
+    """子回合的 reasoning 片段交给带标签的显示。
+
+    交互终端上子回合与父回合共用一份"… 思考:"显示,不区分的话子回合的思考会
+    接着父回合那一行往下打。显示对象支持分作用域时就用它;没有显示(非交互
+    命令)或客户端不是那个支持顶替的类,就什么都不做。
+    """
+
+    scoped = getattr(getattr(client, "reasoning_sink", None), "scoped", None)
+    if not callable(scoped):
+        yield
+        return
+    with scoped("子回合 思考"):
+        yield
 
 
 class SingleShotChildProvider:
@@ -203,15 +408,35 @@ class DelegationArguments:
     paths: tuple[str, ...] = ()
     tools: tuple[str, ...] = ()
     scopes: tuple[str, ...] = ()
+    #: ``research``(只读调研)或 ``patch``(在隔离副本里改代码)。
+    mode: str = MODE_RESEARCH
+
+
+@dataclass(frozen=True, slots=True)
+class ChildResult:
+    """一个子回合跑完之后执行器记住的东西,按回合取走。
+
+    ``patch`` 只对编码子回合有:试放验证过的补丁。子回合完成了但补丁没通过
+    核对时 ``patch`` 为空、``patch_error`` 是原因。
+    """
+
+    final_text: str | None
+    status: str | None
+    patch: ChildPatch | None = None
+    patch_error: str | None = None
 
 
 class TurnWorkerChildExecutor:
     """子回合 = 完整回合:把 Scheduler 创建的子 Turn 交给真实 TurnWorker。
 
-    子回合是只读调研:工具面按子 Agent 的持久 ``tool_scope`` 裁剪,且永远不
-    超过 ``DELEGABLE_TOOLS``——名单为空(= 不限制)的子 Agent 在这里也只拿到
-    只读调研面。名单从控制面读,不取调用方参数:重启后恢复的子回合按同一份
-    持久事实重建工具面,落库过的名单外调用在恢复重放时同样被拒。
+    工具面按子 Agent 的持久 ``tool_scope`` 裁剪,而且永远不超过可委派的范围
+    ——名单为空(= 不限制)的子 Agent 在这里也只拿到只读调研面。名单从控制面
+    读,不取调用方参数:重启后恢复的子回合按同一份持久事实重建工具面,落库
+    过的名单外调用在恢复重放时同样被拒。
+
+    名单里有 ``apply_patch`` 的是编码子回合:它在父级工作目录的一份隔离副本
+    里执行,回合结束后把改动导成补丁。副本只活一次——进程重启或等待后续跑
+    时副本已经不在了,所以编码子回合不续跑,明确失败并带稳定码。
 
     ``starts_turn``:真实 ``TurnWorker.execute`` 自己从 QUEUED 启动 Turn,并写下
     恢复时要重放的执行种子与租约;调度器据此不再先启动一次(两边都启动即
@@ -226,20 +451,48 @@ class TurnWorkerChildExecutor:
         self._child_record = child_record
         # ``build_worker(*, allowed_tools, initial_context) -> TurnWorker``。
         self._build_worker = build_worker
+        self._coding = None
+        self._client = None
+        self._results: dict[str, ChildResult] = {}
         self.last_final_text: str | None = None
         self.last_turn_status: str | None = None
 
-    def set_builder(self, build_worker) -> None:
-        """装配完成后回填 worker 工厂(attach 唯一入口,调度器持有本对象引用)。"""
+    def set_builder(self, build_worker, *, coding=None, client=None) -> None:
+        """装配完成后回填 worker 工厂(attach 唯一入口,调度器持有本对象引用)。
+
+        ``coding`` 是编码子回合的执行环境提供者;没有它,编码子回合以
+        ``delegation_coding_unavailable`` 失败闭合。
+        """
 
         self._build_worker = build_worker
+        self._coding = coding
+        self._client = client
 
     @staticmethod
     def allowed_tools(tool_scope: tuple[str, ...]) -> frozenset[str]:
-        """子回合的工具面:声明了名单就取交集,没声明就是整个只读调研面。"""
+        """子回合的工具面,由持久名单决定。
+
+        名单里有 ``apply_patch`` 的是编码子回合:读三个 + apply_patch(副本不带
+        .git,git 类工具在它那里没有意义)。否则是只读调研:声明了名单就取
+        交集,没声明就是整个只读调研面。
+        """
 
         declared = frozenset(tool_scope)
+        if "apply_patch" in declared:
+            return CODING_TOOLS & declared
         return DELEGABLE_TOOLS & declared if declared else DELEGABLE_TOOLS
+
+    def take_result(self, turn_id) -> ChildResult | None:
+        """取走某个子回合的结果。按回合取,同时跑的两次委派不会串。"""
+
+        if turn_id is None:
+            return None
+        return self._results.pop(str(turn_id), None)
+
+    def _remember(self, turn_id, result: ChildResult) -> None:
+        self._results[str(turn_id)] = result
+        while len(self._results) > _MAX_KEPT_RESULTS:
+            self._results.pop(next(iter(self._results)))
 
     def execute(self, request: ChildTurnRequest) -> ChildTurnOutcome:
         if self._build_worker is None:
@@ -260,27 +513,71 @@ class TurnWorkerChildExecutor:
             return ChildTurnOutcome(status="failed", error_code=error.code)
         # 任务正文由 TurnWorker 按回合的 user_input 放进模型请求
         # (``turn:<id>:original``),这里不再另放一份种子。
+        tools = self.allowed_tools(child.tool_scope)
+        if "apply_patch" in tools:
+            return self._execute_coding(request, turn, child, tools)
         worker = self._build_worker(
-            allowed_tools=self.allowed_tools(child.tool_scope),
+            allowed_tools=tools,
             initial_context=_focus_context(child.change_scope),
         )
-        result = worker.execute(request.turn_id, turn.version)
+        outcome, final, status = self._run(request, turn, worker)
+        self._remember(request.turn_id, ChildResult(final_text=final, status=status))
+        return outcome
+
+    def _execute_coding(self, request, turn, child, tools) -> ChildTurnOutcome:
+        if getattr(turn, "attempt", 0) != 0 or (
+            getattr(turn, "last_resume_response", None) is not None
+        ):
+            raise AgentError("delegation_coding_turn_not_resumable")
+        if self._coding is None:
+            raise AgentError("delegation_coding_unavailable")
+        session = self._coding.open(
+            allowed_tools=tools, change_scope=child.change_scope,
+        )
+        try:
+            outcome, final, status = self._run(request, turn, session.worker)
+            patch = None
+            patch_error = None
+            if status == "completed":
+                # 子回合失败了就不交回它的半份改动:副本连同改动一起丢弃。
+                try:
+                    patch = session.export()
+                except AgentError as error:
+                    patch_error = error.code
+            self._remember(
+                request.turn_id,
+                ChildResult(
+                    final_text=final, status=status,
+                    patch=patch, patch_error=patch_error,
+                ),
+            )
+            return outcome
+        finally:
+            session.close()
+
+    def _run(self, request, turn, worker):
+        """执行子回合并映射成调度器口径;返回(结果、最终文本、回合状态)。"""
+
+        with _child_reasoning(self._client):
+            result = worker.execute(request.turn_id, turn.version)
         final = None
         if result.loop_result is not None and result.loop_result.final_text:
             final = result.loop_result.final_text.strip()
+        status = result.turn.status.value
         self.last_final_text = final
-        self.last_turn_status = result.turn.status.value
-        if result.turn.status.value == "completed":
-            return ChildTurnOutcome(status="completed", result=final or "")
-        # 失败原因在 ``turn.error``；``turn.outcome`` 是成功摘要，失败时为空。
-        # 既没完成也没失败的收场（取消、等待等）一律如实报结果未知：这是
-        # 子回合结果词汇里合法的状态，``"unknown"`` 不是。
-        failed = result.turn.status.value == "failed"
-        return ChildTurnOutcome(
-            status="failed" if failed else "outcome_unknown",
-            result=final,
-            error_code=result.turn.error,
-        )
+        self.last_turn_status = status
+        if status == "completed":
+            outcome = ChildTurnOutcome(status="completed", result=final or "")
+        else:
+            # 失败原因在 ``turn.error``;``turn.outcome`` 是成功摘要,失败时为空。
+            # 既没完成也没失败的收场(取消、等待等)一律如实报结果未知:这是
+            # 子回合结果词汇里合法的状态,``"unknown"`` 不是。
+            outcome = ChildTurnOutcome(
+                status="failed" if status == "failed" else "outcome_unknown",
+                result=final,
+                error_code=result.turn.error,
+            )
+        return outcome, final, status
 
 
 class ThreadDelegationRuntime:
@@ -300,11 +597,13 @@ class ThreadDelegationRuntime:
         child_workspace=None,
         turn_executor=None,
     ) -> None:
-        # ``child_workspace``:装配层调用点仍在传,v1 的子回合是只读调研、
-        # 与父回合读同一棵树,不准备子工作区,所以收下不用。
+        # ``child_workspace``:装配层调用点仍在传,这里收下不用——编码子回合的
+        # 隔离副本由 ``CodingChildRunner`` 在每次执行时现拍,不走那个旧的
+        # provider。
         del child_workspace
         self._control = control
         self._runtime = runtime
+        self._assembled = None
         self._roots: dict[str, Any] = {}
         self._root_runs: dict[str, Any] = {}
         self._recovered_threads: set[str] = set()
@@ -314,8 +613,8 @@ class ThreadDelegationRuntime:
             max_output_tokens=max_output_tokens,
         )
         self.dispatcher = TaskDispatcher(control)
-        # None = 不设上限（slots=None）；否则全 Runtime 唯一一个 TurnSlotPool，
-        # 同时交给调度器与恢复器，父子回合共享名额。
+        # None = 不设上限(slots=None);否则全 Runtime 唯一一个 TurnSlotPool,
+        # 同时交给调度器与恢复器,父子回合共享名额。
         self.slots = (
             None if max_in_flight is None else TurnSlotPool(max_in_flight)
         )
@@ -356,16 +655,21 @@ class ThreadDelegationRuntime:
         (它没有 ``set_builder``)自己负责它的 worker 工厂。
         """
 
+        self._assembled = assembled
         set_builder = getattr(self.turn_executor, "set_builder", None)
         if set_builder is not None:
-            set_builder(_scoped_builder(assembled))
+            set_builder(
+                _scoped_builder(assembled),
+                coding=CodingChildRunner(assembled),
+                client=getattr(assembled, "client", None),
+            )
 
     @property
     def last_child_result(self) -> str | None:
         return self.turn_executor.last_final_text
 
     def recover_children(self, root_agent_id) -> tuple:
-        """用既有 ChildTurnRecovery 逐个恢复根 Agent 的直接子 Agent（不执行）。"""
+        """用既有 ChildTurnRecovery 逐个恢复根 Agent 的直接子 Agent(不执行)。"""
 
         return tuple(
             self.recovery.recover(record.agent_id)
@@ -373,10 +677,10 @@ class ThreadDelegationRuntime:
         )
 
     def recover_thread(self, thread_id) -> tuple:
-        """恢复本线程根 Agent 的子回合；从未签发过根的线程返回空（不签发根）。
+        """恢复本线程根 Agent 的子回合;从未签发过根的线程返回空(不签发根)。
 
-        根按线程的会话根键从控制面读取，不看进程内缓存：重启后缓存是空的，
-        但已签发的根和它的子回合都还在，必须照样恢复。
+        根按线程的会话根键从控制面读取,不看进程内缓存:重启后缓存是空的,
+        但已签发的根和它的子回合都还在,必须照样恢复。
         """
 
         root = self._control.find_spawned(
@@ -418,6 +722,31 @@ class ThreadDelegationRuntime:
         self._root_runs[key] = running
         return fresh, running
 
+    def _require_coding(self) -> None:
+        """编码子回合在这套装配上有没有意义;没有就明确拒绝,不签发任何东西。
+
+        父级自己落不了盘(策略拒绝补丁,或主体没有写权限)时,编码子回合的补丁
+        没有去处。父级的工具面没有可写的目录时同理。
+        """
+
+        from .modes.facade import tool_surface_root
+
+        assembled = self._assembled
+        if assembled is None:
+            raise AgentError("delegation_coding_unavailable")
+        policy = assembled.config.policy
+        if policy.patch_decision is Decision.DENY or (
+            "workspace.write" not in policy.principal_scopes
+        ):
+            raise AgentError("delegation_coding_unavailable")
+        try:
+            available = tool_surface_root(assembled) is not None
+        except Exception as error:  # noqa: BLE001
+            _logger.warning("delegation tool surface root failed: %r", error)
+            available = False
+        if not available:
+            raise AgentError("delegation_coding_unavailable")
+
     def run_delegation(
         self,
         *,
@@ -426,6 +755,7 @@ class ThreadDelegationRuntime:
         paths: tuple[str, ...] = (),
         tools: tuple[str, ...] = (),
         scopes: tuple[str, ...] = (),
+        mode: str = MODE_RESEARCH,
     ) -> dict[str, Any]:
         """真委派:签发/复用根 → 派生子 Agent → 阻塞执行子回合 → 回执。
 
@@ -434,8 +764,10 @@ class ThreadDelegationRuntime:
         必须是父权限的子集"、委派深度和按根记账的额度。嵌套委派要按真正的父子
         树做;在那之前,子回合发出的派单一律拒绝,不签发任何东西。
 
-        参数先全部验完再签发任何东西:被拒的派单零写入。``tools`` 必须是只读
-        调研面的子集,落成子 Agent 的持久 ``tool_scope``;``task`` 超长即拒绝。
+        参数先全部验完再签发任何东西:被拒的派单零写入。``tools`` 必须是该
+        模式可委派工具的子集,落成子 Agent 的持久 ``tool_scope``;``task`` 超长
+        即拒绝。``mode="patch"`` 是编码子回合:``tools`` 留空时拿到读三个 +
+        apply_patch,``paths`` 是允许改动的范围(留空 = 不限制)。
         """
 
         turn = self._runtime.get_turn(turn_id)
@@ -444,30 +776,36 @@ class ThreadDelegationRuntime:
             raise AgentError("delegation_nested_unsupported")
         if len(task) > MAX_TASK_CHARS:
             raise AgentError("delegation_task_too_long")
+        if mode not in DELEGATION_MODES:
+            raise AgentError("delegation_mode_invalid")
+        coding = mode == MODE_PATCH
+        if coding:
+            self._require_coding()
+        surface = ALL_DELEGABLE_TOOLS if coding else DELEGABLE_TOOLS
         tools = tuple(sorted(set(tools)))
-        if any(name not in DELEGABLE_TOOLS for name in tools):
+        if any(name not in surface for name in tools):
             raise AgentError("delegation_tool_not_delegable")
+        # 没声明工具 = 该模式下的整个工具面(而不是"不限制")。
+        tool_scope = tools or tuple(sorted(CODING_TOOLS if coding else DELEGABLE_TOOLS))
         root, root_run = self._root_for_thread(thread_id)
         if str(thread_id) not in self._recovered_threads:
-            # 首次拿到根后先恢复上次崩溃遗留的子回合事实，再开始新委派。
+            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派。
             self.recover_children(root.agent_id)
             self._recovered_threads.add(str(thread_id))
         self._counter += 1
-        delegate_name = f"delegate-{self._counter}"
         child = self._control.spawn_agent(
             parent_agent_id=root.agent_id,
             parent_run_id=root_run.run_id,
             task_id=f"delegate-{self._counter}",
-            principal_id=delegate_name,
+            principal_id=f"delegate-{self._counter}",
             scopes=tuple(sorted(set(scopes))),
             change_scope=tuple(sorted(set(paths))),
-            # 没声明工具 = 整个只读调研面(而不是"不限制")。
-            tool_scope=tools or tuple(sorted(DELEGABLE_TOOLS)),
+            tool_scope=tool_scope,
             context_mode=ContextMode.FRESH,
             semantic_idempotency_key=f"delegate:{turn_id}:{self._counter}",
         )
         child = self._control.graph.load(child.agent_id)
-        child_run = self._control.start_attempt(
+        self._control.start_attempt(
             child.agent_id,
             expected_version=child.version,
             lease_seconds=3600,
@@ -481,15 +819,26 @@ class ThreadDelegationRuntime:
         )
         outcome = self.scheduler.run_turn(child.agent_id)
         state = getattr(outcome, "state", "unknown")
-        result_text = getattr(self.turn_executor, "last_final_text", None) or ""
+        record = None
+        take_result = getattr(self.turn_executor, "take_result", None)
+        if callable(take_result):
+            record = take_result(getattr(outcome, "turn_id", None))
+        if record is None:
+            # 自带执行器的调用方:沿用它的"最后一次结果"。
+            record = ChildResult(
+                final_text=getattr(self.turn_executor, "last_final_text", None) or "",
+                status=None,
+            )
+        error_code = getattr(outcome, "error_code", None) or record.patch_error
         return {
             "child_agent_id": str(child.agent_id),
             "child_state": state,
             "message_id": str(message.message_id),
             "turn_id": str(outcome.turn_id) if getattr(outcome, "turn_id", None) else None,
-            "result": result_text,
-            "error_code": getattr(outcome, "error_code", None),
+            "result": record.final_text or "",
+            "error_code": error_code,
             "slot_held": bool(getattr(outcome, "slot_held", False)),
+            "patch": record.patch,
         }
 
     def _is_delegated_turn(self, turn) -> bool:
@@ -516,7 +865,7 @@ class ThreadDelegationRuntime:
         )
 
 
-#: ``dispatch_child_task`` 结果里给父 Agent 看的一句话说明，按子回合状态区分。
+#: ``dispatch_child_task`` 结果里给父 Agent 看的一句话说明,按子回合状态区分。
 _OUTCOME_NOTES: Final[dict[str, str]] = {
     "completed": (
         "子 Agent 已完成只读调研回合;它没有修改任何文件,"
@@ -529,6 +878,34 @@ _OUTCOME_NOTES: Final[dict[str, str]] = {
     "outcome_unknown": "子回合的结果未知:不能当作已完成,也不要直接重派。",
 }
 _OUTCOME_NOTE_OTHER: Final[str] = "子回合没有执行,尚无结论。"
+
+#: 编码子回合交回补丁时给父级的说明:真实目录还没变,落盘是父级的事。
+_PATCH_HANDOVER_NOTE: Final[str] = (
+    "子 Agent 在自己的隔离副本里改了 changed_files 里的文件;真实目录现在还"
+    "没有任何变化。patch_json 已经在一份干净的样本上试放验证过:把它原样作为 "
+    "patch_json 参数调用 apply_patch 就能落盘(审批与档位门照旧生效);不认可"
+    "这些改动就不要调用。preview 是这份补丁的改动摘要。子回合不能运行测试,"
+    "落盘后测试由本 Agent 来跑;result 是它的说明。"
+)
+_PATCH_NO_CHANGE_NOTE: Final[str] = (
+    "子回合已完成,但没有改动任何文件;真实目录没有变化。result 是它的说明。"
+)
+_PATCH_REFUSED_NOTE: Final[str] = (
+    "子回合已完成,但它交回的改动没有通过核对({code}),整份改动都没有交回,"
+    "真实目录没有变化。可以修正 paths 或把任务拆小后重派,也可以自己改。"
+    "result 是它的说明。"
+)
+
+
+def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
+    patch = outcome.get("patch")
+    if state != "completed" or patch is None:
+        return _OUTCOME_NOTES.get(state, _OUTCOME_NOTE_OTHER)
+    if outcome.get("error_code"):
+        return _PATCH_REFUSED_NOTE.format(code=outcome["error_code"])
+    if not patch.changed_files:
+        return _PATCH_NO_CHANGE_NOTE
+    return _PATCH_HANDOVER_NOTE
 
 
 class DelegationTool:
@@ -550,6 +927,7 @@ class DelegationTool:
                 paths=tuple(arguments.paths) if arguments.paths else (),
                 tools=tuple(arguments.tools) if arguments.tools else (),
                 scopes=tuple(arguments.scopes) if arguments.scopes else (),
+                mode=getattr(arguments, "mode", MODE_RESEARCH) or MODE_RESEARCH,
             )
         except AgentError as error:
             return ToolExecutionResult(
@@ -560,22 +938,38 @@ class DelegationTool:
                 is_error=True,
             )
         state = outcome["child_state"]
-        payload = {
+        payload: dict[str, Any] = {
             "child_agent_id": outcome["child_agent_id"],
             "child_state": state,
             "result": outcome["result"],
-            "note": _OUTCOME_NOTES.get(state, _OUTCOME_NOTE_OTHER),
         }
+        patch = outcome.get("patch")
+        if patch is not None:
+            payload["changed_files"] = list(patch.changed_files)
+            if patch.patch_json:
+                payload["patch_json"] = patch.patch_json
+                payload["patch_sha256"] = patch.patch_sha256
+                payload["preview"] = patch.preview
         if outcome.get("error_code"):
             # 失败原因交给父级:父级据此决定重试还是换个做法。
             payload["error_code"] = outcome["error_code"]
+        payload["note"] = _outcome_note(state, outcome)
         return ToolExecutionResult(
             json.dumps(payload, ensure_ascii=False, sort_keys=True)
         )
 
 
 __all__ = [
+    "ALL_DELEGABLE_TOOLS",
+    "CODING_TOOLS",
     "DELEGABLE_TOOLS",
+    "DELEGATION_MODES",
+    "MAX_HANDOVER_PATCH_CHARS",
+    "MAX_TASK_CHARS",
+    "MODE_PATCH",
+    "MODE_RESEARCH",
+    "ChildResult",
+    "CodingChildRunner",
     "DelegationArguments",
     "DelegationTool",
     "SingleShotChildProvider",
