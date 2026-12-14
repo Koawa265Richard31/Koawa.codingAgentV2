@@ -767,6 +767,11 @@ def _parse_policy(value: Any) -> PolicyConfig:
         "dependency_allow_install",
         "dependency_max_packages",
         "dependency_index_urls",
+        "shell_mode",
+        "shell_allowlist",
+        "shell_decision",
+        "shell_max_output_chars",
+        "shell_max_timeout_seconds",
         "verification_protected_paths",
         "approved_candidate_ids",
         "require_review",
@@ -800,6 +805,13 @@ def _parse_policy(value: Any) -> PolicyConfig:
             dependency_max_packages=value.get("dependency_max_packages", 8),
             dependency_index_urls=tuple(
                 value.get("dependency_index_urls", ())
+            ),
+            shell_mode=value.get("shell_mode", "disabled"),
+            shell_allowlist=tuple(value.get("shell_allowlist", ())),
+            shell_decision=_decision(value.get("shell_decision", "deny")),
+            shell_max_output_chars=value.get("shell_max_output_chars", 32_768),
+            shell_max_timeout_seconds=value.get(
+                "shell_max_timeout_seconds", 60
             ),
             verification_protected_paths=tuple(
                 value.get("verification_protected_paths", ())
