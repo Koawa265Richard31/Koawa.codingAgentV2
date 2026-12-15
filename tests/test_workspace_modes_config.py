@@ -214,13 +214,16 @@ class WorkspaceModeConfigTest(unittest.TestCase):
             if "workspace_mode" in path.read_text(encoding="utf-8")
         )
         # 架构约束 b：模式词汇只允许出现在 config 解析、assembly 分派与
-        # runtime.modes 门面。
-        self.assertIn("runtime/config.py", hits)
+        # runtime.modes 门面。config 在 main 上拆成了 config_models（类型与
+        # 构造期校验）和 config_loading（解析），两处都算 config 解析层。
+        self.assertIn("runtime/config_models.py", hits)
+        self.assertIn("runtime/config_loading.py", hits)
         self.assertEqual(
             set(),
             set(hits)
             - {
-                "runtime/config.py",
+                "runtime/config_models.py",
+                "runtime/config_loading.py",
                 "runtime/assembly.py",
                 "runtime/modes/facade.py",
             },

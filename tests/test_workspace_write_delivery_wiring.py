@@ -461,7 +461,8 @@ class ProductionCallerTest(_RepoTest):
 
         egress.assert_called_once()
         self.assertEqual(1, len(calls))
-        self.assertEqual(3, len(calls[0]))
+        # 读 / 补丁 / 测试 / 受限 shell(#8,默认 deny)四条内置规则。
+        self.assertEqual(4, len(calls[0]))
         self.assertEqual(
             "workspace-write-egress-v1", executor._policy_engine.policy_version
         )

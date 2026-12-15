@@ -128,7 +128,10 @@ READ_TOOL_NAMES = (
     "dispatch_child_task",
 )
 WRITE_TOOL_NAMES = ("apply_patch",)
-TEST_TOOL_NAMES = ("run_test_profile",)
+TEST_TOOL_NAMES = ("run_test_profile", "request_dependency_preparation")
+# Issue #8: structured argv only, allowlist-gated, default deny.  Registered
+# only when ``policy.shell_mode`` is not "disabled".
+SHELL_TOOL_NAMES = ("run_shell",)
 
 #: user_trust 档内置工具面：只包含装配层实际交给用户模型的内置工具身份。
 #: 按仓库根工作的 git_status/git_diff/repo_map 不在其中——它们的访问范围由
@@ -736,7 +739,9 @@ def _verification_limits(config: RuntimeConfig) -> VerificationLimits:
     )
 
 
-def _retrieval_registrar(control: ControlPlaneRuntime, runner):
+def _retrieval_registrar(
+    control: ControlPlaneRuntime, runner, *, dependency_scope=None
+):
     def _register_retrieval_tools(built_registry):
         # Hardening 2026-09-19 (WP-E): metadata-only history recall for the
         # model - thread-scoped, no result bodies.
@@ -756,9 +761,82 @@ def _retrieval_registrar(control: ControlPlaneRuntime, runner):
             store=control.store,
             runtime=control.runtime,
             contract_resolver=getattr(runner, "release_contract", None),
+            dependency_scope=dependency_scope,
         )
 
     return _register_retrieval_tools
+
+
+def _dependency_scope(config: RuntimeConfig):
+    """C1 依赖准备范围;没配置允许的包就是 None(不注册依赖准备工具)。"""
+
+    if not config.policy.dependency_allowed_packages:
+        return None
+    from ..verification.dependency_preparation import DependencyScope
+
+    return DependencyScope(
+        allowed_packages=config.policy.dependency_allowed_packages,
+        allow_install=config.policy.dependency_allow_install,
+        max_packages=config.policy.dependency_max_packages,
+        index_urls=config.policy.dependency_index_urls,
+    )
+
+
+def _shell_registrar(config: RuntimeConfig) -> tuple:
+    """Issue #8: restricted shell.  Registered only when an explicit mode
+    and allowlist are configured; the policy decision defaults to deny,
+    so "registered" never means "usable"."""
+
+    if config.policy.shell_mode == "disabled":
+        return ()
+    from ..tools.shell import (
+        ShellExecutor,
+        ShellLimits,
+        ShellMode,
+        ShellTool,
+        shell_tool_spec,
+    )
+
+    shell_limits = ShellLimits(
+        allowed_programs=tuple(config.policy.shell_allowlist),
+        max_output_chars=config.policy.shell_max_output_chars,
+        max_timeout_seconds=config.policy.shell_max_timeout_seconds,
+    )
+    shell_executor = ShellExecutor(
+        config.repo,
+        shell_limits,
+        mode=ShellMode(config.policy.shell_mode),
+        image_id=config.sandbox.image_id,
+        docker_executable=config.sandbox.docker_executable,
+    )
+
+    def _register_shell_tool(built_registry):
+        reviewer = None
+        review_policy = None
+        if config.policy.shell_review == "required":
+            # Issue #9: the provider-backed judge is injected by the
+            # deployment.  Until one is wired, the gate denies every
+            # command instead of silently allowing it.
+            from ..tools.shell_review import (
+                ReviewPolicy,
+                UnavailableShellReviewer,
+            )
+
+            reviewer = UnavailableShellReviewer()
+            review_policy = ReviewPolicy(
+                min_confidence=config.policy.shell_review_min_confidence
+            )
+        built_registry.register(
+            shell_tool_spec(),
+            ShellTool(
+                shell_executor,
+                shell_limits,
+                reviewer=reviewer,
+                review_policy=review_policy,
+            ),
+        )
+
+    return (_register_shell_tool,)
 
 
 def _finish_execution_plane(
@@ -1463,7 +1541,11 @@ def assemble_execution_plane(
         # Baseline (no workspace mode configured): byte-for-byte the old path.
         runner = _build_command_runner(config, store)
         plan_board = PlanBoard()
-        register_retrieval = _retrieval_registrar(control, runner)
+        dependency_scope = _dependency_scope(config)
+        register_retrieval = _retrieval_registrar(
+            control, runner, dependency_scope=dependency_scope,
+        )
+        shell_registrar = _shell_registrar(config)
         builtin_registry = build_verified_coding_tool_registry(
             config.repo,
             command_runner=runner,
@@ -1474,10 +1556,12 @@ def assemble_execution_plane(
             post_build_registrars=(
                 *registrars,
                 register_retrieval,
+                *shell_registrar,
             ),
             # Policy gate: configured protected patterns (e.g. "tests/")
             # are refused at the patch-tool boundary.
-            protected_patterns=tuple(config.policy.protected_paths),
+            protected_patterns=config.policy.verification_protected_paths,
+            dependency_scope=dependency_scope,
         )
         mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
             control, granted_plan, launcher_builder=launcher_builder,
@@ -2140,6 +2224,17 @@ def _bind_ledger_policy(
                 required_scopes=("sandbox.test",),
                 side_effect_classes=(SideEffectClass.READ_ONLY,),
             ),
+            PolicyRule(
+                "builtin-shell-allow-or-ask",
+                config.policy.shell_decision,
+                action_kinds=(ActionKind.BUILTIN_TOOL,),
+                tool_names=SHELL_TOOL_NAMES,
+                principal_ids=("root",),
+                required_scopes=("workspace.write",),
+                # Shell side effects are not enumerable: the ledger profile is
+                # NON_IDEMPOTENT/MANUAL and blind retry is forbidden.
+                side_effect_classes=(SideEffectClass.NON_IDEMPOTENT_WRITE,),
+            ),
             *mcp_rules,
         )
     # 档位可注入策略构造（workspace_write 由会话的出口白名单构造引擎）；
@@ -2189,9 +2284,13 @@ def _bind_ledger_policy(
         if not read_only and call.name == "apply_patch":
             side_effect = SideEffectClass.IDEMPOTENT_WRITE
             sandbox_profile_id = "builtin-patch"
-        elif not read_only and call.name == "run_test_profile":
+        elif not read_only and call.name in TEST_TOOL_NAMES:
             side_effect = SideEffectClass.READ_ONLY
             sandbox_profile_id = "sandbox-test"
+        elif call.name in SHELL_TOOL_NAMES:
+            # Issue #8: not idempotent, never blindly retried.
+            side_effect = SideEffectClass.NON_IDEMPOTENT_WRITE
+            sandbox_profile_id = "builtin-shell"
         else:
             side_effect = SideEffectClass.READ_ONLY
             sandbox_profile_id = "builtin-read"
@@ -2213,6 +2312,10 @@ def _bind_ledger_policy(
             profiles[name] = READ_ONLY_PROFILE
         elif name == "apply_patch":
             profiles[name] = IDEMPOTENT_WRITE_PROFILE
+        elif name in SHELL_TOOL_NAMES:
+            # NON_IDEMPOTENT_WRITE + MANUAL: a crashed shell call is never
+            # re-executed automatically.
+            profiles[name] = MANUAL_WRITE_PROFILE
         elif name in mcp_by_tool:
             profiles[name] = _mcp_recovery_profile(mcp_by_tool[name][0])
         else:
