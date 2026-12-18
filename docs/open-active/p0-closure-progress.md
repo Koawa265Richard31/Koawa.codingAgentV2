@@ -26,7 +26,7 @@
 | B1 测试面默认保护 | 完成 | `_DEFAULT_PROTECTED_PATHS`；`required_test_profiles` 非空且保护集为空 → `verification_requires_protected_tests` |
 | B2 测试面并入候选身份 | **未做** | 需要候选身份 schema 变更，单独切片 |
 | C 收集数基线 | 完成 | `parse_test_count` + 按 (profile, profile_version) 记录最大值 |
-| D1 host 显式 opt-in | 完成 | JSON 加载器要求 `allow_unisolated_execution: true` |
+| D1 host 信任声明 | 完成 | `sandbox.host_trust`（`untrusted` / `builtin_fixture` / `user_confirmed`，默认 `user_confirmed`）|
 | D2 隔离标注 | 完成 | 回执 `isolation`；`finalize_task` 输出 `evidence_isolation` |
 | D3 AppContainer/namespace | **未做** | 工程级，独立 issue |
 | E1 声明≠证明 | 完成 | host 证据 + `environment_ref` → 降级为 limited 并标 `environment_unproven` |
