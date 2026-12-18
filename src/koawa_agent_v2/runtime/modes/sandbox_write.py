@@ -32,7 +32,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Callable, Final
 
 from ...approval_decision import ApprovalDecision, ApprovalSubjectKind
 from ...errors import AgentError
@@ -216,6 +216,7 @@ class SandboxWriteMode(SandboxWriteLaneMixin):
         read_scope: object,
         workspace: SandboxCandidate | None = None,
         git_binary: str | None = None,
+        git_run: Callable[..., bytes] | None = None,
         mode: object | None = None,
     ) -> SandboxWriteMode:
         """物化候选副本并返回该档位的编排对象。
@@ -239,6 +240,7 @@ class SandboxWriteMode(SandboxWriteLaneMixin):
                     read_scope,
                     private_root,
                     git_binary=git_binary,
+                    git_run=git_run,
                 )
             except (SandboxWriteError, AgentError) as error:
                 raise SandboxWriteModeError(_lower_code(error)) from None
@@ -255,6 +257,10 @@ class SandboxWriteMode(SandboxWriteLaneMixin):
     def candidate_root(self) -> str | os.PathLike[str]:
         """沙箱候选根；工具/测试绑定都指向它。"""
         return self._candidate_root
+
+    @property
+    def baseline_ref(self) -> str:
+        return self._workspace.baseline_ref
 
     # -------------------------------------------------------------- 工具绑定
 

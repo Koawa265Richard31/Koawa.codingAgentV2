@@ -1040,34 +1040,43 @@ def _assemble_sandbox_write_plane(
     mode = None
     registry = None
     try:
-        mode = SandboxWriteMode.activate(
-            host_root=config.repo,
-            private_root=private_root,
-            read_scope=read_mode.scope,
-            git_binary=None,
-            mode=config.workspace_mode,
-        )
-        candidate_root = Path(mode.tool_binding().workspace_root)
-        # 测试运行器显式经 mode.test_binding() 绑定同一候选根；两处绑定都
-        # 由模式模块单点校验，避免只声明不消费。
-        test_root = Path(mode.test_binding().workspace_root)
+        from ..sandbox.workspace_tools import SandboxGitFacade, SandboxWorkspaceTools
         from .modes.facade_delivery import model_delivery_status
+        from .modes.sandbox_write import SandboxWriteModeError
 
         runner = DockerCommandRunner(
-            test_root,
+            private_root,
             [_docker_profile(item) for item in config.test_profiles],
             store,
             config.sandbox.image_id,
             docker_executable=config.sandbox.docker_executable,
             workspace_writable=True,
         )
+        workspace_tools = SandboxWorkspaceTools(runner, private_root)
+        try:
+            mode = SandboxWriteMode.activate(
+                host_root=config.repo,
+                private_root=private_root,
+                read_scope=read_mode.scope,
+                git_run=workspace_tools.run_git,
+                mode=config.workspace_mode,
+            )
+        except SandboxWriteModeError as error:
+            raise RuntimeAssemblyError(error.code) from None
+        candidate_root = Path(mode.tool_binding().workspace_root)
+        # 测试运行器显式经 mode.test_binding() 绑定同一候选根；两处绑定都
+        # 由模式模块单点校验，避免只声明不消费。
+        test_root = Path(mode.test_binding().workspace_root)
+        if candidate_root != test_root or candidate_root != private_root.resolve():
+            raise RuntimeAssemblyError("sandbox_write_binding_root_mismatch")
         plan_board = PlanBoard()
         registry = build_verified_coding_tool_registry(
             candidate_root,
             command_runner=runner,
             required_test_profiles=config.required_test_profiles,
             verification_limits=_verification_limits(config),
-            git_facade=None,
+            git_facade=SandboxGitFacade(workspace_tools, mode.baseline_ref, limits=None),
+            workspace_tools=workspace_tools,
             plan_board=plan_board,
             post_build_registrars=(
                 *post_build_registrars,

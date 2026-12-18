@@ -15,9 +15,9 @@ import re
 import shutil
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .snapshot import SnapshotEntry, SnapshotError
 
@@ -115,6 +115,7 @@ class SandboxCandidate:
     base_snapshot: tuple[SnapshotEntry, ...]
     _host_root: Path
     _git_binary: str
+    _git_run: Callable[..., bytes] | None = field(default=None, repr=False, compare=False)
 
     def snapshot(self) -> tuple[SnapshotEntry, ...]:
         """重新扫描候选文件；不读取宿主，也不修改任何文件。"""
@@ -270,7 +271,7 @@ class SandboxCandidate:
         if not needed:
             return {}
         with tempfile.TemporaryDirectory(prefix="koawa-sandbox-diff-") as home:
-            git = _GitRunner(self._git_binary, home)
+            git = _GitRunner(self._git_binary, home, self._git_run)
             blobs = _baseline_tree_blobs(
                 git, self.candidate_root, self.baseline_ref
             )

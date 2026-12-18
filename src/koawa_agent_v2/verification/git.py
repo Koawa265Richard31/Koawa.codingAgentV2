@@ -96,6 +96,8 @@ class GitFacade:
         *,
         limits: GitLimits | None = None,
         git_executable: str | Path | None = None,
+        clean_baseline: bool = False,
+        ignore_file_modes: bool = False,
     ) -> None:
         self._limits = limits or GitLimits()
         if not isinstance(self._limits, GitLimits):
@@ -114,6 +116,8 @@ class GitFacade:
         except OSError:
             raise GitFacadeError("git_not_available") from None
         self._resolver = resolver
+        self._clean_baseline = clean_baseline
+        self._ignore_file_modes = ignore_file_modes
         try:
             probe = self._git_command(
                 ("rev-parse", "--is-inside-work-tree"), max_bytes=128
@@ -126,6 +130,11 @@ class GitFacade:
             raise
         if probe.strip() != b"true":
             raise GitFacadeError("not_a_git_repository")
+        if clean_baseline:
+            self._baseline = GitStatusSnapshot((), hashlib.sha256(b"[]").hexdigest())
+            self._baseline_paths = self._protected_paths = frozenset()
+            self._baseline_fingerprints = {}
+            return
         # 可信 facade 会关闭用户/仓库配置中的 fsmonitor。第一次 status 允许 Git
         # 清理既有 index 扩展并刷新 stat cache；第二次才作为稳定 dirty baseline。
         # 这也避免极短 fixture 在切换 fsmonitor 模式时被误判成用户 dirty 文件。
@@ -308,7 +317,8 @@ class GitFacade:
             # diffs that exhaust the context and phantom "dirty" entries.
             # Normalize like the platform default so diff/hash compare
             # content, not line-ending convention.
-            "-c", "core.autocrlf=true",
+            "-c", f"core.autocrlf={'false' if self._clean_baseline else 'true'}",
+            *(("-c", "core.filemode=false") if self._ignore_file_modes else ()),
             "-C", str(self._root),
         )
 

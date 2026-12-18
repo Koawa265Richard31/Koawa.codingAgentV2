@@ -18,7 +18,7 @@ import stat
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from uuid import NAMESPACE_URL
 
 from ..path_rules import is_link_or_reparse, overlaps
@@ -223,6 +223,8 @@ def _reuse_ready(
     git_binary: str,
     marker: Mapping[str, object],
     workspace_ref: str | None,
+    *,
+    git_run: Callable[..., bytes] | None = None,
 ) -> SandboxCandidate:
     try:
         snapshot = _decode_snapshot(marker.get("base_snapshot"))
@@ -244,7 +246,7 @@ def _reuse_ready(
     if workspace_ref is not None and workspace_ref != stored_ref:
         raise SandboxWriteError("sandbox_workspace_corrupt")
     with tempfile.TemporaryDirectory(prefix="koawa-sandbox-git-") as home:
-        runner = _GitRunner(git_binary, home)
+        runner = _GitRunner(git_binary, home, git_run)
         try:
             runner.run(
                 private,
@@ -262,4 +264,5 @@ def _reuse_ready(
         base_snapshot=snapshot,
         _host_root=host,
         _git_binary=git_binary,
+        _git_run=git_run,
     )

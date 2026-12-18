@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from typing import Callable
 
 from .identity import canonical_mode as _canonical_mode
 from .sandbox_write_git import (
@@ -96,6 +97,7 @@ def materialize_sandbox_candidate(
     max_total_bytes: int = MAX_TOTAL_BYTES,
     max_file_bytes: int = MAX_FILE_BYTES,
     git_binary: str | None = None,
+    git_run: Callable[..., bytes] | None = None,
 ) -> SandboxCandidate:
     """把 ``scope`` 的可读普通文件复制到私有副本并建立精确字节基线。
 
@@ -111,7 +113,7 @@ def materialize_sandbox_candidate(
     file_limit = _positive_limit(max_files, "invalid_sandbox_write_limit")
     total_limit = _positive_limit(max_total_bytes, "invalid_sandbox_write_limit")
     file_size_limit = _positive_limit(max_file_bytes, "invalid_sandbox_write_limit")
-    git = _resolve_git(git_binary)
+    git = _resolve_git(git_binary) if git_run is None else ""
     host_digest = _host_identity_digest(host)
 
     entries = _enumerate_scope(scope)
@@ -140,6 +142,7 @@ def materialize_sandbox_candidate(
                 git,
                 marker,
                 workspace_ref,
+                git_run=git_run,
             )
         if state != "initializing":
             raise SandboxWriteError("sandbox_workspace_corrupt")
@@ -149,7 +152,7 @@ def materialize_sandbox_candidate(
 
     _ensure_directory(private)
     with tempfile.TemporaryDirectory(prefix="koawa-sandbox-git-") as home:
-        runner = _GitRunner(git, home)
+        runner = _GitRunner(git, home, git_run)
         _init_private_repository(runner, private)
         _write_marker(
             private,
@@ -211,7 +214,8 @@ def materialize_sandbox_candidate(
         snapshot_ref = _snapshot_ref(snapshot)
         baseline_ref = _build_baseline(runner, private, snapshot)
         _verify_baseline(runner, private, baseline_ref, snapshot)
-    _chmod_private_git(private)
+    if git_run is None:
+        _chmod_private_git(private)
     current = _scan_tree(private)
     if current != snapshot:
         raise SandboxWriteError("sandbox_input_changed")
@@ -229,6 +233,7 @@ def materialize_sandbox_candidate(
         base_snapshot=snapshot,
         _host_root=host,
         _git_binary=git,
+        _git_run=git_run,
     )
     _write_marker(
         private,

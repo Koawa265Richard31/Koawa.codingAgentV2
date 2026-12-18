@@ -588,6 +588,7 @@ def build_verified_coding_tool_registry(
     workspace_scope: Mapping[str, str] | None = None,
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     include_repository_wide_tools: bool = True,
+    workspace_tools=None,
 ) -> CodingToolRegistry:
     """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。
 
@@ -631,26 +632,43 @@ def build_verified_coding_tool_registry(
             limits=verification_limits,
         )
         registry = CodingToolRegistry(resolver, verification, git)
-        register_repository_tools(
-            registry,
-            resolver,
-            limits=repository_limits,
-            read_gate=read_gate,
-            list_gate=list_gate,
-            search_gate=search_gate,
-        )
-        register_patch_tool(
-            registry,
-            workspace_root,
-            resolver,
-            limits=patch_limits,
-            fault_injector=fault_injector,
-            protected_paths=git.protected_paths,
-            protected_patterns=protected_patterns,
-            observer=verification.record_patch,
-            path_gate=write_gate,
-            workspace_scope=workspace_scope,
-        )
+        if workspace_tools is None:
+            register_repository_tools(
+                registry,
+                resolver,
+                limits=repository_limits,
+                read_gate=read_gate,
+                list_gate=list_gate,
+                search_gate=search_gate,
+            )
+            register_patch_tool(
+                registry,
+                workspace_root,
+                resolver,
+                limits=patch_limits,
+                fault_injector=fault_injector,
+                protected_paths=git.protected_paths,
+                protected_patterns=protected_patterns,
+                observer=verification.record_patch,
+                path_gate=write_gate,
+                workspace_scope=workspace_scope,
+            )
+        else:
+            if any(
+                gate is not None
+                for gate in (read_gate, list_gate, search_gate, write_gate, fault_injector)
+            ):
+                # 宿主闸门在容器里不生效:读/写范围由候选副本的内容决定。
+                raise ToolConfigurationError("sandbox_workspace_tool_gate_not_supported")
+            workspace_tools.register(
+                registry,
+                verification,
+                repository_limits=repository_limits,
+                patch_limits=patch_limits,
+                protected_patterns=protected_patterns,
+                workspace_scope=workspace_scope,
+                include_repository_wide_tools=include_repository_wide_tools,
+            )
         _register_verification_tools(
             registry,
             runner,
@@ -665,7 +683,7 @@ def build_verified_coding_tool_registry(
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
-        if include_repository_wide_tools:
+        if include_repository_wide_tools and workspace_tools is None:
             register_repo_map_tool(registry, resolver)
         # RT-1 control-exercise additions register here, before the first
         # definitions() call seals the catalog (e.g. the frozen loopback

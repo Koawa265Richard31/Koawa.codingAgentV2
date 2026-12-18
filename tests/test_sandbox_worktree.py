@@ -30,6 +30,7 @@ from koawa_agent_v2.sandbox.protocol import (
 )
 from koawa_agent_v2.sandbox.runtime import (
     DockerCommandRunner,
+    _container_security_matches,
     resolve_workspace_mount,
     workspace_mount_argument,
 )
@@ -548,6 +549,165 @@ class DockerCreateArgumentsMountTest(unittest.TestCase):
             f"type=bind,src={workspace.candidate_dir},dst=/workspace,readonly",
             arguments[arguments.index("--mount") + 1],
         )
+
+
+class ToolMountTest(unittest.TestCase):
+    """sandbox_write 仓库工具的只读附加挂载(#52):创建参数与启动后的核对。"""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory(prefix="koawa-tool-mount-")
+        self.addCleanup(self._directory.cleanup)
+        base = Path(self._directory.name)
+        self.base = base
+        self.root, self.code, self.request = base / "candidate", base / "code", base / "request"
+        for path in (self.root, self.code, self.request):
+            path.mkdir()
+        (self.request / "request.json").write_text("{}", encoding="utf-8")
+        self.limits = SandboxLimits()
+        self.mounts = (
+            (self.code.resolve(), "/koawa-code/koawa_agent_v2"),
+            (self.request.resolve(), "/koawa-request"),
+        )
+        # `_WORKER_PROFILE` 来自 sandbox.workspace_tools;真实的工作 profile。
+        from koawa_agent_v2.sandbox.workspace_tools import _WORKER_PROFILE
+
+        self.profile = _WORKER_PROFILE
+
+    def _runner(self) -> DockerCommandRunner:
+        runner = object.__new__(DockerCommandRunner)
+        runner._root = self.root.resolve()
+        runner._image_id = "sha256:" + "a" * 64
+        runner._limits = self.limits
+        runner._workspace_writable = True
+        return runner
+
+    def _allocation(self) -> SandboxAllocation:
+        return SandboxAllocation(
+            allocation_id=uuid4(),
+            owner_execution_id=uuid4(),
+            owner_nonce="b" * 64,
+            image_id="sha256:" + "a" * 64,
+            mount_digest=resolve_workspace_mount(self.root)[1],
+            profile_digest="d" * 64,
+            command_digest="e" * 64,
+            deadline_at=datetime.now(timezone.utc),
+        )
+
+    def _inspected(self, allocation: SandboxAllocation) -> dict:
+        """一份通过核对的 `docker inspect`,挂载部分由各用例改写。"""
+
+        limits = self.limits
+        return {
+            "Id": "c" * 64,
+            "Name": f"/koawa-v2-{allocation.allocation_id.hex}",
+            "Image": allocation.image_id,
+            "Path": self.profile.argv[0],
+            "Args": list(self.profile.argv[1:]),
+            "Config": {
+                "Labels": {name: value for name, value in allocation.expected_labels},
+                "User": "65532:65532",
+                "WorkingDir": self.profile.working_directory,
+                "Env": [f"{name}={value}" for name, value in self.profile.environment],
+            },
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": True,
+                "PidsLimit": limits.pids_limit,
+                "NanoCpus": int(limits.cpus * 1_000_000_000),
+                "Memory": limits.memory_bytes,
+                "MemorySwap": limits.memory_bytes,
+                "Init": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "LogConfig": {"Type": "none"},
+                "Tmpfs": {
+                    "/tmp": f"rw,noexec,nosuid,nodev,size={limits.tmpfs_bytes},mode=1777"
+                },
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": str(self.root.resolve()),
+                 "Destination": "/workspace", "RW": True},
+                {"Type": "bind", "Source": str(self.mounts[0][0]),
+                 "Destination": "/koawa-code/koawa_agent_v2", "RW": False},
+                {"Type": "bind", "Source": str(self.mounts[1][0]),
+                 "Destination": "/koawa-request", "RW": False},
+            ],
+        }
+
+    def _matches(self, inspected: dict, allocation: SandboxAllocation, mounts=None) -> bool:
+        return _container_security_matches(
+            inspected, allocation, self.profile, self.limits,
+            workspace_writable=True,
+            readonly_mounts=self.mounts if mounts is None else mounts,
+        )
+
+    def test_create_arguments_mount_the_tool_inputs_readonly(self) -> None:
+        arguments = self._runner()._create_arguments(
+            self.profile, self._allocation(), readonly_mounts=self.mounts
+        )
+        mounts = [
+            value for index, value in enumerate(arguments)
+            if index and arguments[index - 1] == "--mount"
+        ]
+        self.assertEqual(3, len(mounts))
+        self.assertIn(f"type=bind,src={self.root.resolve()},dst=/workspace", mounts)
+        self.assertIn(
+            f"type=bind,src={self.mounts[0][0]},dst=/koawa-code/koawa_agent_v2,readonly", mounts
+        )
+        self.assertIn(
+            f"type=bind,src={self.mounts[1][0]},dst=/koawa-request,readonly", mounts
+        )
+        self.assertEqual("none", arguments[arguments.index("--network") + 1])
+        self.assertIn("--read-only", arguments)
+
+    def test_mount_destinations_are_a_closed_set(self) -> None:
+        profile = SandboxCommandProfile("unit", ("/bin/true",))
+        for note, mounts in (
+            ("重复目标", ((self.code, "/koawa-request"), (self.request, "/koawa-request"))),
+            ("集合之外", ((self.request, "/etc"),)),
+            ("目标不是精确匹配", ((self.request, "/koawa-request/nested"),)),
+            ("代码挂载的包根不对", ((self.code, "/koawa-code"),)),
+        ):
+            with self.subTest(note=note):
+                with self.assertRaises(SandboxError) as caught:
+                    self._runner()._run_profile(profile, uuid4(), None, readonly_mounts=mounts)
+                self.assertEqual("invalid_sandbox_tool_mount", caught.exception.code)
+
+    def test_manifest_profiles_refuse_tool_mounts(self) -> None:
+        manifest = SimpleNamespace(
+            workspace_manifest=("app.py",), scratch_policy_ref="policy-1"
+        )
+        with self.assertRaises(SandboxError) as caught:
+            self._runner()._run_profile(manifest, uuid4(), None, readonly_mounts=self.mounts)
+        self.assertEqual("sandbox_manifest_mount_conflict", caught.exception.code)
+
+    def test_the_started_container_must_show_exactly_the_requested_mounts(self) -> None:
+        allocation = self._allocation()
+        self.assertTrue(self._matches(self._inspected(allocation), allocation))
+
+    def test_tampered_mounts_fail_the_check(self) -> None:
+        other = self.base / "other"
+        other.mkdir()
+        allocation = self._allocation()
+        inspected = self._inspected(allocation)
+        workspace, code, request = inspected["Mounts"]
+        for note, mounts in (
+            ("代码目录变成可写", [workspace, {**code, "RW": True}, request]),
+            ("请求目录变成可写", [workspace, code, {**request, "RW": True}]),
+            ("代码目录指向别处", [workspace, {**code, "Source": str(other)}, request]),
+            ("多出一个挂载", [*inspected["Mounts"], {
+                "Type": "bind", "Source": str(other), "Destination": "/etc", "RW": False}]),
+            ("少一个挂载", [workspace, code]),
+        ):
+            with self.subTest(note=note):
+                self.assertFalse(
+                    self._matches({**inspected, "Mounts": mounts}, allocation)
+                )
+
+        # 对照:不声明附加挂载的调用方(测试、shell)不因此被拒——拒绝来自新参数。
+        extra = [*inspected["Mounts"], {
+            "Type": "bind", "Source": str(other), "Destination": "/etc", "RW": False}]
+        self.assertTrue(self._matches({**inspected, "Mounts": extra}, allocation, mounts=()))
 
 
 if __name__ == "__main__":

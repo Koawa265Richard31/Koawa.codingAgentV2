@@ -14,7 +14,7 @@ import json
 import os
 from pathlib import Path
 
-from .sandbox_write_models import SandboxWriteError, _GIT_DIRECTORY
+from .sandbox_write_models import SandboxWriteError, _GIT_DIRECTORY, _MARKER_NAME
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -50,6 +50,10 @@ def _chmod_private_git(root: Path) -> None:
         for directory, _names, files in os.walk(dot_git):
             os.chmod(directory, 0o777)
             for name in files:
+                if Path(directory) == dot_git and name == _MARKER_NAME:
+                    # The host owns the candidate's state marker and gives it
+                    # its final permissions when publishing it.
+                    continue
                 os.chmod(Path(directory) / name, 0o666)
     except OSError:
         raise SandboxWriteError("sandbox_write_failed") from None
