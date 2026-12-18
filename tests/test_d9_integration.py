@@ -11,7 +11,7 @@ from threading import Barrier
 from typing import TypeAlias
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.approval_service import (
+from koawa_agent_v2.authorization.approval_service import (
     ApprovalService,
     ApprovalStatus,
 )
@@ -30,6 +30,7 @@ from koawa_agent_v2.ledger import (
     READ_ONLY_PROFILE,
     ToolLedgerError,
     ToolExecutionState,
+    ToolLedgerConflict,
     ToolLedgerStore,
     ToolOutcomeBlocked,
     logical_execution_id,
@@ -51,7 +52,7 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.policy import (
+from koawa_agent_v2.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -489,6 +490,70 @@ class D9PolicyIntegrationTest(unittest.TestCase):
         self.assertEqual(1, handler.calls)
         record = self.ledger.load(first_ticket.record.execution_id)
         self.assertEqual(ToolExecutionState.SUCCEEDED, record.state)
+
+    def test_same_run_duplicate_reaching_gate_after_winner_finished_is_already_executed(
+        self,
+    ) -> None:
+        """Sequential form of the race in the test above.
+
+        Both tickets are issued before either runs, so the loser's snapshot is
+        the winner's CLAIMED record.  When the winner has committed by the
+        time the loser reaches the one-shot gate, the loser must observe the
+        same outcome as a loser that arrives mid-flight - not a fence
+        conflict, which would claim different semantics for the same claim.
+        """
+        handler = CountingHandler()
+        first_executor, _ = self.build_executor(handler, Decision.ALLOW)
+        second_executor, _ = self.build_executor(handler, Decision.ALLOW)
+        _, call, context = self.direct_call("same-run-late-loser")
+        first_ticket = first_executor.authorize(call, context=context)
+        second_ticket = second_executor.authorize(call, context=context)
+        self.assertEqual(
+            first_ticket.record.claim_token, second_ticket.record.claim_token,
+        )
+
+        first = first_executor.execute_authorized(first_ticket)
+
+        self.assertEqual("probe:7", first.content)
+        with self.assertRaises(ToolOutcomeBlocked) as raised:
+            second_executor.execute_authorized(second_ticket)
+        self.assertEqual("tool_claim_already_executed", raised.exception.code)
+        self.assertEqual(1, handler.calls)
+        record = self.ledger.load(first_ticket.record.execution_id)
+        self.assertEqual(ToolExecutionState.SUCCEEDED, record.state)
+
+    def test_finished_claim_fence_still_rejects_other_run_and_forged_snapshot(
+        self,
+    ) -> None:
+        """Mapping a finished claim to "already executed" must not loosen the
+        fence: another run, or a snapshot carrying a claim token that was
+        never issued, is still a fence conflict."""
+        handler = CountingHandler()
+        first_executor, _ = self.build_executor(handler, Decision.ALLOW)
+        second_executor, _ = self.build_executor(handler, Decision.ALLOW)
+        _, call, context = self.direct_call("same-run-finished-fence")
+        first_ticket = first_executor.authorize(call, context=context)
+        second_ticket = second_executor.authorize(call, context=context)
+        first_executor.execute_authorized(first_ticket)
+
+        with self.assertRaises(ToolLedgerConflict) as other_run:
+            self.approvals.begin_execution(
+                second_ticket.record,
+                second_ticket.action,
+                context=replace(context, run_id=uuid4()),
+            )
+        self.assertEqual(
+            "authorized_execution_fence_rejected", other_run.exception.code,
+        )
+        forged = replace(second_ticket.record, claim_token=uuid4())
+        with self.assertRaises(ToolLedgerConflict) as forged_token:
+            self.approvals.begin_execution(
+                forged, second_ticket.action, context=context,
+            )
+        self.assertEqual(
+            "authorized_execution_fence_rejected", forged_token.exception.code,
+        )
+        self.assertEqual(1, handler.calls)
 
     def test_terminal_result_is_not_released_after_principal_or_policy_drift(self) -> None:
         handler = CountingHandler()

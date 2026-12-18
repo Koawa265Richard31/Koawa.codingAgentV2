@@ -18,20 +18,10 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from ..control.event_store import StreamId
+from ..errors import AgentError
 
 
-_STABLE_CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
 _SCOPE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
-
-
-class AgentError(RuntimeError):
-    """Stable, content-free D11 control-plane failure."""
-
-    def __init__(self, code: str) -> None:
-        if not isinstance(code, str) or not _STABLE_CODE.fullmatch(code):
-            raise ValueError("invalid agent error code")
-        self.code = code
-        super().__init__(code)
 
 
 class AgentState(StrEnum):
@@ -42,6 +32,14 @@ class AgentState(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     ORPHANED = "orphaned"
+
+
+# States after which a mailbox must never accept another dispatch.  Kept next
+# to AgentState so control/message_service/dispatch share one definition
+# instead of re-listing the terminal triple per call site.
+TERMINAL_AGENT_STATES = frozenset(
+    {AgentState.COMPLETED, AgentState.FAILED, AgentState.CANCELLED}
+)
 
 
 class ContextMode(StrEnum):
@@ -76,6 +74,10 @@ class AgentRecord:
     result_digest: str | None = None
     legacy_spawn: bool = False
     change_scope: tuple[str, ...] = ()
+    #: 工具面：空元组 = 不限制（沿用父级的已注册目录）；非空 = 该 Agent 的
+    #: 回合只能使用名单内的工具。与 ``change_scope`` 一样是派单时复核的持久
+    #: 权限事实：子 Agent 的名单必须是父名单的子集。
+    tool_scope: tuple[str, ...] = ()
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -124,7 +126,25 @@ class AgentRecord:
             "result_digest": self.result_digest,
             "legacy_spawn": self.legacy_spawn,
             "change_scope": list(self.change_scope),
+            "tool_scope": list(self.tool_scope),
         }
+
+
+def tool_scope_within(
+    child_scope: tuple[str, ...], parent_scope: tuple[str, ...]
+) -> bool:
+    """Whether every tool the child may use is also allowed by the parent.
+
+    Same algebra as the dispatch-time ``change_scope`` check: an empty parent
+    scope is unrestricted and covers any child; an empty child scope is itself
+    unrestricted, so a restricted parent may not delegate it.
+    """
+
+    if not isinstance(parent_scope, tuple) or not isinstance(child_scope, tuple):
+        return False
+    if not parent_scope:
+        return True
+    return bool(child_scope) and set(child_scope).issubset(parent_scope)
 
 
 def _require_uuid(payload: Mapping[str, Any], key: str) -> UUID | None:
@@ -251,15 +271,16 @@ def rebuild_agent(
         if event.event_type == "agent.spawned.v2":
             if record is not None or event.stream_version != 0:
                 raise AgentError("corrupt_agent_stream")
-            # change_scope is the one optional v2 key: streams written before
-            # the delegation scope existed replay without it (record default
-            # ()), the same way spawned.v1 replay leaves the newer fields on
-            # their dataclass defaults.  Any other unknown or missing field
+            # change_scope / tool_scope are the optional v2 keys: streams written
+            # before the delegation scopes existed replay without them (record
+            # default ()), the same way spawned.v1 replay leaves the newer fields
+            # on their dataclass defaults.  Any other unknown or missing field
             # still corrupts the stream.
             _exact_keys(
                 payload,
                 _SPAWNED_V2_KEYS
-                | ({"change_scope"} if "change_scope" in payload else set()),
+                | ({"change_scope"} if "change_scope" in payload else set())
+                | ({"tool_scope"} if "tool_scope" in payload else set()),
             )
             parent = _require_uuid(payload, "parent_agent_id")
             root = _require_uuid(payload, "root_agent_id")
@@ -295,6 +316,7 @@ def rebuild_agent(
                 capacity_reservation_id=capacity_reservation,
                 budget_reservation_id=budget_reservation,
                 change_scope=tuple(sorted(payload.get("change_scope", ()))),
+                tool_scope=tuple(sorted(payload.get("tool_scope", ()))),
             )
             continue
         if record is None or event.stream_version != record.version + 1:

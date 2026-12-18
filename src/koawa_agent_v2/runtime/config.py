@@ -11,6 +11,7 @@ original public surface (the types are shared objects, not redefined).
 
 from __future__ import annotations
 
+from ..mode_names import WorkspaceMode
 from .config_credentials import resolve_api_key, resolve_canary_key
 from .config_loading import (
     CONFIG_MAX_BYTES,
@@ -24,6 +25,7 @@ from .config_models import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
+    McpUserTrustAuthorization,
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -32,4 +34,5 @@ from .config_models import (
     SandboxConfig,
     SandboxRunner,
     TestProfileConfig,
+    WorkspaceWriteConfig,
 )

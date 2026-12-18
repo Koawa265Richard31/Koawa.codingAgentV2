@@ -8,10 +8,14 @@ import unittest
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import UUID
 
 from koawa_agent_v2.model.protocol import (
     AssistantTextItem,
     FinishReason,
+    InstructionMessage,
+    InstructionRole,
     ItemCompleted,
     ItemStarted,
     ModelRequest,
@@ -33,7 +37,10 @@ from koawa_agent_v2.runtime.config import (
     SandboxConfig,
     SandboxRunner,
     TestProfileConfig,
+    WorkspaceMode,
 )
+from koawa_agent_v2.runtime.modes.model_context import model_instructions
+from koawa_agent_v2.verification.runner import CommandProfile, RepositoryTrust, TrustedCommandRunner
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -337,6 +344,175 @@ class RuntimeAssemblyTest(unittest.TestCase):
             event_types = {event.event_type for event in events}
             self.assertIn("tool.execution-prepared.v1", event_types)
             self.assertIn("tool.execution-succeeded.v1", event_types)
+
+    def test_workspace_instruction_names_each_mode_and_bound_target(self) -> None:
+        for mode, target in (
+            (WorkspaceMode.READ_ONLY, "none"),
+            (WorkspaceMode.SANDBOX_WRITE, "sandbox_candidate"),
+            (WorkspaceMode.WORKSPACE_WRITE, "candidate_worktree"),
+            (WorkspaceMode.USER_TRUST, "host_workspace"),
+        ):
+            with self.subTest(mode=mode):
+                system, mode_instruction = model_instructions("Test instruction.", mode)
+                self.assertIs(system.role, InstructionRole.SYSTEM)
+                self.assertIs(mode_instruction.role, InstructionRole.DEVELOPER)
+                self.assertIn(f"Runtime workspace mode: {mode.value}.", mode_instruction.content)
+                self.assertIn(f"Write target: {target}.", mode_instruction.content)
+        self.assertEqual(
+            (InstructionMessage(InstructionRole.SYSTEM, "Test instruction."),),
+            model_instructions("Test instruction.", None),
+        )
+
+    def test_sandbox_model_sees_candidate_and_then_operator_delivery(self) -> None:
+        class RecordingModel(_RepairModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.requests = []
+
+            def stream(self, request: ModelRequest) -> Iterable[ModelStreamEvent]:
+                self.requests.append(request)
+                if self.round < 8:
+                    return super().stream(request)
+                return _stream(
+                    request,
+                    AssistantTextItem(0, "delivery", "Delivery status received."),
+                    FinishReason.STOP,
+                    f"delivery-{len(self.requests)}",
+                )
+
+        with TemporaryDirectory(prefix="koawa-mode-context-") as temporary:
+            base = Path(temporary)
+            root = base / "repo"
+            root.mkdir()
+            file = root / "app.py"
+            broken = "def add(left, right):\n    return left - right\n"
+            file.write_text(broken, encoding="utf-8")
+            (root / "test_app.py").write_text(
+                "import unittest\n"
+                "from app import add\n\n"
+                "class AppTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(5, add(2, 3))\n",
+                encoding="utf-8",
+            )
+            _init_repo(root)
+            argv = (str(Path(sys.executable).resolve()), "-B", "-m", "unittest", "test_app")
+            profile = TestProfileConfig(
+                "unit", ("/usr/local/bin/python", *argv[1:]),
+                profile_version="v1",
+                release_mode="detailed",
+                audience_policy_ref="audience/fixture",
+                environment_ref="env/fixture-host",
+                scratch_policy_ref="scratch/fixture",
+            )
+            config = RuntimeConfig(
+                repo=root,
+                db=base / "state" / "agent.sqlite3",
+                provider=ProviderConfig("http://127.0.0.1:1/v1", "P0_TEST_KEY", "test-model"),
+                sandbox=SandboxConfig(
+                    runner=SandboxRunner.DOCKER, image_id="sha256:" + "a" * 64,
+                ),
+                test_profiles=(profile,),
+                policy=PolicyConfig(),
+                system_prompt="Repair the failing test and finalize evidence.",
+                workspace_mode=WorkspaceMode.SANDBOX_WRITE,
+            )
+            model = RecordingModel()
+
+            def run_fixture_tests(candidate, *args, **kwargs):
+                return TrustedCommandRunner(
+                    candidate,
+                    (CommandProfile(
+                        "unit", argv,
+                        profile_version="v1",
+                        release_mode="detailed",
+                        audience_policy_ref="audience/fixture",
+                        environment_ref="env/fixture-host",
+                        scratch_policy_ref="scratch/fixture",
+                    ),),
+                    trust=RepositoryTrust.BUILTIN_FIXTURE,
+                )
+
+            with (
+                patch("koawa_agent_v2.runtime.assembly.DockerCommandRunner", run_fixture_tests),
+                AppRuntime(config, model_client=model) as app,
+            ):
+                outcome = app.run("make tests pass")
+                self.assertTrue(outcome.ok, outcome.to_json())
+                self.assertIn("Runtime workspace mode: sandbox_write.", model.requests[0].input_items[1].content)
+                self.assertIn("Write target: sandbox_candidate.", model.requests[0].input_items[1].content)
+                patch_receipt, _ = _result(model.requests[-1], "patch")
+                self.assertEqual("sandbox_candidate", patch_receipt["workspace"]["write_target"])
+                self.assertFalse(patch_receipt["workspace"]["host_workspace_updated"])
+                final_receipt, _ = _result(model.requests[-1], "finalize")
+                self.assertEqual("passed", final_receipt["test"]["outcome"])
+                self.assertEqual("not_applied", final_receipt["workspace"]["host_delivery_status"])
+                self.assertEqual(broken, file.read_text(encoding="utf-8"))
+
+                def latest_delivery():
+                    item = next(
+                        value for value in model.requests[-1].input_items
+                        if isinstance(value, InstructionMessage)
+                        and value.role is InstructionRole.DEVELOPER
+                        and value.content.startswith("Runtime delivery receipt")
+                    )
+                    self.assertNotIn(str(root), item.content)
+                    return json.loads(item.content.split("\n", 1)[1])
+
+                prepared = app.prepare_delivery(
+                    integration_receipt_ref="sandbox-test-fixture", test_passed=True,
+                )
+                self.assertTrue(prepared.ok, prepared.payload)
+                self.assertTrue(app.chat("What is pending?").ok)
+                self.assertEqual("pending", latest_delivery()["approval_status"])
+                self.assertEqual("not_applied", latest_delivery()["writeback_status"])
+
+                denied = app.resolve_approval(
+                    prepared.payload["request_id"],
+                    False,
+                    expected_version=prepared.payload["approval_version"],
+                )
+                self.assertTrue(denied.ok, denied.to_json())
+                self.assertEqual(broken, file.read_text(encoding="utf-8"))
+                self.assertTrue(app.chat("What did the user decide?").ok)
+                self.assertEqual("denied", latest_delivery()["approval_status"])
+                self.assertEqual("not_applied", latest_delivery()["writeback_status"])
+
+                prepared = app.prepare_delivery(
+                    integration_receipt_ref="sandbox-test-fixture", test_passed=True,
+                )
+                self.assertTrue(prepared.ok, prepared.to_json())
+                request_id = UUID(prepared.payload["request_id"])
+                granted = app.assembled.approvals.resolve_subject(
+                    request_id,
+                    True,
+                    expected_version=prepared.payload["approval_version"],
+                    approver_principal_id="operator",
+                )
+                self.assertTrue(app.chat("Has the granted patch been written back?").ok)
+                self.assertEqual("approved", latest_delivery()["approval_status"])
+                self.assertEqual("unconfirmed", latest_delivery()["writeback_status"])
+                self.assertEqual(broken, file.read_text(encoding="utf-8"))
+
+                applied = app.resolve_approval(request_id, True, expected_version=granted.version)
+                self.assertTrue(applied.ok, applied.payload)
+                self.assertIn("left + right", file.read_text(encoding="utf-8"))
+                self.assertTrue(app.chat("Has the host workspace been updated?").ok)
+                delivery = latest_delivery()
+                self.assertEqual(prepared.payload["patch_digest"], delivery["patch_digest"])
+                self.assertEqual("approved", delivery["approval_status"])
+                self.assertEqual("applied", delivery["writeback_status"])
+                self.assertIs(delivery["current_candidate_matches"], True)
+
+                candidate = Path(app._ensure_execution_plane().sandbox_write_mode.candidate_root)
+                (candidate / "app.py").write_text(
+                    broken.replace("left - right", "left + right + 1"),
+                    encoding="utf-8",
+                )
+                self.assertTrue(app.chat("Is the new candidate covered?").ok)
+                delivery = latest_delivery()
+                self.assertIs(delivery["current_candidate_matches"], False)
+                self.assertEqual(prepared.payload["patch_digest"], delivery["patch_digest"])
 
     def test_non_git_repo_fails_with_clear_code(self) -> None:
         """非 git 目录装配时报 not_a_git_repository，而不是模糊的 runtime_assembly_failed。"""

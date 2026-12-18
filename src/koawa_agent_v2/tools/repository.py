@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import fnmatch
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
-from .errors import ToolConfigurationError, tool_error_result
+from .errors import ToolConfigurationError, ToolRegistryError, tool_error_result
 from .registry import ToolRegistry
 from .schema import ToolSpec
 from .workspace import (
@@ -25,6 +25,8 @@ from .workspace import (
     WorkspacePathResolver,
 )
 
+
+PathGate = Callable[[str], ToolExecutionResult | None]
 
 _DEFAULT_SKIPPED_DIRECTORIES = frozenset({".git", ".hg", ".svn", "__pycache__"})
 _MIN_RESULT_BUDGET = 512
@@ -261,6 +263,9 @@ def build_repository_tool_registry(
     workspace_root: str | Path,
     *,
     limits: RepositoryToolLimits | None = None,
+    read_gate: PathGate | None = None,
+    list_gate: PathGate | None = None,
+    search_gate: PathGate | None = None,
 ) -> RepositoryToolRegistry:
     """为一个已存在的 workspace root 构建只读、未 seal 的 Registry。"""
     limits = limits or RepositoryToolLimits()
@@ -273,7 +278,14 @@ def build_repository_tool_registry(
     )
     try:
         registry = RepositoryToolRegistry(resolver)
-        register_repository_tools(registry, resolver, limits=limits)
+        register_repository_tools(
+            registry,
+            resolver,
+            limits=limits,
+            read_gate=read_gate,
+            list_gate=list_gate,
+            search_gate=search_gate,
+        )
         return registry
     except BaseException:
         resolver.close()
@@ -285,8 +297,17 @@ def register_repository_tools(
     resolver: WorkspacePathResolver,
     *,
     limits: RepositoryToolLimits | None = None,
+    read_gate: PathGate | None = None,
+    list_gate: PathGate | None = None,
+    search_gate: PathGate | None = None,
 ) -> None:
-    """把 D3 三个工具接到调用方 Registry，供 D4 组合完整 Coding catalog。"""
+    """把 D3 三个工具接到调用方 Registry，供 D4 组合完整 Coding catalog。
+
+    三个 ``*_gate`` 都是可选的路径门：在控制路径过滤与 resolver 访问之前执行，
+    返回 :class:`ToolExecutionResult` 表示直接采用该结果，返回 ``None`` 表示放行。
+    ``read_file`` 与 ``list_files`` / ``search_text`` 分别使用自己的门，便于调用方
+    按文件/目录语义校验读取范围。
+    """
     if not isinstance(registry, ToolRegistry):
         raise TypeError("registry must be ToolRegistry")
     if not isinstance(resolver, WorkspacePathResolver):
@@ -294,11 +315,51 @@ def register_repository_tools(
     limits = limits or RepositoryToolLimits()
     if not isinstance(limits, RepositoryToolLimits):
         raise TypeError("limits must be RepositoryToolLimits")
-    tools = _RepositoryTools(resolver, limits)
+    for name, gate in (
+        ("read_gate", read_gate),
+        ("list_gate", list_gate),
+        ("search_gate", search_gate),
+    ):
+        if gate is not None and not callable(gate):
+            raise TypeError(f"{name} must be callable or None")
+    tools = _RepositoryTools(
+        resolver,
+        limits,
+        read_path_gate=read_gate,
+        list_path_gate=list_gate,
+        search_path_gate=search_gate,
+    )
     read_spec, list_spec, search_spec = repository_tool_specs(limits)
     registry.register(read_spec, tools.read_file)
     registry.register(list_spec, tools.list_files)
     registry.register(search_spec, tools.search_text)
+
+
+def register_read_file_tool(
+    registry: ToolRegistry,
+    resolver: WorkspacePathResolver,
+    *,
+    limits: RepositoryToolLimits | None = None,
+    path_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+) -> None:
+    """只注册 ``read_file``，可选在路径进入 resolver 前插入读取范围 gate。
+
+    gate 接收模型给出的原始相对路径；返回 :class:`ToolExecutionResult` 表示
+    直接采用该结果，返回 ``None`` 表示放行。gate 必须先于控制路径过滤和任何
+    文件系统访问执行，因此越界路径不会触发 resolver 读取。
+    """
+    if not isinstance(registry, ToolRegistry):
+        raise TypeError("registry must be ToolRegistry")
+    if not isinstance(resolver, WorkspacePathResolver):
+        raise TypeError("resolver must be WorkspacePathResolver")
+    limits = limits or RepositoryToolLimits()
+    if not isinstance(limits, RepositoryToolLimits):
+        raise TypeError("limits must be RepositoryToolLimits")
+    if path_gate is not None and not callable(path_gate):
+        raise TypeError("path_gate must be callable or None")
+    tools = _RepositoryTools(resolver, limits, read_path_gate=path_gate)
+    read_spec = repository_tool_specs(limits)[0]
+    registry.register(read_spec, tools.read_file)
 
 
 class RepositoryToolRegistry(ToolRegistry):
@@ -333,9 +394,32 @@ class _RepositoryTools:
         self,
         resolver: WorkspacePathResolver,
         limits: RepositoryToolLimits,
+        *,
+        read_path_gate: PathGate | None = None,
+        list_path_gate: PathGate | None = None,
+        search_path_gate: PathGate | None = None,
     ) -> None:
+        for name, gate in (
+            ("read_path_gate", read_path_gate),
+            ("list_path_gate", list_path_gate),
+            ("search_path_gate", search_path_gate),
+        ):
+            if gate is not None and not callable(gate):
+                raise TypeError(f"{name} must be callable or None")
         self._resolver = resolver
         self._limits = limits
+        self._read_path_gate = read_path_gate
+        self._list_path_gate = list_path_gate
+        self._search_path_gate = search_path_gate
+
+    @staticmethod
+    def _gate(gate: PathGate | None, path: str) -> ToolExecutionResult | None:
+        if gate is None:
+            return None
+        gated = gate(path)
+        if gated is not None and not isinstance(gated, ToolExecutionResult):
+            raise ToolRegistryError("invalid_tool_handler_result")
+        return gated
 
     def read_file(
         self,
@@ -344,6 +428,9 @@ class _RepositoryTools:
         context: ToolExecutionContext,
     ) -> ToolExecutionResult:
         del context
+        gated = self._gate(self._read_path_gate, arguments.path)
+        if gated is not None:
+            return gated
         if _is_control_path(arguments.path):
             return tool_error_result("repository_control_path_forbidden")
         try:
@@ -402,6 +489,9 @@ class _RepositoryTools:
         context: ToolExecutionContext,
     ) -> ToolExecutionResult:
         del context
+        gated = self._gate(self._list_path_gate, arguments.path)
+        if gated is not None:
+            return gated
         if _is_control_path(arguments.path):
             return tool_error_result("repository_control_path_forbidden")
         state = _WalkState()
@@ -472,6 +562,9 @@ class _RepositoryTools:
         context: ToolExecutionContext,
     ) -> ToolExecutionResult:
         del context
+        gated = self._gate(self._search_path_gate, arguments.path)
+        if gated is not None:
+            return gated
         if _is_control_path(arguments.path):
             return tool_error_result("repository_control_path_forbidden")
         state = _WalkState()

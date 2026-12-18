@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 
 
 @dataclass(frozen=True, slots=True)

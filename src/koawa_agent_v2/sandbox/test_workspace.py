@@ -25,6 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
+from ..path_rules import is_within
+
 MAX_MANIFEST_ENTRIES = 64
 MAX_ENTRY_BYTES = 2 * 1024 * 1024
 _TOTAL_BYTES_BUDGET = 16 * 1024 * 1024
@@ -71,8 +73,8 @@ def validate_manifest(root: Path, manifest: Sequence[str]) -> tuple[Path, ...]:
             resolved_root = root.resolve(strict=True)
         except OSError:
             raise WorkspaceError("workspace_manifest_source_invalid") from None
-        if resolved_source != resolved_root and (
-            resolved_root not in resolved_source.parents
+        if not is_within(
+            os.fspath(resolved_source), os.fspath(resolved_root)
         ):
             raise WorkspaceError("workspace_manifest_escape")
         size = source.stat().st_size

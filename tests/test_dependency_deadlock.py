@@ -588,7 +588,7 @@ class ProtectedTestSurfaceConfigTest(unittest.TestCase):
                 "api_key_env": "SF_CodingAgentTestKey",
                 "model": "Qwen/Qwen3-8B",
             },
-            "sandbox": {"runner": "host", "allow_unisolated_execution": True},
+            "sandbox": {"runner": "host", "host_trust": "user_confirmed"},
             "test_profiles": [
                 {
                     "profile_id": "unit",
@@ -619,14 +619,22 @@ class ProtectedTestSurfaceConfigTest(unittest.TestCase):
             "verification_requires_protected_tests", raised.exception.code
         )
 
-    def test_host_runner_requires_explicit_opt_in(self) -> None:
+    def test_host_runner_trust_is_not_granted_by_legacy_flag_or_free_text(
+        self,
+    ) -> None:
+        # #33 之后宿主 runner 的信任只由 host_trust 的枚举值表达:旧的布尔开关
+        # 不再被接受,随手写的字符串也不算维护者确认。
         document = self._document()
-        document["sandbox"] = {"runner": "host"}
+        document["sandbox"] = {
+            "runner": "host", "allow_unisolated_execution": True,
+        }
         with self.assertRaises(RuntimeConfigError) as raised:
             load_runtime_config(self._write(document))
-        self.assertEqual(
-            "unisolated_execution_forbidden", raised.exception.code
-        )
+        self.assertEqual("invalid_sandbox_config", raised.exception.code)
+        document["sandbox"] = {"runner": "host", "host_trust": "true"}
+        with self.assertRaises(RuntimeConfigError) as raised:
+            load_runtime_config(self._write(document))
+        self.assertEqual("invalid_sandbox_config", raised.exception.code)
 
     def test_strings_do_not_count_as_maintainer_consent(self) -> None:
         document = self._document()
@@ -634,7 +642,7 @@ class ProtectedTestSurfaceConfigTest(unittest.TestCase):
         with self.assertRaises(RuntimeConfigError) as raised:
             load_runtime_config(self._write(document))
         self.assertEqual("invalid_sandbox_config", raised.exception.code)
-        document["sandbox"]["allow_unisolated_execution"] = True
+        del document["sandbox"]["allow_unisolated_execution"]
         document["policy"]["dependency_allow_install"] = "false"
         with self.assertRaises(RuntimeConfigError) as raised:
             load_runtime_config(self._write(document))

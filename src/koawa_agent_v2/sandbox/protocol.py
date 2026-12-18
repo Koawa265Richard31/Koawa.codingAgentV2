@@ -7,7 +7,6 @@ an allocation document.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -17,6 +16,8 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Mapping, TypeAlias
 from uuid import UUID
+
+from ..workspace.identity import canonical_digest
 
 
 MANAGED_LABEL = "io.koawa.v2.managed"
@@ -554,9 +555,14 @@ def validate_sha256_digest(value: str) -> str:
 
 
 def canonical_sha256(document: Mapping[str, JsonValue]) -> str:
+    """稳定摘要入口；编码/哈希口径委托 :mod:`workspace.identity` 单点。"""
+
     if not isinstance(document, Mapping):
         raise TypeError("document must be a mapping")
-    return hashlib.sha256(_canonical_json(document).encode("utf-8", "strict")).hexdigest()
+    try:
+        return canonical_digest(document)
+    except (TypeError, ValueError, UnicodeError):
+        raise SandboxError("invalid_json_document") from None
 
 
 def _canonical_json(document: Mapping[str, JsonValue]) -> str:

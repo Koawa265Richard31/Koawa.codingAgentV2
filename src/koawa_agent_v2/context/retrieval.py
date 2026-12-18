@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from .budget import ContextBudget, fit_within_budget
 from .index import IndexedFile, RepositoryIndex
 

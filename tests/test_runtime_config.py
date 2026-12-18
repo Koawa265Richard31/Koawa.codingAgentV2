@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.policy import Decision
+from koawa_agent_v2.authorization.policy import Decision
 from koawa_agent_v2.runtime.config import (
     DEFAULT_SYSTEM_PROMPT,
     McpServerConfig,
@@ -296,7 +296,7 @@ class McpServerDeadlinesConfigTest(unittest.TestCase):
                 "api_key_env": "EnvKey",
                 "model": "test-model",
             },
-            "sandbox": {"runner": "host", "host_trust": "builtin_fixture", "allow_unisolated_execution": True},
+            "sandbox": {"runner": "host", "host_trust": "builtin_fixture"},
             "test_profiles": [
                 {
                     "profile_id": "unit",
@@ -561,7 +561,6 @@ class StrictConfigLoaderTest(unittest.TestCase):
             "sandbox": {
                 "runner": "host",
                 "host_trust": "builtin_fixture",
-                "allow_unisolated_execution": True,
             },
             "policy": {"patch_decision": "allow"},
             "test_profiles": [
@@ -586,7 +585,7 @@ class StrictConfigLoaderTest(unittest.TestCase):
         path = self.write_bytes(
             '{"config_schema_version":2,"provider":{"base_url":"https://x","api_key_env":"K","model":"m",'
             '"provider_options":{"temperature":0.7,"temperature":0.8}},"repo":"repo","db":"d.sqlite3",'
-            '"sandbox":{"runner":"host","allow_unisolated_execution":true},"test_profiles":[{"profile_id":"u","argv":["p"]}]}'.encode("utf-8"),
+            '"sandbox":{"runner":"host","host_trust":"user_confirmed"},"test_profiles":[{"profile_id":"u","argv":["p"]}]}'.encode("utf-8"),
         )
         with self.assertRaises(RuntimeConfigError) as raised:
             load_runtime_config(path)

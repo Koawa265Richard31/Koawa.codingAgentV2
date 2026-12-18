@@ -857,19 +857,19 @@ class StdioTransport:
                     pass
             # 3b) Best-effort bounded reap with whatever budget remains.
             self._wait_bounded(owned, deadline=deadline, cap=None)
-            # 4) Close the OS handles (unblocks any blocked reader thread).
-            try:
-                owned.close_handles()
-            except (OSError, ValueError):
-                pass
-        # 5) Join reader threads, bounded; never self-join.
-        for thread in self._threads:
-            if thread is threading.current_thread():
-                continue
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                break
-            thread.join(timeout=remaining)
+        # 4) Join reader threads, bounded; never self-join.  A child that
+        #    exited closed its end of the pipes, so its readers end on their
+        #    own; its handles are only safe to close once they have.
+        self._join_readers(deadline)
+        if owned is not None:
+            # 5) Close the OS handles.  Closing a pipe a reader is still
+            #    reading takes that reader's lock and blocks until the child
+            #    exits - past the shared deadline.  Then a helper closes them
+            #    after the readers end, once the report below is recorded.
+            if self._readers_alive():
+                self._close_handles_after_readers(owned)
+            else:
+                self._close_handles_quietly(owned)
         self._owned = None
         # 6) Private temp cleanup; failures become the stable cleanup error.
         temporary = self._temp
@@ -920,6 +920,45 @@ class StdioTransport:
         try:
             owned.wait(deadline=self._clock() + remaining)
         except Exception:
+            pass
+
+    def _join_readers(self, deadline: float) -> None:
+        """Join the reader threads with whatever budget remains."""
+        for thread in self._threads:
+            if thread is threading.current_thread():
+                continue
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+
+    def _readers_alive(self) -> bool:
+        return any(
+            thread.is_alive()
+            for thread in self._threads
+            if thread is not threading.current_thread()
+        )
+
+    def _close_handles_after_readers(self, owned: OwnedProcess) -> None:
+        """Close ``owned``'s handles from a helper once its readers end."""
+        readers = tuple(
+            thread for thread in self._threads
+            if thread is not threading.current_thread()
+        )
+
+        def close() -> None:
+            for thread in readers:
+                thread.join()
+            self._close_handles_quietly(owned)
+
+        threading.Thread(
+            target=close, name=f"mcp-close-handles-{id(self)}", daemon=True,
+        ).start()
+
+    def _close_handles_quietly(self, owned: OwnedProcess) -> None:
+        try:
+            owned.close_handles()
+        except (OSError, ValueError):
             pass
 
     def _collect_owned(self, owned: OwnedProcess) -> None:

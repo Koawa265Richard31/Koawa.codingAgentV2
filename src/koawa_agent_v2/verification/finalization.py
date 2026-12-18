@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import RLock
 from uuid import UUID
@@ -191,7 +191,9 @@ class VerificationLedger:
             state.diff_generation = state.generation
             self._invalidate_final(state)
 
-    def finalize(self, run_id: UUID) -> str:
+    def finalize(
+        self, run_id: UUID, *, workspace: Mapping[str, object] | None = None,
+    ) -> str:
         with self._lock:
             state = self._state(run_id)
             latest_by_profile: dict[str, TestEvidence] = {}
@@ -277,6 +279,8 @@ class VerificationLedger:
                 "optional_tests": optional_tests,
                 "test_runs": len(state.tests),
             }
+            if workspace is not None:
+                payload["workspace"] = dict(workspace)
             # Issue #7 D2: the delivery carries the weakest boundary that
             # produced the required evidence, so a consumer cannot mistake
             # host results for sandboxed ones.
@@ -300,9 +304,7 @@ class VerificationLedger:
                 latest_by_profile[profile_id].result.backend == "host"
                 for profile_id in self._required_test_profiles
             ):
-                payload["warning"] = (
-                    "host_runner_dev_only_until_d8_container_sandbox"
-                )
+                payload["warning"] = "host_test_runner_used"
             encoded = json.dumps(
                 payload,
                 ensure_ascii=False,

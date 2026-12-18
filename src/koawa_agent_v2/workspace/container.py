@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Protocol, Sequence
 from uuid import uuid4
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from ..agents.graph import AgentError
-from ..approval_service import ApprovalService
+from ..authorization.approval_service import ApprovalService
+from ..errors import AgentError
 from ..control.models import TurnStatus
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
@@ -20,6 +22,7 @@ from ..ledger import (
     LedgerExecutor,
     ToolLedgerStore,
 )
+from ..model.openai_client import reasoning_sink_override
 from ..model.protocol import (
     AssistantTextItem,
     FinishReason,
@@ -36,7 +39,7 @@ from ..model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from ..policy import (
+from ..authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -367,6 +370,10 @@ def main(argv: list[str] | None = None) -> int:
         "approve",
         "deny",
         "interactive",
+        "prepare-delivery",
+        "request-expansion",
+        "resolve-expansion",
+        "resolve-mcp-expansion",
         "export-legacy-store",
         "release-audit",
     }:
@@ -410,7 +417,7 @@ def _real_main(argv: list[str]) -> int:
     import argparse
 
     from .app import AppRuntime
-    from .config import RuntimeConfigError
+    from .config import RuntimeConfigError, WorkspaceMode
 
     parser = argparse.ArgumentParser(prog="koawa-agent-v2")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -455,6 +462,80 @@ def _real_main(argv: list[str]) -> int:
         default=None,
         help="override the configured repo (e.g. '.' for the current directory)",
     )
+    delivery_parser = subparsers.add_parser(
+        "prepare-delivery",
+        help="prepare one sandbox_write delivery request (no host write)",
+    )
+    delivery_parser.add_argument("--config", required=True)
+    delivery_parser.add_argument(
+        "--integration-receipt-ref", required=True,
+        help="opaque receipt reference issued by the integration test run",
+    )
+    delivery_parser.add_argument(
+        "--test-passed", action="store_true",
+        help="assert the required tests really passed for this candidate",
+    )
+    expansion_parser = subparsers.add_parser(
+        "request-expansion",
+        help="request one read expansion outside the current scope",
+    )
+    expansion_parser.add_argument("--config", required=True)
+    expansion_parser.add_argument("--path", required=True)
+    expansion_parser.add_argument(
+        "--kind", choices=("file", "directory"), default="file",
+    )
+    expansion_parser.add_argument(
+        "--purpose", default="approval requested",
+    )
+    resolve_parser = subparsers.add_parser(
+        "resolve-expansion",
+        help="approve or deny one exact read expansion",
+    )
+    resolve_parser.add_argument("--config", required=True)
+    resolve_parser.add_argument("--path", required=True)
+    resolve_parser.add_argument(
+        "--kind", choices=("file", "directory"), default="file",
+    )
+    resolve_parser.add_argument(
+        "--purpose", default="approval requested",
+    )
+    _resolve_group = resolve_parser.add_mutually_exclusive_group(required=True)
+    _resolve_group.add_argument(
+        "--approve", dest="approved", action="store_true",
+    )
+    _resolve_group.add_argument(
+        "--deny", dest="approved", action="store_false",
+    )
+    mcp_expansion_parser = subparsers.add_parser(
+        "resolve-mcp-expansion",
+        help="approve or deny one exact MCP authorization expansion",
+    )
+    mcp_expansion_parser.add_argument("--config", required=True)
+    mcp_expansion_parser.add_argument("--server-id", required=True)
+    mcp_expansion_parser.add_argument(
+        "--destination", action="append", default=[],
+    )
+    mcp_expansion_parser.add_argument(
+        "--operation", action="append", default=[],
+    )
+    mcp_expansion_parser.add_argument(
+        "--data-kind", action="append", default=[],
+    )
+    _mcp_group = mcp_expansion_parser.add_mutually_exclusive_group(required=True)
+    _mcp_group.add_argument("--approve", dest="approved", action="store_true")
+    _mcp_group.add_argument("--deny", dest="approved", action="store_false")
+    # D3: expose workspace mode selection without hiding it in the config
+    # file; the value is parsed here and validated by the config boundary.
+    _mode_choices = [mode.value for mode in WorkspaceMode]
+    for _name in (
+        "run", "resume", "cancel", "approvals", "approve", "deny",
+        "status", "doctor", "interactive", "prepare-delivery",
+        "request-expansion", "resolve-expansion", "resolve-mcp-expansion",
+    ):
+        subparsers.choices[_name].add_argument(
+            "--mode", "--workspace-mode", dest="mode",
+            choices=_mode_choices, default=None,
+        )
 
     arguments = parser.parse_args(argv[1:])
     if arguments.command == "export-legacy-store":
@@ -508,9 +589,15 @@ def _real_main(argv: list[str]) -> int:
     app = None
     try:
         thinking = _ThinkingDisplay()
+        selected_mode = getattr(arguments, "mode", None)
         app = AppRuntime.from_config_file(
             arguments.config,
             repo_override=getattr(arguments, "repo", None),
+            mode=(
+                None
+                if selected_mode is None
+                else WorkspaceMode(selected_mode)
+            ),
             reasoning_sink=(
                 thinking if arguments.command == "interactive" else None
             ),
@@ -539,6 +626,32 @@ def _real_main(argv: list[str]) -> int:
                 False,
                 expected_version=arguments.expected_version,
                 resume_after=False,
+            )
+        elif arguments.command == "prepare-delivery":
+            outcome = app.prepare_delivery(
+                integration_receipt_ref=arguments.integration_receipt_ref,
+                test_passed=bool(arguments.test_passed),
+            )
+        elif arguments.command == "request-expansion":
+            outcome = app.request_read_expansion(
+                arguments.path,
+                kind=arguments.kind,
+                purpose=arguments.purpose,
+            )
+        elif arguments.command == "resolve-expansion":
+            outcome = app.resolve_read_expansion(
+                arguments.path,
+                kind=arguments.kind,
+                purpose=arguments.purpose,
+                approved=bool(arguments.approved),
+            )
+        elif arguments.command == "resolve-mcp-expansion":
+            outcome = app.resolve_mcp_expansion(
+                server_id=arguments.server_id,
+                destinations=tuple(arguments.destination),
+                operations=tuple(arguments.operation),
+                data_kinds=tuple(arguments.data_kind),
+                approved=bool(arguments.approved),
             )
         elif arguments.command == "status":
             outcome = app.status()
@@ -583,18 +696,46 @@ EOF (Ctrl+Z) and Ctrl+C also quit cleanly."""
 class _ThinkingDisplay:
     """Streams model reasoning fragments to stdout with a lazy header."""
 
-    def __init__(self) -> None:
+    def __init__(self, label: str = "思考") -> None:
+        self.label = label
         self.started = False
+        # 光标是否已经停在一行的开头:是的话,下一段思考的标题前不用再换行。
+        self.at_line_start = False
 
     def __call__(self, fragment: str) -> None:
         if not self.started:
-            print("\n  … 思考: ", end="", flush=True)
+            print(
+                "" if self.at_line_start else "\n",
+                end=f"  … {self.label}: ",
+                flush=True,
+            )
             self.started = True
+            self.at_line_start = False
         print(fragment, end="", flush=True)
 
     def finish(self) -> None:
         if self.started:
             print(flush=True)
+            self.at_line_start = True
+
+    @contextmanager
+    def scoped(self, label: str) -> Iterator[None]:
+        """这一段时间里,模型流的 reasoning 交给另一份带标签的显示。
+
+        被委派的子回合与父回合共用同一个客户端,也就共用这一份显示;不区分
+        的话,子回合的思考会接着父回合那一行往下打。子回合的思考另起一行并
+        标明是谁的;它结束后父回合下一段思考重新带头衔。
+        """
+
+        child = _ThinkingDisplay(label)
+        try:
+            with reasoning_sink_override(child):
+                yield
+        finally:
+            child.finish()
+            if child.started:
+                self.started = False
+                self.at_line_start = True
 
 
 def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
@@ -848,6 +989,9 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 resume_after=False,
             ).to_json())
             continue
+        if text == "/resume":
+            print("  usage: /resume <turn-id> (use /status to list turns)")
+            continue
         if text.startswith("/resume "):
             print(app.resume(text[8:].strip()).to_json())
             continue
@@ -977,6 +1121,7 @@ def _print_tool_trace(app, after_position: int, calls: dict[str, str]) -> None:
     """
     store = app.assembled.store
     exec_to_call: dict[str, str] = {}
+    exec_to_name: dict[str, str] = {}
     lines: list[str] = []
     cursor = after_position
     try:
@@ -988,17 +1133,25 @@ def _print_tool_trace(app, after_position: int, calls: dict[str, str]) -> None:
                 try:
                     payload = event.payload
                     if event.event_type == "tool.execution-prepared.v1":
-                        exec_to_call[payload.get("execution_id")] = payload.get(
-                            "call_id"
-                        )
+                        execution_id = payload.get("execution_id")
+                        exec_to_call[execution_id] = payload.get("call_id")
+                        # 子回合的工具调用不在父回合的 calls 里(子回合的模型事件
+                        # 不接到交互层),名字从账本的持久事实取,不打成 "?"。
+                        exec_to_name[execution_id] = payload.get("tool_name")
                     elif event.event_type == "tool.execution-succeeded.v1":
-                        name = calls.get(
-                            exec_to_call.get(payload.get("execution_id")), "?"
+                        execution_id = payload.get("execution_id")
+                        name = (
+                            calls.get(exec_to_call.get(execution_id))
+                            or exec_to_name.get(execution_id)
+                            or "?"
                         )
                         lines.append(f"  ✓ {name}")
                     elif event.event_type == "tool.execution-failed.v1":
-                        name = calls.get(
-                            exec_to_call.get(payload.get("execution_id")), "?"
+                        execution_id = payload.get("execution_id")
+                        name = (
+                            calls.get(exec_to_call.get(execution_id))
+                            or exec_to_name.get(execution_id)
+                            or "?"
                         )
                         code = _tool_error_code(
                             payload.get("result", {}).get("content")

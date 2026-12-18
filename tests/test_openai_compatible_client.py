@@ -6,6 +6,7 @@ import io
 import json
 import unittest
 import urllib.error
+from dataclasses import replace
 from uuid import uuid4
 
 from koawa_agent_v2.model.protocol import (
@@ -13,12 +14,15 @@ from koawa_agent_v2.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ItemCompleted,
+    ModelCallRef,
     ModelRequest,
     ModelStreamFailure,
     StreamFailed,
     StreamFailureKind,
+    ToolCallEcho,
     ToolCallItem,
     ToolDefinition,
+    ToolResultMessage,
     TurnCompleted,
     UserMessage,
 )
@@ -235,6 +239,18 @@ class OpenAICompatibleChatClientTest(unittest.TestCase):
                 {"chat_template_kwargs": {"enable_thinking": False}},
             ),
             (
+                "deepseek",
+                "deepseek-flash",
+                ReasoningEffort.HIGH,
+                {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+            ),
+            (
+                "deepseek",
+                "deepseek-flash",
+                ReasoningEffort.OFF,
+                {"thinking": {"type": "disabled"}},
+            ),
+            (
                 "openai",
                 "o3-mini",
                 ReasoningEffort.MEDIUM,
@@ -280,6 +296,86 @@ class OpenAICompatibleChatClientTest(unittest.TestCase):
             _request_body(request, reasoning_effort=ReasoningEffort.OFF).decode("utf-8")
         )
         self.assertEqual({"type": "disabled"}, plain["thinking"])
+
+    def test_deepseek_thinking_is_echoed_only_on_the_wire_after_a_tool(self) -> None:
+        request = _request(tools=True)
+        runtime_note = InstructionMessage(InstructionRole.DEVELOPER, "Runtime workspace mode.")
+        request = replace(
+            request,
+            provider="deepseek",
+            model="deepseek-flash",
+            input_items=(request.input_items[0], runtime_note, *request.input_items[1:]),
+        )
+
+        def chunk(delta, finish=None):
+            return _chunk(
+                choices=[{"index": 0, "delta": delta, "finish_reason": finish}],
+                model=request.model,
+            )
+
+        opener = _RecordingUrlOpen(_FakeResponse(_sse(
+            chunk({"role": "assistant", "reasoning_content": "fixture first"}),
+            chunk({
+                "reasoning_content": " + second",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call-read",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"calc.py"}'},
+                }],
+            }),
+            chunk({}, "tool_calls"),
+        )))
+        client = OpenAICompatibleChatClient(
+            "https://api.deepseek.com",
+            provider="deepseek",
+            reasoning_effort="high",
+            urlopen=opener,
+        )
+        first = tuple(client.stream(request))
+        first_wire = json.loads(opener.request.data)
+        self.assertEqual({"type": "enabled"}, first_wire["thinking"])
+        self.assertEqual("high", first_wire["reasoning_effort"])
+        self.assertEqual(
+            {"role": "system", "content": runtime_note.content},
+            first_wire["messages"][1],
+        )
+        self.assertNotIn("fixture first", repr(first))
+        first_turn = assemble_model_stream(first)
+        first_call = first_turn.output_items[0]
+        self.assertIsInstance(first_call, ToolCallItem)
+        call_ref = ModelCallRef(first_turn.model_turn_id, first_call.call_id)
+        next_request = replace(
+            request,
+            model_turn_id=uuid4(),
+            input_items=(
+                *request.input_items,
+                ToolCallEcho("deepseek", call_ref, first_call),
+                ToolResultMessage(call_ref, "read result"),
+            ),
+        )
+        opener.response = _FakeResponse(_sse(
+            chunk({"role": "assistant", "reasoning_content": "fixture followup"}),
+            chunk({"content": "done"}),
+            chunk({}, "stop"),
+        ))
+        second_turn = assemble_model_stream(tuple(client.stream(next_request)))
+        messages = json.loads(opener.request.data)["messages"]
+        self.assertEqual("fixture first + second", messages[-2]["reasoning_content"])
+        self.assertEqual("call-read", messages[-2]["tool_calls"][0]["id"])
+        self.assertEqual("call-read", messages[-1]["tool_call_id"])
+        self.assertEqual("done", second_turn.final_text)
+        self.assertEqual(2, opener.calls)
+
+        # Reloaded processes have only canonical history and cannot replay the
+        # missing reasoning, so they must stop before submitting another request.
+        fresh_client = OpenAICompatibleChatClient(
+            "https://api.deepseek.com", provider="deepseek", reasoning_effort="high", urlopen=opener,
+        )
+        with self.assertRaises(OpenAICompatibleClientError) as raised:
+            tuple(fresh_client.stream(next_request))
+        self.assertEqual("deepseek.reasoning_context_unavailable", raised.exception.code)
+        self.assertEqual(2, opener.calls)
 
     def test_reasoning_sink_receives_fragments_without_touching_stream(self) -> None:
         """reasoning_content 只进显示通道，canonical stream 不受影响。"""

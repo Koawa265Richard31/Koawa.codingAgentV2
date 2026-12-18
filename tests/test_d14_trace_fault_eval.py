@@ -16,6 +16,10 @@ from koawa_agent_v2.telemetry.faults import (
 )
 from koawa_agent_v2.telemetry.trace import ALLOWED_FIELDS, TraceStore
 
+# ``evals/`` 在 .gitignore 里,只存在于维护者本机:干净检出(CI、新 clone)没有
+# 它。下面的用例因此在本机真跑,在别处过去是直接 error(ModuleNotFoundError)。
+_EVALS_RUNNER = Path(__file__).resolve().parents[1] / "evals" / "run_eval.py"
+
 
 class D14TraceTest(unittest.TestCase):
     def test_trace_redacts_and_allowlists_fields(self) -> None:
@@ -63,6 +67,10 @@ class D14TraceTest(unittest.TestCase):
         self.assertEqual("uncertainty", classify_failure("tool_outcome_unknown"))
         self.assertEqual("contract", classify_failure("malformed_json"))
 
+    @unittest.skipUnless(
+        _EVALS_RUNNER.is_file(),
+        "evals/run_eval.py is not in this checkout (evals/ is git-ignored)",
+    )
     def test_eval_runner_writes_report(self) -> None:
         from evals.run_eval import main
 

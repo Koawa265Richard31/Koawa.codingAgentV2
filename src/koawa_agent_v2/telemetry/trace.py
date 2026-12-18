@@ -11,7 +11,7 @@ from threading import Lock
 from typing import Any, Mapping, Protocol, runtime_checkable
 from uuid import UUID, uuid4, uuid5
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from ..control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
 from ..recovery.redaction import redact_json_value
 from .faults import FaultPort, NO_OP_FAULT_PORT

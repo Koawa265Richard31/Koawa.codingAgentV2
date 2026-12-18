@@ -8,7 +8,6 @@ those bytes in the content-addressed artifact package store.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import stat
@@ -16,8 +15,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from ..agents.graph import AgentError
-from .subprocesses import run_bounded
+from ..errors import AgentError
+from .identity import canonical_digest as _canonical_digest
+from .scan_prefixes import (
+    join_relative as _join_relative,
+    normalize_prefixes as _normalize_prefixes,
+    prefix_allows as _prefix_allows,
+)
+from .subprocesses import git_environment, run_bounded
 
 
 MAX_ENTRIES = 10_000
@@ -68,11 +73,19 @@ def capture_repository(
     *,
     base_commit: str | None = None,
     git_binary: str | None = None,
+    include_prefixes: Iterable[str | bytes] | None = None,
 ) -> ContentSnapshot:
-    """Capture one coherent repository state or fail with a stable race code."""
+    """Capture one coherent repository state or fail with a stable race code.
+
+    ``include_prefixes``（可选）把文件清单扫描限定在给定相对路径/目录内；目录
+    遍历在入口处剪枝，因此写范围之外的大型构建产物/忽略树不会被读取，也不会
+    计入 ``MAX_ENTRIES``/``MAX_FILE_BYTES`` 上限。Git 状态与 diff 仍按仓库
+    原有语义采集。``None`` 表示整仓（基线行为）。
+    """
 
     root = Path(repo_root).resolve()
     git = _resolve_git(git_binary)
+    prefixes = _normalize_prefixes(include_prefixes)
     # Prime Git's index stat cache before establishing the first fence.  Git
     # may refresh this cache on the first diff after checkout; that is an
     # internal observation side effect, not a concurrent workspace mutation.
@@ -94,7 +107,7 @@ def capture_repository(
         base,
         "--",
     )
-    entries = tuple(_scan(root))
+    entries = tuple(_scan(root, prefixes))
     after = _git_fence(root, git)
     if before != after:
         raise AgentError("workspace_changed_during_digest")
@@ -150,24 +163,46 @@ def _git_fence(root: Path, git: str) -> tuple[str, str, str]:
     return head, _canonical_digest(index_doc), _digest(status)
 
 
-def _scan(root: Path) -> Iterable[ManifestEntry]:
+def _scan(
+    root: Path, prefixes: tuple[bytes, ...] | None = None
+) -> Iterable[ManifestEntry]:
     candidates: list[tuple[bytes, Path]] = []
     for directory, names, files in os.walk(root, topdown=True, followlinks=False):
         current = Path(directory)
-        names[:] = [name for name in names if not (current == root and name == ".git")]
+        try:
+            relative_directory = os.fsencode(
+                current.relative_to(root)
+            ).replace(b"\\", b"/")
+        except (OSError, UnicodeError, ValueError):
+            raise AgentError("workspace_path_unrepresentable") from None
+        if relative_directory == b".":
+            # 根目录自身的相对路径是 "."，直接拼接会给出 "./name"；归一为
+            # 空保持基线语义：根级条目是 b"name"，子目录是 b"sub/name"。
+            relative_directory = b""
+        names[:] = [
+            name
+            for name in names
+            if not (current == root and name == ".git")
+            and _prefix_allows(
+                _join_relative(relative_directory, name), prefixes, directory=True
+            )
+        ]
         for name in (*names, *files):
             if current == root and name == ".git":
                 continue
+            relative = _join_relative(relative_directory, name)
+            if not _prefix_allows(relative, prefixes, directory=False):
+                continue
             path = current / name
             try:
-                relative = os.fsencode(path.relative_to(root))
+                path_bytes = os.fsencode(path.relative_to(root))
             except (OSError, UnicodeError, ValueError):
                 raise AgentError("workspace_path_unrepresentable") from None
-            if len(relative) > MAX_PATH_BYTES:
+            if len(path_bytes) > MAX_PATH_BYTES:
                 raise AgentError("workspace_path_limit_exceeded")
             if path.is_dir() and not path.is_symlink():
                 continue
-            candidates.append((relative.replace(b"\\", b"/"), path))
+            candidates.append((relative, path))
     candidates.sort(key=lambda item: item[0])
     if len(candidates) > MAX_ENTRIES:
         raise AgentError("workspace_entry_limit_exceeded")
@@ -252,20 +287,9 @@ def _resolve_git(value: str | None) -> str:
 
 
 def _git_bytes(root: Path, git: str, *arguments: str) -> bytes:
-    environment = {
-        "PATH": str(Path(git).parent),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ASKPASS": "",
-        "GIT_PAGER": "cat",
-        "GIT_EXTERNAL_DIFF": "",
-        "GIT_OPTIONAL_LOCKS": "0",
-        "LC_ALL": "C",
-    }
     result = run_bounded(
         [git, "-c", "core.hooksPath=", *arguments], cwd=root,
-        environment=environment, timeout=GIT_TIMEOUT_SECONDS,
+        environment=git_environment(git), timeout=GIT_TIMEOUT_SECONDS,
         output_limit=MAX_TOTAL_BYTES + 1024 * 1024,
         failure_code="git_content_identity_failed",
         output_limit_code="git_content_output_limit",
@@ -291,11 +315,6 @@ def _hash_file(path: Path, *, max_bytes: int) -> str:
         raise
     except OSError:
         raise AgentError("workspace_changed_during_digest") from None
-
-
-def _canonical_digest(value: object) -> str:
-    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return _digest(data)
 
 
 def _digest(value: bytes) -> str:

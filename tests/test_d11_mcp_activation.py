@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.approval_service import ApprovalService
+from koawa_agent_v2.authorization.approval_service import ApprovalService
 from koawa_agent_v2.control.runtime import ThreadRuntime
 from koawa_agent_v2.control.sqlite_store import SqliteEventStore
 from koawa_agent_v2.execution.loop import AgentLoop
@@ -204,7 +204,7 @@ class V3ConfigTest(unittest.TestCase):
                 "api_key_env": "SF_TEST_KEY",
                 "model": "m",
             },
-            "sandbox": {"runner": "host", "host_trust": "builtin_fixture", "allow_unisolated_execution": True},
+            "sandbox": {"runner": "host", "host_trust": "builtin_fixture"},
             "policy": {"patch_decision": "allow"},
             "test_profiles": [
                 {"profile_id": "unit", "argv": ["/usr/local/bin/python", "-B"]},

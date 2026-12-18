@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import Callable, Iterable, Sequence
+from types import SimpleNamespace
 from typing import TypeAlias
 from uuid import UUID, uuid4
 
@@ -19,6 +20,7 @@ from koawa_agent_v2.model.protocol import (
     FinishReason,
     ItemCompleted,
     ItemStarted,
+    ModelCallRef,
     ModelProtocolError,
     ModelRequest,
     ModelStreamEvent,
@@ -36,6 +38,8 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
+from koawa_agent_v2.model.stream import StreamLimits
+from koawa_agent_v2.runtime.loop_factory import AgentLoopFactory
 
 
 StreamScript: TypeAlias = Callable[[ModelRequest], Iterable[ModelStreamEvent]]
@@ -489,6 +493,186 @@ class AgentLoopTest(unittest.TestCase):
         with self.assertRaises(ModelProtocolError) as empty_failure:
             self.run_loop(empty)
         self.assertEqual("empty_model_stream", empty_failure.exception.code)
+
+
+class ToolAllowlistTest(unittest.TestCase):
+    """#36 子回合契约：工具面白名单在 Loop 这一层裁剪模型看得见、执行得到的工具。"""
+
+    def _loop(
+        self,
+        client: ScriptedClient,
+        executor: RecordingToolExecutor,
+        allowlist,
+    ) -> AgentLoop:
+        return AgentLoop(client, tool_executor=executor, tool_allowlist=allowlist)
+
+    def _run(self, loop: AgentLoop, **extra):
+        return loop.run(
+            run_id=uuid4(),
+            input_items=(UserMessage("input-1", "只读调研"),),
+            provider="test-provider",
+            model="test-model",
+            **extra,
+        )
+
+    def _request_tool_names(self, request: ModelRequest) -> tuple[str, ...]:
+        return tuple(item.name for item in request.tool_definitions)
+
+    def test_without_an_allowlist_the_whole_catalog_is_visible(self) -> None:
+        client = ScriptedClient(_final_script("结论", "response-final"))
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+
+        self._run(self._loop(client, executor, None))
+
+        self.assertEqual(("read_file", "search"), self._request_tool_names(client.requests[0]))
+
+    def test_only_allowlisted_tools_reach_the_model_request(self) -> None:
+        client = ScriptedClient(_final_script("结论", "response-final"))
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+
+        self._run(self._loop(client, executor, ("read_file",)))
+
+        self.assertEqual(("read_file",), self._request_tool_names(client.requests[0]))
+
+    def test_an_allowlisted_tool_still_runs_and_feeds_the_next_round(self) -> None:
+        client = ScriptedClient(
+            _tool_script(
+                (("call-read", "read_file", '{"path":"README.md"}'),),
+                "response-tools",
+            ),
+            _final_script("结论", "response-final"),
+        )
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+
+        result = self._run(self._loop(client, executor, ("read_file",)))
+
+        self.assertEqual("结论", result.final_text)
+        self.assertEqual(("read_file",), tuple(call.name for call, _ctx in executor.calls))
+        self.assertEqual(("read_file",), self._request_tool_names(client.requests[1]))
+
+    def test_a_call_outside_the_allowlist_is_refused_before_any_side_effect(self) -> None:
+        """整批先验证：同一轮里名单外的调用让名单内的调用也不执行。"""
+
+        client = ScriptedClient(
+            _tool_script(
+                (
+                    ("call-1", "read_file", '{"path":"README.md"}'),
+                    ("call-2", "search", '{"query":"TODO"}'),
+                ),
+                "response-tools",
+            ),
+        )
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+
+        with self.assertRaises(AgentLoopError) as failure:
+            self._run(self._loop(client, executor, ("read_file",)))
+
+        self.assertEqual("unknown_tool_requested", failure.exception.code)
+        self.assertEqual([], executor.calls)
+
+    def test_allowlisted_names_missing_from_the_catalog_are_just_unavailable(self) -> None:
+        client = ScriptedClient(_final_script("结论", "response-final"))
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+
+        self._run(self._loop(client, executor, ("read_file", "not_registered")))
+
+        self.assertEqual(("read_file",), self._request_tool_names(client.requests[0]))
+
+    def test_an_empty_allowlist_leaves_a_text_only_loop(self) -> None:
+        client = ScriptedClient(_final_script("结论", "response-final"))
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+        loop = self._loop(client, executor, ())
+
+        self.assertFalse(loop.has_tools)
+        self._run(loop)
+
+        self.assertEqual((), self._request_tool_names(client.requests[0]))
+
+    def test_the_allowlist_must_be_real_tool_names(self) -> None:
+        executor = RecordingToolExecutor(definitions=(READ_FILE,))
+
+        for bad in ("read_file", ("read_file", 3), ("",)):
+            with self.subTest(allowlist=bad):
+                with self.assertRaises(TypeError):
+                    self._loop(ScriptedClient(), executor, bad)
+
+    def test_the_allowlist_also_filters_a_pinned_catalog_snapshot(self) -> None:
+        class SnapshotExecutor(RecordingToolExecutor):
+            def catalog_snapshot(self):
+                return SimpleNamespace(definitions=(READ_FILE, SEARCH))
+
+        client = ScriptedClient(_final_script("结论", "response-final"))
+        executor = SnapshotExecutor(definitions=(READ_FILE, SEARCH))
+
+        self._run(self._loop(client, executor, ("search",)))
+
+        self.assertEqual(("search",), self._request_tool_names(client.requests[0]))
+
+    def test_a_replayed_call_outside_the_allowlist_is_not_resumed(self) -> None:
+        """崩溃恢复重放的是落库过的调用：名单外的一样不执行。"""
+
+        item = ToolCallItem(0, "item-1", "call-1", "search", '{"query":"TODO"}')
+        echo = ToolCallEcho(
+            source_provider="test-provider",
+            call_ref=ModelCallRef(uuid4(), "call-1"),
+            item=item,
+        )
+        executor = RecordingToolExecutor(definitions=(READ_FILE, SEARCH))
+        loop = self._loop(ScriptedClient(), executor, ("read_file",))
+
+        with self.assertRaises(AgentLoopError) as failure:
+            self._run(loop, resume_tool_calls=(echo,))
+
+        self.assertEqual("resume_tool_unavailable", failure.exception.code)
+        self.assertEqual([], executor.calls)
+
+
+class LoopFactoryAllowlistTest(unittest.TestCase):
+    """装配层的工厂把白名单交给它构造的每一个 Loop。"""
+
+    def _factory(self, client: ScriptedClient, **extra) -> AgentLoopFactory:
+        return AgentLoopFactory(
+            client,
+            tool_executor=RecordingToolExecutor(definitions=(READ_FILE, SEARCH)),
+            completion_gate=None,
+            claim_gate=False,
+            memory=None,
+            limits=AgentLoopLimits(),
+            stream_limits=StreamLimits(),
+            trace_sink=None,
+            correlation_id=None,
+            **extra,
+        )
+
+    def _requests_for(self, factory: AgentLoopFactory, count: int) -> list[ModelRequest]:
+        for _ in range(count):
+            factory.build(task_mode=False).run(
+                run_id=uuid4(),
+                input_items=(UserMessage("input-1", "只读调研"),),
+                provider="test-provider",
+                model="test-model",
+            )
+        return list(factory.client.requests)
+
+    def test_the_factory_hands_its_allowlist_to_every_loop_it_builds(self) -> None:
+        client = ScriptedClient(
+            _final_script("结论", "response-a"), _final_script("结论", "response-b"),
+        )
+        factory = self._factory(client, tool_allowlist=("search",))
+
+        requests = self._requests_for(factory, 2)
+
+        self.assertEqual(2, len(requests))
+        for request in requests:
+            self.assertEqual(("search",), tuple(item.name for item in request.tool_definitions))
+
+    def test_a_factory_without_an_allowlist_keeps_the_whole_catalog(self) -> None:
+        client = ScriptedClient(_final_script("结论", "response-a"))
+        factory = self._factory(client)
+
+        (request,) = self._requests_for(factory, 1)
+
+        self.assertEqual(("read_file", "search"), tuple(item.name for item in request.tool_definitions))
 
 
 if __name__ == "__main__":

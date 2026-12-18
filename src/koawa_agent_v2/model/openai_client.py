@@ -12,11 +12,16 @@ import math
 import urllib.error
 import urllib.parse
 import urllib.request
-from time import monotonic
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
+from threading import Lock
+from time import monotonic
 from typing import Any, BinaryIO
+from uuid import UUID
 
 from .protocol import (
     AssistantMessage,
@@ -25,6 +30,7 @@ from .protocol import (
     ContentKind,
     FinishReason,
     InstructionMessage,
+    InstructionRole,
     ItemCompleted,
     ItemStarted,
     ModelContextItem,
@@ -50,7 +56,39 @@ from .protocol import (
 )
 
 
-__all__ = ["OpenAICompatibleChatClient", "OpenAICompatibleClientError"]
+__all__ = [
+    "OpenAICompatibleChatClient",
+    "OpenAICompatibleClientError",
+    "reasoning_sink_override",
+]
+
+
+_NO_OVERRIDE = object()
+
+#: 当前作用域里顶替 ``reasoning_sink`` 的显示对象。被委派的子回合与父回合
+#: 共用同一个客户端,用它把子回合的 reasoning 片段交给另一份显示(终端上
+#: 标明是谁的),作用域一退出就恢复。ContextVar 只在当前线程的执行上下文里
+#: 有效:子回合在自己的执行线程里发起模型流,不会影响别的线程。
+_REASONING_SINK_OVERRIDE: ContextVar[Callable[[str], None] | object] = ContextVar(
+    "koawa_reasoning_sink_override", default=_NO_OVERRIDE
+)
+
+
+@contextmanager
+def reasoning_sink_override(
+    sink: Callable[[str], None] | None,
+) -> Iterator[None]:
+    """在这个作用域里,本线程发起的模型流把 reasoning 片段交给 ``sink``。
+
+    只影响显示,不改变发给模型的请求,也不改变落库的内容(reasoning 本来就
+    不进 canonical 事件与持久化)。``None`` 表示这段时间不显示。
+    """
+
+    token = _REASONING_SINK_OVERRIDE.set(sink)
+    try:
+        yield
+    finally:
+        _REASONING_SINK_OVERRIDE.reset(token)
 
 
 class OpenAICompatibleClientError(ModelError):
@@ -123,6 +161,13 @@ class ReasoningEffort(StrEnum):
 
 def reasoning_family(provider: str, model: str) -> str | None:
     """Return the known reasoning-control family for a provider+model, or None."""
+    if provider == "deepseek" and model.lower() in (
+        "deepseek-flash",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+        "deepseek-v4-pro",
+    ):
+        return "deepseek-native-thinking"
     if provider == "siliconflow":
         lowered = model.lower()
         if "qwen3.5" in lowered:
@@ -157,6 +202,11 @@ def _reasoning_effort_body(
         return {"chat_template_kwargs": {"enable_thinking": enabled}}
     if family == "deepseek-thinking":
         return {"thinking": {"type": "enabled" if enabled else "disabled"}}
+    if family == "deepseek-native-thinking":
+        if not enabled:
+            return {"thinking": {"type": "disabled"}}
+        effort_value = "low" if effort is ReasoningEffort.LOW else "high"
+        return {"thinking": {"type": "enabled"}, "reasoning_effort": effort_value}
     if family == "openai-reasoning":
         if not enabled:
             raise OpenAICompatibleClientError("reasoning_effort_off_unsupported")
@@ -197,9 +247,11 @@ class OpenAICompatibleChatClient:
                 raise ValueError("invalid reasoning_effort") from None
         if reasoning_sink is not None and not callable(reasoning_sink):
             raise TypeError("reasoning_sink must be callable or None")
-        # Display-only channel: reasoning fragments are forwarded to the sink,
-        # never persisted, never projected back into the canonical context.
+        # DeepSeek's native tool protocol needs the original reasoning on the wire.
+        # Keep it out of canonical events and durable storage.
         self._reasoning_sink = reasoning_sink
+        self._deepseek_reasoning: OrderedDict[tuple[str, UUID], str] = OrderedDict()
+        self._deepseek_reasoning_lock = Lock()
         self._api_key = _api_key(api_key)
         if (
             self._api_key is not None
@@ -236,6 +288,18 @@ class OpenAICompatibleChatClient:
             f"max_stream_seconds={self._max_stream_seconds})"
         )
 
+    @property
+    def reasoning_sink(self) -> Callable[[str], None] | None:
+        """装配时传入的 reasoning 显示对象;不随作用域内的顶替而变。"""
+
+        return self._reasoning_sink
+
+    def _effective_reasoning_sink(self) -> Callable[[str], None] | None:
+        """这一次请求实际使用的显示对象:有作用域内的顶替就用它,否则用装配时那个。"""
+
+        override = _REASONING_SINK_OVERRIDE.get()
+        return self._reasoning_sink if override is _NO_OVERRIDE else override
+
     def stream(self, request: ModelRequest) -> Iterator[ModelStreamEvent]:
         """无外部控制器的直接调用；仍受 transport 与整流 deadline 约束。"""
         return self._stream(request, progress_guard=None)
@@ -269,10 +333,23 @@ class OpenAICompatibleChatClient:
         if request.provider != self._provider:
             raise OpenAICompatibleClientError("openai.provider_mismatch")
 
+        native_thinking = _deepseek_thinking_enabled(
+            request, self._provider_options, self._reasoning_effort,
+        )
+        reasoning_context = None
+        if native_thinking and request.tool_definitions:
+            with self._deepseek_reasoning_lock:
+                reasoning_context = {
+                    turn_id: self._deepseek_reasoning[(request.model, turn_id)]
+                    for item in request.input_items
+                    if (turn_id := _context_turn_id(item)) is not None
+                    and (request.model, turn_id) in self._deepseek_reasoning
+                }
         body = _request_body(
             request,
             self._provider_options,
             self._reasoning_effort,
+            deepseek_reasoning=reasoning_context,
         )
         if len(body) > self._max_request_bytes:
             raise OpenAICompatibleClientError("openai.request_limit_exceeded")
@@ -302,6 +379,7 @@ class OpenAICompatibleChatClient:
                     http_request,
                     progress_guard=progress_guard,
                     deadline=deadline,
+                    capture_reasoning=native_thinking,
                 )
                 return
             except OpenAICompatibleClientError as exc:
@@ -321,9 +399,23 @@ class OpenAICompatibleChatClient:
         *,
         progress_guard: Callable[[], None] | None,
         deadline: float,
+        capture_reasoning: bool,
     ) -> Iterator[ModelStreamEvent]:
         """一次 HTTP+解码尝试；首个内容事件出现前缓冲 TurnStarted。"""
-        decoder = _ChatStreamDecoder(request, reasoning_sink=self._reasoning_sink)
+        # 每次尝试开始时解析一次:作用域内的顶替(子回合的带标签显示)在这次
+        # 请求期间保持不变。
+        sink = self._effective_reasoning_sink()
+        fragments: list[str] = []
+
+        def receive_reasoning(fragment: str) -> None:
+            fragments.append(fragment)
+            if sink is not None:
+                sink(fragment)
+
+        decoder = _ChatStreamDecoder(
+            request,
+            reasoning_sink=receive_reasoning if capture_reasoning else sink,
+        )
         pending: list[ModelStreamEvent] = []
         flushed = False
 
@@ -372,6 +464,13 @@ class OpenAICompatibleChatClient:
                 _check_stream_progress(progress_guard, deadline)
                 for event in decoder.finish():
                     _check_stream_progress(progress_guard, deadline)
+                    if capture_reasoning and isinstance(event, TurnCompleted):
+                        key = (request.model, request.model_turn_id)
+                        with self._deepseek_reasoning_lock:
+                            self._deepseek_reasoning[key] = "".join(fragments)
+                            self._deepseek_reasoning.move_to_end(key)
+                            if len(self._deepseek_reasoning) > 256:
+                                self._deepseek_reasoning.popitem(last=False)
                     yield from flush()
                     yield event
                     decoder.note_emitted(event)
@@ -575,15 +674,15 @@ class _ChatStreamDecoder:
         delta: Mapping[str, Any],
         provider_sequence: int,
     ) -> tuple[ModelStreamEvent, ...]:
-        # reasoning_content is emitted by thinking-capable models (Qwen3 on
-        # SiliconFlow). We accept it but do not forward it: this provider
-        # cannot echo reasoning back (openai.reasoning_context_unsupported).
+        # Keep provider reasoning outside the canonical stream. The sink may
+        # display it or retain it for the provider's next wire request.
         known = {"role", "content", "tool_calls", "refusal", "reasoning_content"}
         if any(key not in known and value is not None for key, value in delta.items()):
             raise _unknown("openai.unknown_delta_semantic")
         reasoning = delta.get("reasoning_content")
         if reasoning and self._reasoning_sink is not None:
-            # Display-only thinking channel; never stored or echoed back.
+            if not isinstance(reasoning, str):
+                raise _fault("openai.reasoning_delta_not_text")
             self._reasoning_sink(reasoning)
         role = delta.get("role")
         if role is not None and role != "assistant":
@@ -837,16 +936,36 @@ class _ChatStreamDecoder:
         return header
 
 
+def _deepseek_thinking_enabled(
+    request: ModelRequest,
+    provider_options: Mapping[str, Any],
+    reasoning_effort: ReasoningEffort | None,
+) -> bool:
+    if reasoning_family(request.provider, request.model) != "deepseek-native-thinking":
+        return False
+    # Legacy provider_options can override the generated toggle.
+    thinking = provider_options.get("thinking")
+    if isinstance(thinking, Mapping) and thinking.get("type") in ("enabled", "disabled"):
+        return thinking["type"] == "enabled"
+    if reasoning_effort is not None:
+        return reasoning_effort is not ReasoningEffort.OFF
+    return provider_options.get("reasoning_effort") != "none"
+
+
 def _request_body(
     request: ModelRequest,
     provider_options: Mapping[str, Any] | None = None,
     reasoning_effort: ReasoningEffort | None = None,
+    *,
+    deepseek_reasoning: Mapping[UUID, str] | None = None,
 ) -> bytes:
     """把 canonical context 投影为 Chat Completions JSON，不记录正文。"""
     try:
         document: dict[str, Any] = {
             "model": request.model,
-            "messages": _messages(request.input_items, request.provider),
+            "messages": _messages(
+                request.input_items, request.provider, deepseek_reasoning,
+            ),
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": request.max_output_tokens,
@@ -890,13 +1009,18 @@ def _request_body(
 def _messages(
     items: Sequence[ModelContextItem],
     provider: str,
+    deepseek_reasoning: Mapping[UUID, str] | None = None,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     index = 0
     while index < len(items):
         item = items[index]
         if isinstance(item, InstructionMessage):
-            result.append({"role": item.role.value, "content": item.content})
+            role = item.role.value
+            if provider == "deepseek" and item.role is InstructionRole.DEVELOPER:
+                # DeepSeek Chat Completions represents trusted instructions as system messages.
+                role = InstructionRole.SYSTEM.value
+            result.append({"role": role, "content": item.content})
             index += 1
             continue
         if isinstance(item, UserMessage):
@@ -969,13 +1093,18 @@ def _messages(
             }
             if calls:
                 message["tool_calls"] = calls
+            if deepseek_reasoning is not None:
+                if calls and model_turn_id not in deepseek_reasoning:
+                    raise OpenAICompatibleClientError("deepseek.reasoning_context_unavailable")
+                # Session history projects text-only assistant messages without reasoning.
+                message["reasoning_content"] = deepseek_reasoning.get(model_turn_id, "")
             result.append(message)
             continue
         raise OpenAICompatibleClientError("openai.context_item_unsupported")
     return result
 
 
-def _context_turn_id(item: ModelContextItem) -> object | None:
+def _context_turn_id(item: ModelContextItem) -> UUID | None:
     if isinstance(item, AssistantMessage):
         return item.model_turn_id
     if isinstance(item, ReasoningSummaryEcho):

@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 from ..control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from ..path_rules import is_within
+from .identity import canonical_digest
 from .subprocesses import run_bounded
 
 
@@ -174,7 +176,7 @@ class ArtifactPackageStore:
         encoded = _canonical(document)
         if len(encoded) > MAX_PACKAGE_JSON_BYTES:
             raise AgentError("artifact_package_json_limit_exceeded")
-        digest = _digest(encoded)
+        digest = canonical_digest(document)
         target = self.root / f"{digest}.json"
         if target.exists():
             if target.read_bytes() != encoded:
@@ -372,9 +374,11 @@ def _safe_target(root: Path, path_bytes: bytes) -> Path:
         if current.exists() and current.is_symlink():
             raise AgentError("artifact_package_path_symlink")
     try:
-        candidate.resolve(strict=False).relative_to(root)
+        resolved = candidate.resolve(strict=False)
     except (OSError, ValueError):
         raise AgentError("artifact_package_path_escape") from None
+    if not is_within(os.fspath(resolved), os.fspath(root)):
+        raise AgentError("artifact_package_path_escape")
     return candidate
 
 

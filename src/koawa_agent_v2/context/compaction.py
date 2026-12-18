@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 
 
 @dataclass(frozen=True, slots=True)

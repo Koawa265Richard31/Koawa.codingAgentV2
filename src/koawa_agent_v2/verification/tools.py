@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -118,6 +119,8 @@ class _VerificationTools:
         limits: D5ToolLimits,
         release_contracts: _ContractResolver | None = None,
         dependency_scope: DependencyScope | None = None,
+        workspace_scope: Mapping[str, str] | None = None,
+        delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._runner = runner
         self._git = git
@@ -127,6 +130,8 @@ class _VerificationTools:
         # runners without the accessor (non-contract test doubles) keep the
         # legacy safe-diagnostic receipt shape.
         self._release_contracts = release_contracts
+        self._workspace_scope = workspace_scope
+        self._delivery_status = delivery_status
         # Withheld-retest gate state: (run_id, profile_id) -> generation at
         # which the last receipt was WITHHELD.  A re-test at the same
         # generation (no code change since) is probe retesting and is
@@ -348,7 +353,26 @@ class _VerificationTools:
     ) -> ToolExecutionResult:
         del arguments
         try:
-            return ToolExecutionResult(self._verification.finalize(context.run_id))
+            scope = self._workspace_scope
+            workspace = None if scope is None else {
+                **scope,
+                "host_writeback_performed": False,
+                "host_delivery_status": (
+                    "applied_directly" if scope["write_target"] == "host_workspace"
+                    else "not_applied"
+                ),
+            }
+            if workspace is not None and self._delivery_status is not None:
+                delivery = self._delivery_status()
+                if delivery is not None:
+                    workspace["delivery"] = delivery
+                    if delivery["current_candidate_matches"] is True:
+                        workspace["host_delivery_status"] = delivery["writeback_status"]
+                    elif delivery["current_candidate_matches"] is None:
+                        workspace["host_delivery_status"] = "unknown"
+            return ToolExecutionResult(self._verification.finalize(
+                context.run_id, workspace=workspace,
+            ))
         except VerificationError as error:
             return tool_error_result(
                 error.code,
@@ -557,8 +581,21 @@ def build_verified_coding_tool_registry(
     post_build_registrars: Sequence = (),
     protected_patterns: tuple[str, ...] = (),
     dependency_scope: DependencyScope | None = None,
+    read_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    list_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    search_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    write_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    workspace_scope: Mapping[str, str] | None = None,
+    delivery_status: Callable[[], dict[str, Any] | None] | None = None,
+    include_repository_wide_tools: bool = True,
 ) -> CodingToolRegistry:
-    """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。"""
+    """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。
+
+    ``include_repository_wide_tools=False`` 移除按仓库根工作的工具
+    （``git_status`` / ``git_diff`` / ``repo_map``）：它们的访问范围由
+    workspace_root 决定，无法被调用方的挂载/范围 gate 约束。默认保持基线
+    行为不变。
+    """
     repository_limits = repository_limits or RepositoryToolLimits()
     patch_limits = patch_limits or PatchLimits()
     tool_limits = tool_limits or D5ToolLimits()
@@ -594,7 +631,14 @@ def build_verified_coding_tool_registry(
             limits=verification_limits,
         )
         registry = CodingToolRegistry(resolver, verification, git)
-        register_repository_tools(registry, resolver, limits=repository_limits)
+        register_repository_tools(
+            registry,
+            resolver,
+            limits=repository_limits,
+            read_gate=read_gate,
+            list_gate=list_gate,
+            search_gate=search_gate,
+        )
         register_patch_tool(
             registry,
             workspace_root,
@@ -604,6 +648,8 @@ def build_verified_coding_tool_registry(
             protected_paths=git.protected_paths,
             protected_patterns=protected_patterns,
             observer=verification.record_patch,
+            path_gate=write_gate,
+            workspace_scope=workspace_scope,
         )
         _register_verification_tools(
             registry,
@@ -613,10 +659,14 @@ def build_verified_coding_tool_registry(
             tool_limits,
             release_contracts=getattr(runner, "release_contract", None),
             dependency_scope=dependency_scope,
+            workspace_scope=workspace_scope,
+            delivery_status=delivery_status,
+            include_git_tools=include_repository_wide_tools,
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
-        register_repo_map_tool(registry, resolver)
+        if include_repository_wide_tools:
+            register_repo_map_tool(registry, resolver)
         # RT-1 control-exercise additions register here, before the first
         # definitions() call seals the catalog (e.g. the frozen loopback
         # egress probe).  Registrars are trusted code, never config-driven.
@@ -636,10 +686,16 @@ def _register_verification_tools(
     limits: D5ToolLimits,
     release_contracts: _ContractResolver | None = None,
     dependency_scope: DependencyScope | None = None,
+    workspace_scope: Mapping[str, str] | None = None,
+    delivery_status: Callable[[], dict[str, Any] | None] | None = None,
+    include_git_tools: bool = True,
 ) -> None:
     tools = _VerificationTools(
-        runner, git, verification, limits, release_contracts=release_contracts,
+        runner, git, verification, limits,
+        release_contracts=release_contracts,
         dependency_scope=dependency_scope,
+        workspace_scope=workspace_scope,
+        delivery_status=delivery_status,
     )
     empty_schema = {
         "type": "object",
@@ -686,11 +742,18 @@ def _register_verification_tools(
             ),
             tools.request_dependency_preparation,
         )
-    for name, description, handler in (
-        ("git_status", "Read bounded Git status without repository-defined executors.", tools.git_status),
-        ("git_diff", "Read bounded agent-owned Git diff without external diff or textconv.", tools.git_diff),
-        ("finalize_task", "Verify current-generation passing tests, status, and diff before final answer.", tools.finalize_task),
-    ):
+    handlers = []
+    if include_git_tools:
+        handlers.extend(
+            (
+                ("git_status", "Read bounded Git status without repository-defined executors.", tools.git_status),
+                ("git_diff", "Read bounded agent-owned Git diff without external diff or textconv.", tools.git_diff),
+            )
+        )
+    handlers.append(
+        ("finalize_task", "Verify current-generation passing tests, status, and diff before final answer.", tools.finalize_task)
+    )
+    for name, description, handler in handlers:
         registry.register(ToolSpec(name, description, EmptyArguments, empty_schema), handler)
 
 

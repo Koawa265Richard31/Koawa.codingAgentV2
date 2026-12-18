@@ -43,6 +43,7 @@ from .graph import (
     AgentState,
     ContextMode,
     rebuild_agent,
+    tool_scope_within,
 )
 from .message_service import MessageService, Principal
 from .messages import (
@@ -89,6 +90,36 @@ def _limits_document(limits: AgentBudgetLimits) -> dict[str, int]:
         "max_total_agents": limits.max_total_agents,
         "max_concurrent_children": limits.max_concurrent_children,
     }
+
+
+def _with_tool_scope(source: dict, tool_scope: tuple[str, ...]) -> dict:
+    """Spawn fingerprint source with the tool scope added when one is declared.
+
+    An undeclared scope (``()``) must leave the fingerprint byte-identical to
+    the one written before tool scopes existed: a session root re-issued after
+    the upgrade has to replay against its earlier receipt, not conflict with it.
+    """
+
+    if not tool_scope:
+        return source
+    return {**source, "tool_scope": list(tool_scope)}
+
+
+def _spawn_command_id(
+    parent_agent_id: UUID | None, semantic_idempotency_key: str,
+) -> UUID:
+    """Command id of a spawn that carries a semantic key.
+
+    The spawned agent's id derives from it, so one (parent, key) always names
+    the same agent.  ``spawn_agent`` and ``find_spawned`` both read through
+    this one derivation; neither keeps a copy of the formula.
+    """
+
+    namespace = "root" if parent_agent_id is None else str(parent_agent_id)
+    return uuid5(
+        NAMESPACE_URL,
+        "koawa-v2:spawn:" + namespace + ":" + semantic_idempotency_key,
+    )
 
 
 
@@ -270,6 +301,7 @@ class AgentControlPlane:
         parent_run_id: UUID | None = None,
         semantic_idempotency_key: str | None = None,
         change_scope: tuple[str, ...] = (),
+        tool_scope: tuple[str, ...] = (),
     ) -> AgentRecord:
         if not isinstance(task_id, str) or not task_id or len(task_id) > 256:
             raise AgentError("invalid_agent_task")
@@ -293,6 +325,20 @@ class AgentControlPlane:
                 or len(pattern) > 256
             ):
                 raise AgentError("invalid_agent_change_scope")
+        # 工具面:声明后,该子 Agent 的回合只能使用名单内的工具(由执行面按
+        # 这份持久事实裁剪工具面)。空元组即不限制;名字须是无空白的非空串。
+        if not isinstance(tool_scope, tuple):
+            raise AgentError("invalid_agent_tool_scope")
+        tool_scope = tuple(sorted(set(tool_scope)))
+        for name in tool_scope:
+            if (
+                not isinstance(name, str)
+                or not name
+                or len(name) > 128
+                or not name.strip()
+                or any(character.isspace() for character in name)
+            ):
+                raise AgentError("invalid_agent_tool_scope")
         if semantic_idempotency_key is not None:
             if (
                 not isinstance(semantic_idempotency_key, str)
@@ -300,10 +346,8 @@ class AgentControlPlane:
                 or len(semantic_idempotency_key) > 256
             ):
                 raise AgentError("invalid_agent_idempotency")
-            namespace = "root" if parent_agent_id is None else str(parent_agent_id)
-            command_id = uuid5(
-                NAMESPACE_URL,
-                "koawa-v2:spawn:" + namespace + ":" + semantic_idempotency_key,
+            command_id = _spawn_command_id(
+                parent_agent_id, semantic_idempotency_key,
             )
         else:
             # One-shot local command: no semantic key means the caller must not
@@ -328,6 +372,7 @@ class AgentControlPlane:
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
                 change_scope=change_scope,
+                tool_scope=tool_scope,
             )
         return self._spawn_child(
             command_id,
@@ -341,6 +386,34 @@ class AgentControlPlane:
             context_mode=context_mode,
             turn_id=turn_id,
             change_scope=change_scope,
+            tool_scope=tool_scope,
+        )
+
+    def find_spawned(
+        self,
+        *,
+        parent_agent_id: UUID | None,
+        semantic_idempotency_key: str,
+    ) -> AgentRecord | None:
+        """Read-only counterpart of a ``spawn_agent`` that carried a semantic key.
+
+        Returns the agent that (parent, key) created, or ``None`` when it never
+        created one.  Nothing is written and nothing is signed: a caller that
+        only needs to learn about an earlier spawn - child-Turn recovery after
+        a restart, for instance - must not have to re-issue it to find it.
+        """
+
+        if (
+            not isinstance(semantic_idempotency_key, str)
+            or not semantic_idempotency_key
+            or len(semantic_idempotency_key) > 256
+        ):
+            raise AgentError("invalid_agent_idempotency")
+        return self.graph.load(
+            uuid5(
+                _spawn_command_id(parent_agent_id, semantic_idempotency_key),
+                "child",
+            )
         )
 
     def _spawn_root(
@@ -355,9 +428,10 @@ class AgentControlPlane:
         turn_id: UUID | None,
         parent_run_id: UUID | None,
         change_scope: tuple[str, ...],
+        tool_scope: tuple[str, ...],
     ) -> AgentRecord:
         """Root spawn: a single spawned.v2 write; no pseudo reserve/release."""
-        fingerprint = _fingerprint({
+        fingerprint_source = {
             "operation": "spawn",
             "parent": None,
             "task_id": task_id,
@@ -367,7 +441,8 @@ class AgentControlPlane:
             "context_mode": context_mode.value,
             "turn_id": None if turn_id is None else str(turn_id),
             "limits": _limits_document(self.limits),
-        })
+        }
+        fingerprint = _fingerprint(_with_tool_scope(fingerprint_source, tool_scope))
         for _ in range(MAX_CAS_RETRIES):
             if self._receipt_conflict(command_id, fingerprint):
                 raise AgentError("agent_spawn_idempotency_conflict")
@@ -391,6 +466,7 @@ class AgentControlPlane:
                 capacity_reservation_id=None,
                 budget_reservation_id=None,
                 change_scope=change_scope,
+                tool_scope=tool_scope,
             )
             try:
                 self.event_store.append_batch(
@@ -423,6 +499,7 @@ class AgentControlPlane:
         context_mode: ContextMode,
         turn_id: UUID | None,
         change_scope: tuple[str, ...],
+        tool_scope: tuple[str, ...],
     ) -> AgentRecord:
         """Atomic four-stream spawn (section 5.5, P0-03).
 
@@ -433,7 +510,7 @@ class AgentControlPlane:
         parent = self.graph.load(parent_agent_id)
         if parent is None:
             raise AgentError("parent_agent_missing")
-        fingerprint = _fingerprint({
+        fingerprint_source = {
             "operation": "spawn",
             "parent": str(parent_agent_id),
             "parent_run_id": (
@@ -447,7 +524,8 @@ class AgentControlPlane:
             "context_mode": context_mode.value,
             "turn_id": None if turn_id is None else str(turn_id),
             "limits": _limits_document(self.limits),
-        })
+        }
+        fingerprint = _fingerprint(_with_tool_scope(fingerprint_source, tool_scope))
         for _ in range(MAX_CAS_RETRIES):
             if self._receipt_conflict(command_id, fingerprint):
                 raise AgentError("agent_spawn_idempotency_conflict")
@@ -457,7 +535,9 @@ class AgentControlPlane:
             parent = self.graph.load(parent_agent_id)
             if parent is None:
                 raise AgentError("parent_agent_missing")
-            self._validate_spawn_parent(parent, parent_run_id, scopes, principal_id)
+            self._validate_spawn_parent(
+                parent, parent_run_id, scopes, principal_id, tool_scope,
+            )
             if self.graph.has_cycle(parent_agent_id, child_id):
                 raise AgentError("agent_spawn_cycle")
             depth = (
@@ -543,6 +623,7 @@ class AgentControlPlane:
                 capacity_reservation_id=reservation_id,
                 budget_reservation_id=reservation_id,
                 change_scope=change_scope,
+                tool_scope=tool_scope,
             )
             writes = (
                 StreamWrite(
@@ -2194,6 +2275,7 @@ class AgentControlPlane:
         parent_run_id: UUID | None,
         scopes: tuple[str, ...],
         principal_id: str,
+        tool_scope: tuple[str, ...],
     ) -> None:
         if parent.state in (
             AgentState.COMPLETED,
@@ -2209,6 +2291,10 @@ class AgentControlPlane:
             if parent_run_id != parent.run_id:
                 raise AgentError("parent_run_fenced")
         if not set(scopes).issubset(set(parent.scopes)):
+            raise AgentError("child_scope_escalation")
+        # 工具面同理:子名单必须是父名单的子集;父有限时,空的子名单(=不限制)
+        # 也不能派。派单时 ``turn_dispatch`` 会按当时的持久投影再核一次。
+        if not tool_scope_within(tool_scope, parent.tool_scope):
             raise AgentError("child_scope_escalation")
         # Issue #15 F1: policy rules match on the principal NAME, so claiming
         # an ancestor's name is claiming its authority.  A child may inherit
@@ -2227,7 +2313,7 @@ class AgentControlPlane:
     def _narrow_delegated_identity(
         self, parent: AgentRecord, principal_id: str, scopes: tuple[str, ...]
     ) -> None:
-        from ..policy import PolicyError, Principal, narrow_child_principal
+        from ..authorization.policy import PolicyError, Principal, narrow_child_principal
 
         try:
             narrowed = narrow_child_principal(
@@ -2274,6 +2360,7 @@ class AgentControlPlane:
         capacity_reservation_id: UUID | None,
         budget_reservation_id: UUID | None,
         change_scope: tuple[str, ...],
+        tool_scope: tuple[str, ...],
     ) -> NewEvent:
         return self._event(
             command_id,
@@ -2291,6 +2378,7 @@ class AgentControlPlane:
                 "principal_id": principal_id,
                 "scopes": list(scopes),
                 "change_scope": list(change_scope),
+                "tool_scope": list(tool_scope),
                 "context_mode": context_mode.value,
                 "created_at": observed_at.isoformat(),
                 "depth": depth,

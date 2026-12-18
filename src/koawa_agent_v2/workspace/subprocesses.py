@@ -1,13 +1,14 @@
 """Bounded subprocess pipe transport for workspace Git/container helpers."""
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from ..agents.graph import AgentError
+from ..errors import AgentError
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +16,26 @@ class BoundedProcessResult:
     returncode: int
     stdout: bytes
     stderr: bytes
+
+
+def git_environment(git_binary: str) -> dict[str, str]:
+    """Common hermetic Git environment for workspace Git helpers.
+
+    Disables hooks, user/system config, prompts, pagers, external diff and
+    optional index writes, and normalizes the locale. Callers may update the
+    returned dict (it is a fresh copy) with command-specific variables.
+    """
+    return {
+        "PATH": str(Path(git_binary).parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "GIT_PAGER": "cat",
+        "GIT_EXTERNAL_DIFF": "",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "LC_ALL": "C",
+    }
 
 
 def run_bounded(
@@ -109,4 +130,4 @@ def run_bounded(
     )
 
 
-__all__ = ["BoundedProcessResult", "run_bounded"]
+__all__ = ["BoundedProcessResult", "git_environment", "run_bounded"]
