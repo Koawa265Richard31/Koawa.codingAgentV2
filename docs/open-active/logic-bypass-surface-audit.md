@@ -9,7 +9,7 @@
 
 | # | 绕行面 | 兜底层 | 状态 | 复验方式 |
 | --- | --- | --- | --- | --- |
-| 1 | 测试执行 = 任意代码执行 | 容器（`--network none`、非 root、只读根）；host 需显式 `allow_unisolated_execution` | 实测 | `tests/test_dependency_deadlock.py::...host_runner_requires_explicit_opt_in` |
+| 1 | 测试执行 = 任意代码执行 | 容器（`--network none`、非 root、只读根）；host 的信任由 `sandbox.host_trust` 声明（`untrusted` 时拒绝宿主执行） | 实测 | `tests/test_dependency_deadlock.py::...host_runner_trust_is_not_granted_by_legacy_flag_or_free_text` |
 | 2 | 测试面被改写制造假通过 | 默认 `protected_paths` + 收集数基线 | 实测 | 同上 `test_test_surface_is_protected_by_default`、`test_collection_regression_is_not_a_pass` |
 | 3 | 路径校验与使用之间的 TOCTOU | 容器只读挂载；逻辑层仅有包含校验 | **未知**（竞态未实测） | 见下节 |
 | 4 | MCP server 自身副作用 | 仅容器化 MCP 有边界 | 代码确认 | `tests/test_logic_bypass_audit.py`（envelope 标注） |
@@ -25,9 +25,9 @@
   `no-new-privileges`、`--read-only`、只挂候选副本。内核裁决，逻辑层写错也炸不出工作区。
 - **host 路径**：以调用账户身份执行，**没有**文件系统或网络隔离。
 
-处置：JSON 配置里 `runner: "host"` 必须同时给出 `allow_unisolated_execution: true`，
-否则装配失败（`unisolated_execution_forbidden`）。这是一次显式的、可 grep 的决策，
-而不是继承来的默认值。回执与 `finalize_task` 都会带 `isolation` 标记。
+处置：宿主 runner 的信任由 JSON 配置的 `sandbox.host_trust` 表达
+（`untrusted` / `builtin_fixture` / `user_confirmed`，默认 `user_confirmed`）；`untrusted` 时宿主执行被拒
+（`repository_not_trusted_for_host_execution`），旧的 `allow_unisolated_execution` 开关已删除。回执与 `finalize_task` 都会带 `isolation` 标记。
 
 残余风险：选择了 host 就等于接受该风险。这一点不再由代码兜底。
 
