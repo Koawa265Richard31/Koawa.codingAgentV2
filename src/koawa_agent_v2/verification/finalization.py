@@ -110,11 +110,16 @@ class VerificationLedger:
         context: ToolExecutionContext,
         result: PatchTransactionResult,
     ) -> None:
+        self.record_patch_receipt(
+            context.run_id, result.patch_sha256, tuple(item.path for item in result.files),
+        )
+
+    def record_patch_receipt(self, run_id: UUID, digest: str, paths: tuple[str, ...]) -> None:
         with self._lock:
-            state = self._state(context.run_id)
+            state = self._state(run_id)
             state.generation += 1
-            state.patch_digests.append(result.patch_sha256)
-            state.patched_paths.update(item.path for item in result.files)
+            state.patch_digests.append(digest)
+            state.patched_paths.update(paths)
             self._invalidate_final(state)
 
     def reserve_test(self, run_id: UUID) -> int:

@@ -418,6 +418,13 @@ class RuntimeAssemblyTest(unittest.TestCase):
                 workspace_mode=WorkspaceMode.SANDBOX_WRITE,
             )
             model = RecordingModel()
+            operations = []
+
+            def run_workspace_fixture(workspace, request, **_kwargs):
+                from koawa_agent_v2.sandbox.workspace_worker import run_request
+
+                operations.append((request["operation"], request.get("name")))
+                return run_request(workspace._root, request)
 
             def run_fixture_tests(candidate, *args, **kwargs):
                 return TrustedCommandRunner(
@@ -435,6 +442,10 @@ class RuntimeAssemblyTest(unittest.TestCase):
 
             with (
                 patch("koawa_agent_v2.runtime.assembly.DockerCommandRunner", run_fixture_tests),
+                patch(
+                    "koawa_agent_v2.sandbox.workspace_tools.SandboxWorkspaceTools.request",
+                    run_workspace_fixture,
+                ),
                 AppRuntime(config, model_client=model) as app,
             ):
                 outcome = app.run("make tests pass")
@@ -444,6 +455,11 @@ class RuntimeAssemblyTest(unittest.TestCase):
                 patch_receipt, _ = _result(model.requests[-1], "patch")
                 self.assertEqual("sandbox_candidate", patch_receipt["workspace"]["write_target"])
                 self.assertFalse(patch_receipt["workspace"]["host_workspace_updated"])
+                self.assertIn(("baseline_git", None), operations)
+                self.assertIn(("repository_tool", "read_file"), operations)
+                self.assertIn(("repository_tool", "apply_patch"), operations)
+                self.assertIn(("git_status", None), operations)
+                self.assertIn(("git_diff", None), operations)
                 final_receipt, _ = _result(model.requests[-1], "finalize")
                 self.assertEqual("passed", final_receipt["test"]["outcome"])
                 self.assertEqual("not_applied", final_receipt["workspace"]["host_delivery_status"])

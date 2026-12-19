@@ -239,15 +239,24 @@ trusted test profiles (fixed argv, optional `release_fields` / `sensitive` /
 [config examples](docs/open-active/examples/). Docker is optional; sensitive
 test profiles refuse the host runner by configuration instead of relaxing.
 
-For a local development profile, JSON configurations selecting
-`host` must explicitly set `sandbox.allow_unisolated_execution` to
-`true`. Required tests always keep the default test paths protected; extra
-`policy.protected_paths` add to them. A recognized environment failure
-does not count as a candidate failure. Only a releasing, non-sensitive
-profile with exact names configured in `policy.dependency_allowed_packages`
-can show those names or request a preparation handoff. The handoff cannot
-install dependencies. Reported pytest/unittest counts are a regression check
-within the running runtime, not a persistent inventory of the test surface.
+For a local development profile, JSON configurations selecting `host`
+express trust through `sandbox.host_trust` (`untrusted`, `builtin_fixture` or
+`user_confirmed`, the default). Required tests always keep the default test
+paths protected; extra `policy.protected_paths` add to them. A recognized
+environment failure does not count as a candidate failure. Only a releasing,
+non-sensitive profile with exact names configured in
+`policy.dependency_allowed_packages` can show those names or request a
+preparation handoff. The handoff cannot install dependencies. Reported
+pytest/unittest counts are a regression check within the running runtime, not
+a persistent inventory of the test surface.
+
+The `sandbox_write` workspace mode requires an immutable Linux Docker image
+with `/usr/local/bin/python` and Git. Build it from
+[docker/agent-runtime.Dockerfile](docker/agent-runtime.Dockerfile). Repository
+tools, private Git commands and test profiles run in network-disabled
+containers against the same private candidate. The candidate remains a host
+staging directory mounted into those containers. Writing the approved diff
+back to the original workspace is a separate step.
 
 Workspace and collaboration rules: [AGENTS.md](AGENTS.md) — typed events only,
 JSON persistence only, slice-scoped commits, evidence discipline (skipped

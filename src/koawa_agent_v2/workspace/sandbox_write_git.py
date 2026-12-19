@@ -17,7 +17,7 @@ import os
 import shutil
 import stat
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from ..errors import AgentError
 from ..path_rules import is_link_or_reparse
@@ -39,9 +39,10 @@ from .subprocesses import run_bounded
 class _GitRunner:
     """Run Git only inside the private candidate with a fixed environment."""
 
-    def __init__(self, executable: str, home: str) -> None:
+    def __init__(self, executable: str, home: str, run: Callable[..., bytes] | None = None) -> None:
         self.executable = executable
         self.home = home
+        self._run = run
 
     def run(
         self,
@@ -50,9 +51,13 @@ class _GitRunner:
         *,
         input_bytes: bytes | None = None,
     ) -> bytes:
+        if self._run is not None:
+            return self._run(root, arguments, input_bytes=input_bytes)
         environment = _git_environment(self.executable, self.home)
         argv = (
             self.executable,
+            "-c",
+            f"safe.directory={root}",
             "-c",
             "core.autocrlf=false",
             "-c",

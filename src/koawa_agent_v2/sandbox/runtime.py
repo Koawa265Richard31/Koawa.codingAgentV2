@@ -1144,6 +1144,7 @@ class DockerCommandRunner:
         *,
         progress_guard: Callable[[], None] | None = None,
         execution_id: UUID | None = None,
+        readonly_mounts: tuple[tuple[Path, str], ...] = (),
     ) -> CommandResult:
         """Run one host-defined profile object without pre-registration."""
 
@@ -1171,6 +1172,7 @@ class DockerCommandRunner:
                 profile,
                 execution_id,
                 progress_guard,
+                readonly_mounts=readonly_mounts,
             )
         except CommandRunnerError:
             raise
@@ -1184,13 +1186,26 @@ class DockerCommandRunner:
         profile: SandboxCommandProfile,
         execution_id: UUID,
         progress_guard: Callable[[], None] | None,
+        *,
+        readonly_mounts: tuple[tuple[Path, str], ...] = (),
     ) -> CommandResult:
         if profile.workspace_manifest and not profile.scratch_policy_ref:
             # §2: scratch_policy_ref missing -> a scratch-requiring isolated
             # run does not start.
             raise SandboxError("scratch_policy_required")
         if profile.workspace_manifest:
+            if readonly_mounts:
+                raise SandboxError("sandbox_manifest_mount_conflict")
             return self._run_manifest_profile(profile, execution_id, progress_guard)
+        readonly_mounts = tuple(
+            (resolve_workspace_mount(source)[0], destination)
+            for source, destination in readonly_mounts
+        )
+        if len({destination for _, destination in readonly_mounts}) != len(readonly_mounts) or any(
+            destination not in ("/koawa-code/koawa_agent_v2", "/koawa-request")
+            for _, destination in readonly_mounts
+        ):
+            raise SandboxError("invalid_sandbox_tool_mount")
         root, digest = resolve_workspace_mount(
             self._root,
             max_entries=self._limits.max_workspace_entries,
@@ -1214,7 +1229,7 @@ class DockerCommandRunner:
         create_started = time.monotonic()
         created = _run_cli(
             self._docker,
-            self._create_arguments(profile, allocation),
+            self._create_arguments(profile, allocation, readonly_mounts=readonly_mounts),
             timeout_seconds=30.0,
         )
         if (
@@ -1253,6 +1268,7 @@ class DockerCommandRunner:
             profile,
             self._limits,
             workspace_writable=self._workspace_writable,
+            readonly_mounts=readonly_mounts,
         ):
             current = self._store.finish(
                 allocation,
@@ -1448,6 +1464,7 @@ class DockerCommandRunner:
         allocation: SandboxAllocation,
         *,
         workspace: object | None = None,
+        readonly_mounts: tuple[tuple[Path, str], ...] = (),
     ) -> tuple[str, ...]:
         """Container create argv.
 
@@ -1505,6 +1522,8 @@ class DockerCommandRunner:
         ]
         for name, value in allocation.expected_labels:
             values.extend(("--label", f"{name}={value}"))
+        for source, destination in readonly_mounts:
+            values.extend(("--mount", f"type=bind,src={source},dst={destination},readonly"))
         if workspace is not None:
             values.extend(
                 (
@@ -1757,6 +1776,7 @@ def _container_security_matches(
     limits: SandboxLimits,
     *,
     workspace_writable: bool = False,
+    readonly_mounts: tuple[tuple[Path, str], ...] = (),
 ) -> bool:
     if inspected is None or not _container_matches_allocation(
         inspected,
@@ -1766,6 +1786,24 @@ def _container_security_matches(
         return False
     config = inspected.get("Config")
     host = inspected.get("HostConfig")
+    if readonly_mounts:
+        mounts = inspected.get("Mounts", ())
+        actual = {
+            mount.get("Destination"): mount
+            for mount in mounts
+            if isinstance(mount, Mapping) and mount.get("Type") == "bind"
+        }
+        if set(actual) != {"/workspace", *(destination for _, destination in readonly_mounts)}:
+            return False
+        for source, destination in readonly_mounts:
+            mount = actual[destination]
+            if mount.get("RW") is not False:
+                return False
+            try:
+                if Path(mount["Source"]).resolve(strict=True) != source:
+                    return False
+            except (KeyError, OSError, TypeError, ValueError):
+                return False
     if not isinstance(config, Mapping) or not isinstance(host, Mapping):
         return False
     if (
