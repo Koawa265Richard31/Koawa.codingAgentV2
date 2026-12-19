@@ -57,6 +57,7 @@ from koawa_agent_v2.model.protocol import (
     UserMessage,
 )
 from koawa_agent_v2.runtime.app import AppRuntime
+from koawa_agent_v2.runtime import assembly
 from koawa_agent_v2.runtime.assembly import assemble_runtime
 from koawa_agent_v2.runtime.config import (
     PolicyConfig,
@@ -85,6 +86,7 @@ from koawa_agent_v2.runtime.delegation_wiring import (
     delegation_registrar,
 )
 from koawa_agent_v2.runtime.modes.facade import tool_surface_root
+from koawa_agent_v2.verification.runner import CommandRunnerError
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,6 +109,13 @@ def _init_repo(root: Path) -> None:
     _git(root, "config", "user.email", "lane-f@example.invalid")
     _git(root, "config", "user.name", "Lane F")
     (root / "src.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # 仓库里带着一个现在会失败的测试:子回合在副本里改完 VALUE 之后它能通过。
+    (root / "test_src.py").write_text(
+        "import unittest\n\nfrom src import VALUE\n\n\n"
+        "class ValueTest(unittest.TestCase):\n"
+        "    def test_value_is_two(self):\n        self.assertEqual(2, VALUE)\n",
+        encoding="utf-8",
+    )
     _git(root, "add", "--all")
     _git(root, "commit", "-qm", "fixture baseline")
 
@@ -495,7 +504,9 @@ class _CodingModel:
     它是否用自己的 apply_patch 落盘。子回合按 ``child_first`` 走:
 
     - ``read``:读 src.py → 用 apply_patch 改它 → 交说明。
-    - ``test``:一上来就点名 run_test_profile(不在它的工具面里)。
+    - ``test``:一上来就在副本里点名 run_test_profile(改之前,测试失败)。
+    - ``read_test``:读 → 改 → 跑测试(此时副本里 VALUE 已是 2,测试通过)。
+    - ``dispatch``:一上来就点名 dispatch_child_task(不在它的工具面里)。
     - ``out_of_scope``:先试着往范围外加文件,被拒后照常读、改、交说明。
     - ``only_out_of_scope``:只试着往范围外加文件,被拒后直接交说明。
     """
@@ -503,6 +514,8 @@ class _CodingModel:
     _STEPS = {
         "read": ("read", "patch"),
         "test": ("test",),
+        "read_test": ("read", "patch", "test"),
+        "dispatch": ("dispatch",),
         "out_of_scope": ("out_of_scope", "read", "patch"),
         "only_out_of_scope": ("out_of_scope",),
     }
@@ -528,6 +541,10 @@ class _CodingModel:
             if step == "test":
                 return _tool_call_stream(
                     request, "run_test_profile", json.dumps({"profile_id": "unit"}),
+                )
+            if step == "dispatch":
+                return _tool_call_stream(
+                    request, "dispatch_child_task", json.dumps({"task": "nested"}),
                 )
             if step == "out_of_scope":
                 return _tool_call_stream(
@@ -795,19 +812,22 @@ class CodingDelegationPathTest(_AssembledFixture):
         )
         child_first = _requests(model, "child")[0]
 
-        # 工具面 = 读三个 + apply_patch:没有测试、派单、收尾,也没有 git 类工具。
+        # 工具面 = 读三个 + apply_patch + run_test_profile:没有派单、收尾,也
+        # 没有 git 类工具。
         self.assertEqual(sorted(CODING_TOOLS), _tool_names(child_first))
         instructions = [
             item for item in child_first.input_items
             if isinstance(item, InstructionMessage)
         ]
         self.assertEqual(
-            [InstructionRole.SYSTEM, InstructionRole.DEVELOPER],
+            [InstructionRole.SYSTEM, InstructionRole.DEVELOPER, InstructionRole.DEVELOPER],
             [item.role for item in instructions],
         )
         self.assertTrue(instructions[0].content.startswith(_CODING_SYSTEM_PREFIX))
         self.assertIn("允许改动的范围", instructions[1].content)
         self.assertIn("src.py", instructions[1].content)
+        # 子回合知道自己能用哪些测试 profile(与父级同一条 runtime 事实)。
+        self.assertIn('the registered test profiles are "unit"', instructions[2].content)
         # 任务正文只出现一次。
         self.assertEqual(
             [_CHILD_CODING_TASK],
@@ -822,6 +842,12 @@ class CodingDelegationPathTest(_AssembledFixture):
         self.assertEqual(["src.py"], payload["changed_files"])
         self.assertNotIn("error_code", payload)
         self.assertIn("真实目录现在还没有任何变化", payload["note"])
+        # 子回合这次没跑测试:证据如实说没有运行,更没有"这一版通过了"。
+        self.assertEqual(
+            {"run_count": 0, "current_candidate_passed": False, "runs": [],
+             "side_effect_paths": []},
+            payload["tests"],
+        )
         patch = parse_patch_document(payload["patch_json"])
         self.assertEqual(patch.document_sha256, payload["patch_sha256"])
         self.assertEqual("src.py", patch.changes[0].path)
@@ -868,13 +894,57 @@ class CodingDelegationPathTest(_AssembledFixture):
         )
         self.assertEqual(" M src.py\n", _porcelain(self.repo))
 
-    def test_a_coding_child_cannot_run_tests_or_dispatch(self) -> None:
+    def test_a_coding_child_runs_tests_in_its_own_copy_and_hands_back_evidence(self) -> None:
+        model = _CodingModel(child_first="read_test")
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        # 子回合四轮:读、改、跑测试、交说明。
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "child#3", "child#4", "parent#2"],
+            model.labels,
+        )
+        payload = self._dispatch_payload(model)
+        self.assertEqual(("completed", ["src.py"]), (payload["child_state"], payload["changed_files"]))
+        tests = payload["tests"]
+        self.assertEqual(1, tests["run_count"], tests)
+        self.assertEqual(("unit", "passed", 0), (
+            tests["runs"][0]["profile_id"], tests["runs"][0]["outcome"], tests["runs"][0]["exit_code"],
+        ))
+        # 通过的那一版就是交回的这一版。
+        self.assertIs(True, tests["current_candidate_passed"])
+        self.assertEqual([], tests["side_effect_paths"])
+        self.assertIn("current_candidate_passed", payload["note"])
+        # 反向对照:仓库里那个测试断言 VALUE == 2,而真实目录里 VALUE 还是 1。
+        # 证据说"通过",所以被测的只能是副本——同一个测试在真实目录里会失败。
+        self.assertEqual("VALUE = 1\n", (self.repo / "src.py").read_text(encoding="utf-8"))
+        self.assertEqual("", _porcelain(self.repo))
+        self.assertEqual(
+            "VALUE = 2\n",
+            parse_patch_document(payload["patch_json"]).changes[0].hunks[0].new_lines[0] + "\n",
+        )
+
+    def test_a_failing_test_run_is_handed_back_as_failed_evidence(self) -> None:
         model = _CodingModel(child_first="test")
         app = self._app(model)
 
         app.run("delegate the fix")
 
-        # 子回合点名 run_test_profile:第一轮就被拒,没有第二轮。
+        # 子回合改之前跑了一次测试(失败):证据如实是失败,不替任何版本背书。
+        payload = self._dispatch_payload(model)
+        tests = payload["tests"]
+        self.assertEqual(1, tests["run_count"], tests)
+        self.assertEqual("failed", tests["runs"][0]["outcome"])
+        self.assertIs(False, tests["current_candidate_passed"])
+
+    def test_a_coding_child_still_cannot_dispatch(self) -> None:
+        model = _CodingModel(child_first="dispatch")
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        # 子回合点名 dispatch_child_task:第一轮就被拒,没有第二轮。
         self.assertEqual(["parent#1", "child#1", "parent#2"], model.labels)
         payload = self._dispatch_payload(model)
         self.assertEqual(
@@ -883,6 +953,27 @@ class CodingDelegationPathTest(_AssembledFixture):
         )
         self.assertNotIn("patch_json", payload)
         self.assertEqual("", _porcelain(self.repo))
+
+    def test_the_child_test_decision_follows_the_parent_configuration(self) -> None:
+        # 父级配了"测试要拒":子回合在副本上也跑不了,委派不是绕开的路。
+        config = replace(
+            self.config, policy=replace(self.config.policy, test_decision=Decision.DENY),
+        )
+        model = _CodingModel(child_first="read_test")
+        app = self._app(model, config)
+
+        app.run("delegate the fix")
+
+        refused = next(
+            item for item in _tool_results(_requests(model, "child")[3])
+            if item.call_ref.call_id == "call-run_test_profile"
+        )
+        self.assertTrue(refused.is_error, refused.content)
+        payload = self._dispatch_payload(model)
+        self.assertEqual("completed", payload["child_state"])
+        self.assertEqual(
+            (0, False), (payload["tests"]["run_count"], payload["tests"]["current_candidate_passed"]),
+        )
 
     def test_an_out_of_scope_write_is_refused_in_the_copy_on_the_spot(self) -> None:
         model = _CodingModel(child_first="out_of_scope")
@@ -940,6 +1031,36 @@ class CodingDelegationPathTest(_AssembledFixture):
             [], [r for r in _agent_records(app) if r.principal_id.startswith("delegate-")],
         )
         self.assertEqual("", _porcelain(self.repo))
+
+    def test_when_no_test_runner_can_be_built_the_child_gets_no_test_surface(self) -> None:
+        # 给副本配不出测试运行器(这里模拟容器守护进程不可用):子回合照常改
+        # 代码,但没有 run_test_profile,回执里没有证据,说明里写明没在副本上
+        # 测过。父级自己的运行器不受影响。
+        model = _CodingModel()
+        app = self._app(model)
+        build_runner = assembly._build_command_runner
+
+        def parent_only(config, store, *, user_trust=False):
+            if Path(config.repo) != self.repo.resolve():
+                raise CommandRunnerError("docker_daemon_unavailable")
+            return build_runner(config, store, user_trust=user_trust)
+
+        with mock.patch.object(assembly, "_build_command_runner", parent_only):
+            app.run("delegate the fix")
+
+        child_first = _requests(model, "child")[0]
+        self.assertEqual(
+            sorted(CODING_TOOLS - {"run_test_profile"}), _tool_names(child_first),
+        )
+        instructions = [
+            item for item in child_first.input_items if isinstance(item, InstructionMessage)
+        ]
+        self.assertEqual(2, len(instructions))
+        payload = self._dispatch_payload(model)
+        self.assertEqual("completed", payload["child_state"])
+        self.assertEqual(["src.py"], payload["changed_files"])
+        self.assertNotIn("tests", payload)
+        self.assertIn("这次子回合没有测试面", payload["note"])
 
 
 class ChildWorkerConstructionTest(_AssembledFixture):
@@ -1292,8 +1413,8 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
             self.assertNotIn(name, DELEGABLE_TOOLS)
 
     def test_a_scope_naming_apply_patch_is_a_coding_child(self) -> None:
-        # 持久名单里有 apply_patch = 编码子回合:读三个 + apply_patch;派单、
-        # 跑测试、收尾这些照旧一个都不带。
+        # 持久名单里有 apply_patch = 编码子回合:读三个 + apply_patch +
+        # run_test_profile(测试跑在它自己的副本上);派单、收尾照旧一个都不带。
         self.assertEqual(
             frozenset({"read_file", "apply_patch"}),
             TurnWorkerChildExecutor.allowed_tools(
@@ -1305,7 +1426,8 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
             TurnWorkerChildExecutor.allowed_tools(("apply_patch",)),
         )
         self.assertEqual(CODING_TOOLS, TurnWorkerChildExecutor.allowed_tools(tuple(CODING_TOOLS)))
-        for name in ("dispatch_child_task", "run_test_profile", "finalize_task", "git_diff"):
+        self.assertIn("run_test_profile", CODING_TOOLS)
+        for name in ("dispatch_child_task", "finalize_task", "git_diff"):
             self.assertNotIn(name, CODING_TOOLS)
         self.assertTrue(CODING_TOOLS <= ALL_DELEGABLE_TOOLS)
         self.assertTrue(DELEGABLE_TOOLS <= ALL_DELEGABLE_TOOLS)
@@ -1520,7 +1642,7 @@ class DelegationDeclarationTest(unittest.TestCase):
         self._attach_writable_parent()
         before = self._events()
 
-        for tools in (["mcp:whatever"], ["run_test_profile"], ["dispatch_child_task"]):
+        for tools in (["mcp:whatever"], ["dispatch_child_task"]):
             with self.subTest(tools=tools):
                 with self.assertRaises(AgentError) as failure:
                     self.delegation.run_delegation(
@@ -1530,6 +1652,12 @@ class DelegationDeclarationTest(unittest.TestCase):
                 self.assertEqual("delegation_tool_not_delegable", failure.exception.code)
 
         self.assertEqual(before, self._events())
+        # run_test_profile 在编码面里:编码子回合在自己的副本上跑测试。
+        self._attach_writable_parent()
+        outcome = self.delegation.run_delegation(
+            turn_id=self.turn.turn_id, task="fix", mode="patch", tools=["run_test_profile"],
+        )
+        self.assertEqual(("run_test_profile",), self._child(outcome).tool_scope)
 
     def test_an_unknown_mode_is_refused_without_writes(self) -> None:
         self._attach_writable_parent()

@@ -696,6 +696,47 @@ def build_verified_coding_tool_registry(
         raise
 
 
+def _register_run_test_tool(registry, tools: _VerificationTools) -> None:
+    registry.register(
+        ToolSpec(
+            "run_test_profile",
+            "Run one administrator-configured trusted test profile; never accepts argv or shell.",
+            RunTestArguments,
+            {
+                "type": "object",
+                "properties": {
+                    "profile_id": {"type": "string", "minLength": 1, "maxLength": 64}
+                },
+                "required": ["profile_id"],
+                "additionalProperties": False,
+            },
+        ),
+        tools.run_test_profile,
+    )
+
+
+def register_test_tool(
+    registry,
+    *,
+    runner: CommandRunner,
+    git: GitFacade,
+    verification: VerificationLedger,
+    limits: D5ToolLimits,
+    release_contracts: _ContractResolver | None = None,
+) -> None:
+    """只登记 ``run_test_profile``;回执的出具方式与父级工具目录里的那一个相同。
+
+    编码子回合用它在自己的副本上跑测试:运行器、账本和发布契约解析由调用方给。
+    """
+
+    _register_run_test_tool(
+        registry,
+        _VerificationTools(
+            runner, git, verification, limits, release_contracts=release_contracts,
+        ),
+    )
+
+
 def _register_verification_tools(
     registry: CodingToolRegistry,
     runner: CommandRunner,
@@ -715,28 +756,13 @@ def _register_verification_tools(
         workspace_scope=workspace_scope,
         delivery_status=delivery_status,
     )
+    _register_run_test_tool(registry, tools)
     empty_schema = {
         "type": "object",
         "properties": {},
         "required": [],
         "additionalProperties": False,
     }
-    registry.register(
-        ToolSpec(
-            "run_test_profile",
-            "Run one administrator-configured trusted test profile; never accepts argv or shell.",
-            RunTestArguments,
-            {
-                "type": "object",
-                "properties": {
-                    "profile_id": {"type": "string", "minLength": 1, "maxLength": 64}
-                },
-                "required": ["profile_id"],
-                "additionalProperties": False,
-            },
-        ),
-        tools.run_test_profile,
-    )
     if dependency_scope is not None:
         registry.register(
             ToolSpec(

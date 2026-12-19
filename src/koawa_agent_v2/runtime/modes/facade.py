@@ -326,6 +326,15 @@ def tool_surface_root(assembled: object) -> Path | None:
     return Path(assembled.config.repo)
 
 
+def host_tests_need_os_boundary(assembled: object) -> bool:
+    """在副本上跑测试的宿主运行器要不要套 user_trust 那道 OS 文件边界。
+
+    与父级运行器的包装保持一致:父级在这一档拒跑,子回合在副本上同样拒跑。
+    """
+
+    return getattr(assembled, "user_trust_mode", None) is not None
+
+
 def build_mode_facade(
     assembled: object,
     *,

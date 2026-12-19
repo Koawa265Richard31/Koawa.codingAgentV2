@@ -20,14 +20,19 @@
 ``task`` 原样成为子回合的用户输入,只出现一次。
 
 **编码**(``mode="patch"``):子回合在父级工作目录的一份**隔离副本**里用
-list_files/search_text/read_file/apply_patch 改代码——不能运行测试、不能再
-派单。回合结束后,副本相对快照的改动被导成一份 apply_patch 补丁,先在一份
-干净样本上试放验证,再经工具结果交回父级;此时真实目录没有任何变化。落盘
-由父级调用自己的 apply_patch 完成:它仍是真实目录唯一的写入者,审批与档位
-门照旧生效。补丁里的每一处改动都必须落在派单时声明的 ``paths`` 里。
+list_files/search_text/read_file/apply_patch 改代码,并在副本上运行父级配置的
+测试 profile(run_test_profile)——不能再派单。回合结束后,副本相对快照的改动
+被导成一份 apply_patch 补丁,先在一份干净样本上试放验证,再经工具结果交回
+父级;此时真实目录没有任何变化。落盘由父级调用自己的 apply_patch 完成:它
+仍是真实目录唯一的写入者,审批与档位门照旧生效。补丁里的每一处改动都必须
+落在派单时声明的 ``paths`` 里。
 
-两种子回合都是会话面回合(没有任务完成门):交付物是结论或补丁,所以子回合
-不该、也不能拿出"改了文件并验证过"的证据。
+子回合的测试证据随补丁一起交回,只说明子回合自己的那一版副本:每次运行记
+下被测副本的内容摘要,交回时核对它是不是最终交回的这一版。测试进程留下的
+缓存和产物不算子回合的改动,不进入补丁。
+
+两种子回合都是会话面回合(没有任务完成门):交付物是结论或补丁(附它自己副本
+上的测试证据),所以子回合不该、也不能拿出"真实目录已改并验证过"的证据。
 
 本模块不读也不改配置上的档位字段——档位相关的判断(比如父级的工具面在哪个
 目录)只在 config / assembly / modes 门面里做。
@@ -69,6 +74,8 @@ from ..model.stream import assemble_model_stream
 from .child_workspace import (
     CODING_TOOLS,
     ChildPatch,
+    ChildTestEvidence,
+    ChildTestRecorder,
     ChildWorkspace,
     build_child_registry,
     export_child_patch,
@@ -90,14 +97,15 @@ _DELEGATE_SYSTEM = (
 
 _CODING_SYSTEM = (
     "你是被父 Agent 委派的子 Agent,负责完成一项编码任务:在你自己的工作副本里"
-    "读代码、用 apply_patch 改代码,然后交回说明。\n"
+    "读代码、用 apply_patch 改代码、运行测试,然后交回说明。\n"
     "你工作在一个隔离副本上——它是派单那一刻父 Agent 工作目录的快照。你在副本"
     "里的改动不会直接落到真实目录:回合结束后改动会被导成一份补丁,由父 Agent "
     "决定是否落盘。\n"
-    "你可以使用 list_files、search_text、read_file 和 apply_patch。你不能运行"
-    "测试、提交或再派单,也不要声称自己做过这些。\n"
-    "用与任务相同的语言作答。做完后说明:改了哪些文件、每处改动的意图、哪些你"
-    "没有验证(比如没跑过测试)、以及你注意到的风险。只报告你实际做过的事。"
+    "你可以使用 list_files、search_text、read_file、apply_patch 和 run_test_profile。"
+    "测试跑在你的副本上,通过只说明你这一版副本通过了,不代表真实目录。你不能"
+    "提交或再派单,也不要声称自己做过这些。\n"
+    "用与任务相同的语言作答。做完后说明:改了哪些文件、每处改动的意图、运行过"
+    "哪些测试及结果、哪些你没有验证,以及你注意到的风险。只报告你实际做过的事。"
 )
 
 #: 子回合的两种形态。派单参数 ``mode`` 取这两个值之一。
@@ -166,6 +174,26 @@ def _coding_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, 
             InstructionRole.DEVELOPER,
             "允许改动的范围(apply_patch 会拒绝范围外的路径,范围外的改动也会让"
             "整份补丁被拒):" + "、".join(change_scope),
+        ),
+    )
+
+
+def _test_profiles_context(config) -> tuple[InstructionMessage, ...]:
+    """把注册的测试 profile id 告诉编码子回合(与父级同一条 runtime 事实)。
+
+    没有它,模型只能猜 profile id。只在子回合确实拿到了测试面时才附带。
+    """
+
+    profiles = tuple(getattr(config, "test_profiles", ()) or ())
+    if not profiles:
+        return ()
+    names = ", ".join(f'"{profile.profile_id}"' for profile in profiles)
+    return (
+        InstructionMessage(
+            InstructionRole.DEVELOPER,
+            "Runtime configuration: the registered test profiles are "
+            f"{names}. These are the only valid run_test_profile profile_id "
+            "values; they run against your copy, not the real workspace.",
         ),
     )
 
@@ -265,6 +293,8 @@ class _CodingSession:
     registry: object
     change_scope: tuple[str, ...]
     limits: PatchLimits
+    #: 测试面;父级没有配置测试 profile(或配不出运行器)时为 ``None``。
+    tests: ChildTestRecorder | None = None
 
     def export(self) -> ChildPatch:
         return export_child_patch(
@@ -274,9 +304,38 @@ class _CodingSession:
             max_patch_chars=MAX_HANDOVER_PATCH_CHARS,
         )
 
+    def test_evidence(self) -> ChildTestEvidence | None:
+        """子回合在自己副本上的测试证据;没有测试面就没有证据。"""
+
+        return None if self.tests is None else self.tests.evidence()
+
     def close(self) -> None:
         self.registry.close()
         self.workspace.close()
+
+
+def _child_test_recorder(assembled, workspace: ChildWorkspace) -> ChildTestRecorder | None:
+    """给副本配一个测试运行器;配不出来就不给子回合测试面。
+
+    运行器与父级用同一个构造函数(同一批 profile、同一种沙箱和信任级别),只把
+    工作目录换成副本。测试决策沿用配置,这里不放宽:父级要审批才能跑测试的
+    配置下,子回合同样拿不到批准。
+    """
+
+    from .assembly import _build_command_runner
+    from .modes.facade import host_tests_need_os_boundary
+
+    config = assembled.config
+    try:
+        runner = _build_command_runner(
+            replace(config, repo=workspace.root),
+            assembled.store,
+            user_trust=host_tests_need_os_boundary(assembled),
+        )
+    except Exception as error:  # noqa: BLE001 - 没有测试面不影响子回合改代码
+        _logger.warning("delegation child test runner unavailable: %r", error)
+        return None
+    return ChildTestRecorder(runner, workspace)
 
 
 class CodingChildRunner:
@@ -305,19 +364,24 @@ class CodingChildRunner:
             raise AgentError("delegation_coding_unavailable") from None
         registry = None
         try:
+            recorder = _child_test_recorder(assembled, workspace)
             registry = build_child_registry(
                 workspace.root,
                 change_scope=tuple(change_scope),
                 protected_patterns=tuple(
                     assembled.config.policy.protected_paths
                 ),
+                test_recorder=recorder,
             )
             factory = assembled.loop_factory
             if factory is None:
                 raise AgentError("delegation_worker_not_attached")
+            context = _coding_context(tuple(change_scope))
+            if recorder is not None:
+                context += _test_profiles_context(assembled.config)
             worker = _child_worker(
                 assembled,
-                initial_context=_coding_context(tuple(change_scope)),
+                initial_context=context,
                 factory=replace(
                     factory,
                     tool_executor=_bind_child_policy(assembled, registry),
@@ -336,6 +400,7 @@ class CodingChildRunner:
             registry=registry,
             change_scope=tuple(change_scope),
             limits=parent_patch_limits(assembled.registry),
+            tests=recorder,
         )
 
 
@@ -424,6 +489,8 @@ class ChildResult:
     status: str | None
     patch: ChildPatch | None = None
     patch_error: str | None = None
+    #: 编码子回合在自己副本上的测试证据;没有测试面时为 ``None``。
+    tests: ChildTestEvidence | None = None
 
 
 class TurnWorkerChildExecutor:
@@ -472,9 +539,10 @@ class TurnWorkerChildExecutor:
     def allowed_tools(tool_scope: tuple[str, ...]) -> frozenset[str]:
         """子回合的工具面,由持久名单决定。
 
-        名单里有 ``apply_patch`` 的是编码子回合:读三个 + apply_patch(副本不带
-        .git,git 类工具在它那里没有意义)。否则是只读调研:声明了名单就取
-        交集,没声明就是整个只读调研面。
+        名单里有 ``apply_patch`` 的是编码子回合:读三个 + apply_patch +
+        run_test_profile(测试跑在它自己的副本上;父级没配测试 profile 时这一
+        个不会登记)。否则是只读调研:声明了名单就取交集,没声明就是整个只读
+        调研面。
         """
 
         declared = frozenset(tool_scope)
@@ -538,17 +606,19 @@ class TurnWorkerChildExecutor:
             outcome, final, status = self._run(request, turn, session.worker)
             patch = None
             patch_error = None
+            tests = None
             if status == "completed":
                 # 子回合失败了就不交回它的半份改动:副本连同改动一起丢弃。
                 try:
                     patch = session.export()
+                    tests = session.test_evidence()
                 except AgentError as error:
                     patch_error = error.code
             self._remember(
                 request.turn_id,
                 ChildResult(
                     final_text=final, status=status,
-                    patch=patch, patch_error=patch_error,
+                    patch=patch, patch_error=patch_error, tests=tests,
                 ),
             )
             return outcome
@@ -767,7 +837,8 @@ class ThreadDelegationRuntime:
         参数先全部验完再签发任何东西:被拒的派单零写入。``tools`` 必须是该
         模式可委派工具的子集,落成子 Agent 的持久 ``tool_scope``;``task`` 超长
         即拒绝。``mode="patch"`` 是编码子回合:``tools`` 留空时拿到读三个 +
-        apply_patch,``paths`` 是允许改动的范围(留空 = 不限制)。
+        apply_patch + run_test_profile,``paths`` 是允许改动的范围(留空 = 不限制)。
+        回执里的 ``tests`` 是子回合在自己副本上的测试证据。
         """
 
         turn = self._runtime.get_turn(turn_id)
@@ -839,6 +910,7 @@ class ThreadDelegationRuntime:
             "error_code": error_code,
             "slot_held": bool(getattr(outcome, "slot_held", False)),
             "patch": record.patch,
+            "tests": record.tests,
         }
 
     def _is_delegated_turn(self, turn) -> bool:
@@ -884,8 +956,19 @@ _PATCH_HANDOVER_NOTE: Final[str] = (
     "子 Agent 在自己的隔离副本里改了 changed_files 里的文件;真实目录现在还"
     "没有任何变化。patch_json 已经在一份干净的样本上试放验证过:把它原样作为 "
     "patch_json 参数调用 apply_patch 就能落盘(审批与档位门照旧生效);不认可"
-    "这些改动就不要调用。preview 是这份补丁的改动摘要。子回合不能运行测试,"
-    "落盘后测试由本 Agent 来跑;result 是它的说明。"
+    "这些改动就不要调用。preview 是这份补丁的改动摘要。tests 是子回合在它自己"
+    "的副本上运行测试的证据,只说明那一版副本:current_candidate_passed 为 true "
+    "表示通过的那一版就是交回的这一版;side_effect_paths 是测试进程在副本里"
+    "新建或改写、没有进入补丁的文件。落盘后规定测试仍由本 Agent 在真实目录上"
+    "跑。result 是它的说明。"
+)
+#: 同上,但这次子回合没有测试面(配置里没有可用的测试 profile)。
+_PATCH_HANDOVER_NOTE_NO_TESTS: Final[str] = (
+    "子 Agent 在自己的隔离副本里改了 changed_files 里的文件;真实目录现在还"
+    "没有任何变化。patch_json 已经在一份干净的样本上试放验证过:把它原样作为 "
+    "patch_json 参数调用 apply_patch 就能落盘(审批与档位门照旧生效);不认可"
+    "这些改动就不要调用。preview 是这份补丁的改动摘要。这次子回合没有测试面,"
+    "这些改动没有在副本上测过;落盘后测试由本 Agent 来跑。result 是它的说明。"
 )
 _PATCH_NO_CHANGE_NOTE: Final[str] = (
     "子回合已完成,但没有改动任何文件;真实目录没有变化。result 是它的说明。"
@@ -905,6 +988,8 @@ def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
         return _PATCH_REFUSED_NOTE.format(code=outcome["error_code"])
     if not patch.changed_files:
         return _PATCH_NO_CHANGE_NOTE
+    if outcome.get("tests") is None:
+        return _PATCH_HANDOVER_NOTE_NO_TESTS
     return _PATCH_HANDOVER_NOTE
 
 
@@ -950,6 +1035,10 @@ class DelegationTool:
                 payload["patch_json"] = patch.patch_json
                 payload["patch_sha256"] = patch.patch_sha256
                 payload["preview"] = patch.preview
+            tests = outcome.get("tests")
+            if tests is not None:
+                # 只说明子回合自己那一版副本;真实目录的测试由父级落盘后自己跑。
+                payload["tests"] = tests.to_document()
         if outcome.get("error_code"):
             # 失败原因交给父级:父级据此决定重试还是换个做法。
             payload["error_code"] = outcome["error_code"]
