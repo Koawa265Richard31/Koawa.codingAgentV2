@@ -109,6 +109,13 @@ class CodingToolRegistry(RepositoryToolRegistry):
     def assert_complete(self, run_id: UUID) -> None:
         self._verification.assert_complete(run_id)
 
+    def record_child_handover(
+        self, run_id: UUID, patch_sha256: str, evidence: Mapping[str, object]
+    ) -> None:
+        """父级收到一份子补丁:账本记住它,最终报告按补丁摘要对上。"""
+
+        self._verification.record_child_handover(run_id, patch_sha256, evidence)
+
 
 class _VerificationTools:
     def __init__(

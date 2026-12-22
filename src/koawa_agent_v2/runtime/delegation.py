@@ -335,7 +335,9 @@ def _child_test_recorder(assembled, workspace: ChildWorkspace) -> ChildTestRecor
     except Exception as error:  # noqa: BLE001 - 没有测试面不影响子回合改代码
         _logger.warning("delegation child test runner unavailable: %r", error)
         return None
-    return ChildTestRecorder(runner, workspace)
+    return ChildTestRecorder(
+        runner, workspace, required_profiles=config.required_test_profiles or (),
+    )
 
 
 class CodingChildRunner:
@@ -738,6 +740,26 @@ class ThreadDelegationRuntime:
     def last_child_result(self) -> str | None:
         return self.turn_executor.last_final_text
 
+    def remember_handover(
+        self, run_id, patch_sha256: str, *, child_agent_id: str,
+        changed_files: list[str], tests: dict,
+    ) -> None:
+        """把交回的子补丁记进父级的验证账本:最终报告按补丁摘要把两者对上。
+
+        只是记账,不替父级做决定。父级没有原样采纳这份补丁,它就不会出现在
+        报告里;子回合的测试证据也进不了父级的完成闸门。
+        """
+
+        registry = getattr(self._assembled, "registry", None)
+        record = getattr(registry, "record_child_handover", None)
+        if not callable(record):
+            return
+        record(run_id, patch_sha256, {
+            "child_agent_id": child_agent_id,
+            "changed_files": list(changed_files),
+            "tests": tests,
+        })
+
     def recover_children(self, root_agent_id) -> tuple:
         """用既有 ChildTurnRecovery 逐个恢复根 Agent 的直接子 Agent(不执行)。"""
 
@@ -1038,7 +1060,15 @@ class DelegationTool:
             tests = outcome.get("tests")
             if tests is not None:
                 # 只说明子回合自己那一版副本;真实目录的测试由父级落盘后自己跑。
-                payload["tests"] = tests.to_document()
+                document = tests.to_document()
+                payload["tests"] = document
+                if patch.patch_sha256:
+                    self._delegation.remember_handover(
+                        context.run_id, patch.patch_sha256,
+                        child_agent_id=outcome["child_agent_id"],
+                        changed_files=list(patch.changed_files),
+                        tests=document,
+                    )
         if outcome.get("error_code"):
             # 失败原因交给父级:父级据此决定重试还是换个做法。
             payload["error_code"] = outcome["error_code"]

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -104,11 +105,26 @@ def _git(cwd: Path, *args: str) -> None:
     )
 
 
+def _git_output(cwd: Path, *args: str) -> str:
+    executable = shutil.which("git")
+    if executable is None:
+        raise unittest.SkipTest("git is not installed")
+    return subprocess.run(
+        [executable, "-C", str(cwd), *args],
+        check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _init_repo(root: Path) -> None:
     _git(root, "init", "-q", "-b", "main")
     _git(root, "config", "user.email", "lane-f@example.invalid")
     _git(root, "config", "user.name", "Lane F")
-    (root / "src.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # 字节级固定为 LF:父级自己落补丁的用例要按已知字节算基线摘要。
+    (root / "src.py").write_bytes(b"VALUE = 1\n")
     # 仓库里带着一个现在会失败的测试:子回合在副本里改完 VALUE 之后它能通过。
     (root / "test_src.py").write_text(
         "import unittest\n\nfrom src import VALUE\n\n\n"
@@ -470,6 +486,7 @@ _CHILD_CODING_TASK = "change VALUE to 2 in src.py"
 
 def _update_patch(base_sha256: str) -> str:
     """子回合交回的那种补丁:把 src.py 的 VALUE 改成 2。"""
+
     return json.dumps(
         {
             "schema_version": 1,
@@ -479,6 +496,25 @@ def _update_patch(base_sha256: str) -> str:
                     "base_sha256": base_sha256,
                     "hunks": [
                         {"old_start": 1, "old_lines": ["VALUE = 1"], "new_lines": ["VALUE = 2"]},
+                    ],
+                }
+            ],
+        }
+    )
+
+
+def _own_fix_patch(base_sha256: str) -> str:
+    """父级自己写的另一份修法:同样让测试通过,但文档与子补丁不同。"""
+
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "changes": [
+                {
+                    "operation": "update", "path": "src.py",
+                    "base_sha256": base_sha256,
+                    "hunks": [
+                        {"old_start": 1, "old_lines": ["VALUE = 1"], "new_lines": ["VALUE = 1 + 1"]},
                     ],
                 }
             ],
@@ -520,11 +556,17 @@ class _CodingModel:
         "only_out_of_scope": ("out_of_scope",),
     }
 
-    def __init__(self, *, apply: bool = False, child_first: str = "read") -> None:
+    def __init__(
+        self, *, apply: bool = False, child_first: str = "read", finalize: bool = False,
+        own_fix: bool = False,
+    ) -> None:
         self.requests: list[tuple[str, ModelRequest]] = []
         self.labels: list[str] = []
         self.apply = apply
         self.child_first = child_first
+        self.finalize = finalize
+        #: True = 父级不采纳子补丁,落一份自己写的同样的改动。
+        self.own_fix = own_fix
         self.parent_patch_arguments: list[str] = []
 
     def stream(self, request: ModelRequest):
@@ -567,11 +609,25 @@ class _CodingModel:
                 json.dumps({"task": _CHILD_CODING_TASK, "paths": ["src.py"], "mode": "patch"}),
             )
         if self.apply and results[-1].call_ref.call_id == "call-dispatch_child_task":
-            patch_json = json.loads(results[-1].content)["patch_json"]
+            patch_json = (
+                _own_fix_patch(_sha(b"VALUE = 1\n")) if self.own_fix
+                else json.loads(results[-1].content)["patch_json"]
+            )
             self.parent_patch_arguments.append(patch_json)
             return _tool_call_stream(
                 request, "apply_patch", json.dumps({"patch_json": patch_json}),
             )
+        if self.finalize:
+            # 父级落盘之后:看 Git 视图、在自己的目录上跑测试、交付。
+            following = {
+                "call-apply_patch": ("git_status", {}),
+                "call-git_status": ("git_diff", {}),
+                "call-git_diff": ("run_test_profile", {"profile_id": "unit"}),
+                "call-run_test_profile": ("finalize_task", {}),
+            }
+            step = following.get(results[-1].call_ref.call_id)
+            if step is not None:
+                return _tool_call_stream(request, step[0], json.dumps(step[1]))
         return _text_stream(request, "done")
 
 
@@ -843,10 +899,11 @@ class CodingDelegationPathTest(_AssembledFixture):
         self.assertNotIn("error_code", payload)
         self.assertIn("真实目录现在还没有任何变化", payload["note"])
         # 子回合这次没跑测试:证据如实说没有运行,更没有"这一版通过了"。
+        tests = payload["tests"]
         self.assertEqual(
-            {"run_count": 0, "current_candidate_passed": False, "runs": [],
-             "side_effect_paths": []},
-            payload["tests"],
+            (0, False, [], []),
+            (tests["run_count"], tests["current_candidate_passed"], tests["runs"],
+             tests["side_effect_paths"]),
         )
         patch = parse_patch_document(payload["patch_json"])
         self.assertEqual(patch.document_sha256, payload["patch_sha256"])
@@ -937,6 +994,59 @@ class CodingDelegationPathTest(_AssembledFixture):
         self.assertEqual(1, tests["run_count"], tests)
         self.assertEqual("failed", tests["runs"][0]["outcome"])
         self.assertIs(False, tests["current_candidate_passed"])
+
+    def _final_report(self, model: _CodingModel) -> dict:
+        reports = [
+            json.loads(item.content)
+            for request in _requests(model, "parent")
+            for item in _tool_results(request)
+            if item.call_ref.call_id == "call-finalize_task"
+        ]
+        self.assertEqual(1, len(reports), str(reports)[:400])
+        return reports[0]
+
+    def test_the_parents_final_report_links_the_adopted_child_patch(self) -> None:
+        # 逐级交付门:父级原样采纳子补丁后,在自己的目录上重跑测试并交付;报告
+        # 把目标基线、最终补丁和被测版本对上,并列出被采纳的子补丁及其证据。
+        model = _CodingModel(child_first="read_test", apply=True, finalize=True)
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        handed = self._dispatch_payload(model)
+        report = self._final_report(model)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual([handed["patch_sha256"]], report["patch_sha256"])
+        self.assertEqual(
+            [{"child_agent_id": handed["child_agent_id"], "changed_files": ["src.py"],
+              "tests": handed["tests"]}],
+            report["child_patches"],
+        )
+        head = _git_output(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(head, report["baseline_ref"])
+        self.assertEqual(
+            hashlib.sha256(
+                json.dumps([head, report["diff_sha256"]], ensure_ascii=True, separators=(",", ":"))
+                .encode("ascii")
+            ).hexdigest(),
+            report["tested_version_sha256"],
+        )
+        # 子回合的证据只说明子回合的副本:父级自己也跑过测试才交付得了。
+        self.assertEqual(1, report["test_runs"])
+        self.assertEqual("VALUE = 2\n", (self.repo / "src.py").read_text(encoding="utf-8"))
+
+    def test_a_child_patch_the_parent_did_not_adopt_is_not_in_the_final_report(self) -> None:
+        # 对照:父级收到了子补丁但没有采纳,自己改完交付——报告里没有子补丁。
+        model = _CodingModel(child_first="read", apply=True, finalize=True, own_fix=True)
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        handed = self._dispatch_payload(model)
+        report = self._final_report(model)
+        self.assertNotIn("child_patches", report)
+        self.assertNotIn(handed["patch_sha256"], report["patch_sha256"])
+        self.assertEqual("VALUE = 1 + 1\n", (self.repo / "src.py").read_text(encoding="utf-8"))
 
     def test_a_coding_child_still_cannot_dispatch(self) -> None:
         model = _CodingModel(child_first="dispatch")

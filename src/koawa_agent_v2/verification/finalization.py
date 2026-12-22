@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,10 @@ class VerificationError(Exception):
         self.code = code
         self.profile_id = profile_id
         super().__init__(code)
+
+
+#: 一个 run 里最多记住这么多份子补丁证据(按交回先后淘汰最旧的)。
+_MAX_CHILD_HANDOVERS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +74,8 @@ class _RunEvidence:
     generation: int = 0
     patch_digests: list[str] = field(default_factory=list)
     patched_paths: set[str] = field(default_factory=set)
+    #: 交回给父级的子补丁(按补丁摘要)及其在子回合候选上的测试证据。
+    child_handovers: dict[str, dict] = field(default_factory=dict)
     test_reservations: int = 0
     tests: list[TestEvidence] = field(default_factory=list)
     status: GitStatusSnapshot | None = None
@@ -121,6 +128,26 @@ class VerificationLedger:
             state.patch_digests.append(digest)
             state.patched_paths.update(paths)
             self._invalidate_final(state)
+
+    def record_child_handover(
+        self, run_id: UUID, patch_sha256: str, evidence: Mapping[str, object]
+    ) -> None:
+        """记住一份交回给父级的子补丁及其测试证据。
+
+        证据只说明子回合自己的候选,不进入这一级的完成闸门:父级落盘之后仍要
+        在自己的候选上重跑规定测试。最终报告按补丁摘要把两者对上。
+        """
+
+        if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+            raise TypeError("patch_sha256 must be a sha256 hex digest")
+        if not isinstance(evidence, Mapping):
+            raise TypeError("evidence must be a mapping")
+        document = {str(key): value for key, value in evidence.items()}
+        with self._lock:
+            state = self._state(run_id)
+            state.child_handovers[patch_sha256] = document
+            while len(state.child_handovers) > _MAX_CHILD_HANDOVERS:
+                state.child_handovers.pop(next(iter(state.child_handovers)))
 
     def reserve_test(self, run_id: UUID) -> int:
         with self._lock:
@@ -272,9 +299,14 @@ class VerificationLedger:
                 for profile_id in self._profile_ids
                 if profile_id not in self._required_test_profiles
             ]
+            # 交付证据把三样东西对上:目标基线、这一级的最终补丁、被测的那一版。
+            # 规定测试与 diff 必须在同一代(上面已核对),所以被测版本由
+            # "基线 + 最终 diff" 确定。
+            baseline_ref = _baseline_ref(self._git)
             payload = {
                 "agent_changed_paths": list(state.diff.changed_paths),
                 "baseline_dirty_paths": list(self._git.baseline.paths),
+                "baseline_ref": baseline_ref,
                 "diff_sha256": state.diff.diff_sha256,
                 "generation": state.generation,
                 "ok": True,
@@ -283,7 +315,21 @@ class VerificationLedger:
                 "required_tests": required_tests,
                 "optional_tests": optional_tests,
                 "test_runs": len(state.tests),
+                "tested_version_sha256": hashlib.sha256(
+                    json.dumps(
+                        [baseline_ref, state.diff.diff_sha256],
+                        ensure_ascii=True, separators=(",", ":"),
+                    ).encode("ascii")
+                ).hexdigest(),
             }
+            # 被这一级采纳的子补丁,连同它们各自在子回合候选上的证据。
+            child_patches = [
+                dict(state.child_handovers[digest])
+                for digest in state.patch_digests
+                if digest in state.child_handovers
+            ]
+            if child_patches:
+                payload["child_patches"] = child_patches
             if workspace is not None:
                 payload["workspace"] = dict(workspace)
             # Issue #7 D2: the delivery carries the weakest boundary that
@@ -347,6 +393,19 @@ class VerificationLedger:
         state.final_report = None
         state.final_generation = -1
         state.final_status_digest = None
+
+
+def _baseline_ref(git: GitFacade) -> str | None:
+    """读目标基线;门面不支持或读不到时如实留空,不挡住交付。"""
+
+    reader = getattr(git, "baseline_ref", None)
+    if not callable(reader):
+        return None
+    try:
+        reference = reader()
+    except Exception:  # noqa: BLE001 - 标识读不到不算交付失败
+        return None
+    return reference if isinstance(reference, str) and reference else None
 
 
 def _validated_profile_ids(profile_ids: Sequence[str]) -> tuple[str, ...]:

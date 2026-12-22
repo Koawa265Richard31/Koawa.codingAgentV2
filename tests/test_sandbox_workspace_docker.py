@@ -565,16 +565,30 @@ class SandboxWriteDelegationContainerTest(unittest.TestCase):
                 handed, _ = _result(handed_request, "dispatch")
                 self.assertEqual(["app.py"], handed["changed_files"])
                 # 子回合的测试在容器里跑在它自己的副本上:通过的那一版就是交回的这一版。
+                tests = handed["tests"]
                 self.assertEqual(
                     {"run_count": 1, "current_candidate_passed": True,
                      "runs": [{"profile_id": "unit", "outcome": "passed", "exit_code": 0,
                                "inputs_changed": False}],
                      "side_effect_paths": []},
-                    handed["tests"],
+                    {key: tests[key] for key in (
+                        "run_count", "current_candidate_passed", "runs", "side_effect_paths",
+                    )},
                 )
+                # 证据把目标基线与交回的候选对上。
+                self.assertNotEqual(tests["baseline_sha256"], tests["candidate_sha256"])
                 final_receipt, _ = _result(model.requests[-1], "finalize")
                 self.assertEqual("passed", final_receipt["test"]["outcome"])
                 self.assertEqual("not_applied", final_receipt["workspace"]["host_delivery_status"])
+                # 父级的交付报告:最终补丁就是采纳的那份子补丁,并带上它的证据。
+                self.assertEqual([handed["patch_sha256"]], final_receipt["patch_sha256"])
+                self.assertEqual(
+                    [{"child_agent_id": handed["child_agent_id"], "changed_files": ["app.py"],
+                      "tests": tests}],
+                    final_receipt["child_patches"],
+                )
+                mode = app._ensure_execution_plane().sandbox_write_mode
+                self.assertEqual(mode.baseline_ref, final_receipt["baseline_ref"])
                 # 宿主工作区没动;父级把补丁落在了候选上。
                 self.assertEqual(BROKEN, file.read_text(encoding="utf-8"))
                 candidate = Path(app._ensure_execution_plane().sandbox_write_mode.candidate_root)

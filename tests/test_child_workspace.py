@@ -608,7 +608,7 @@ class ChildTestEvidenceTest(_WorkspaceCase):
         )
         self.workspace = self.open()
 
-    def _registry(self, *, script: str | None = None):
+    def _registry(self, *, script: str | None = None, required_profiles: tuple[str, ...] = ()):
         argv = (
             (sys.executable, "-B", "-c", script) if script
             else (sys.executable, "-B", "-m", "unittest", "test_app")
@@ -617,7 +617,9 @@ class ChildTestEvidenceTest(_WorkspaceCase):
         runner = TrustedCommandRunner(
             self.workspace.root, (profile,), trust=RepositoryTrust.BUILTIN_FIXTURE,
         )
-        recorder = ChildTestRecorder(runner, self.workspace)
+        recorder = ChildTestRecorder(
+            runner, self.workspace, required_profiles=required_profiles,
+        )
         registry = build_child_registry(self.workspace.root, test_recorder=recorder)
         self.addCleanup(registry.close)
         return registry, recorder
@@ -708,13 +710,63 @@ class ChildTestEvidenceTest(_WorkspaceCase):
         self.assertTrue(evidence.current_candidate_passed)
         # 测试进程写的东西不是子回合的改动:导出的补丁里没有它们。
         self.assertEqual((), export_child_patch(self.workspace).changed_files)
+        document = evidence.to_document()
         self.assertEqual(
             {"run_count": 1, "current_candidate_passed": True,
              "runs": [{"profile_id": "unit", "outcome": "passed", "exit_code": 0,
                        "inputs_changed": False}],
-             "side_effect_paths": ["artifact.txt"]},
-            evidence.to_document(),
+             "side_effect_paths": ["artifact.txt"],
+             "required_profiles": [], "required_profiles_passed": None},
+            {key: document[key] for key in (
+                "run_count", "current_candidate_passed", "runs", "side_effect_paths",
+                "required_profiles", "required_profiles_passed",
+            )},
         )
+
+    def test_the_evidence_ties_the_baseline_to_the_handed_over_candidate(self) -> None:
+        registry, recorder = self._registry()
+
+        # 基线 = 快照的内容摘要;候选摘要按同一种算法算,所以没改过时两者相同。
+        self.assertEqual(recorder.evidence().baseline_sha256, recorder.evidence().final_state_digest)
+        self._fix_the_copy(registry)
+
+        evidence = recorder.evidence()
+        document = evidence.to_document()
+        self.assertEqual(evidence.baseline_sha256, document["baseline_sha256"])
+        self.assertEqual(evidence.final_state_digest, document["candidate_sha256"])
+        self.assertNotEqual(document["baseline_sha256"], document["candidate_sha256"])
+        # 基线 + 补丁 = 被测的那一版:补丁放回快照得到的就是副本现在的样子
+        # (导出时的试放验证),所以三者可以互相对照。
+        patch = export_child_patch(self.workspace)
+        self.assertEqual(64, len(patch.patch_sha256))
+        # 这次没有运行过测试:证据不替任何版本背书。
+        self.assertIs(False, document["current_candidate_passed"])
+
+    def test_the_required_profiles_must_each_pass_on_the_handed_over_version(self) -> None:
+        registry, recorder = self._registry(required_profiles=("unit",))
+
+        document = recorder.evidence().to_document()
+        # 规定测试一次都没跑:不算通过;没有规定测试时不适用(上一个用例)。
+        self.assertEqual(["unit"], document["required_profiles"])
+        self.assertIs(False, document["required_profiles_passed"])
+
+        self._fix_the_copy(registry)
+        self._run(registry)
+        self.assertIs(True, recorder.evidence().to_document()["required_profiles_passed"])
+
+        (self.workspace.root / "app.py").write_text("def add(left, right):\n    return 0\n")
+        # 通过之后又改过:规定测试的结论不再替交回的这一版背书。
+        self.assertIs(False, recorder.evidence().to_document()["required_profiles_passed"])
+
+    def test_a_required_profile_that_was_never_run_cannot_be_vouched_for(self) -> None:
+        registry, recorder = self._registry(required_profiles=("unit", "other"))
+
+        self._fix_the_copy(registry)
+        self._run(registry)
+
+        # unit 在交回的这一版上通过了,但另一个规定测试没有跑:整体不算通过。
+        self.assertTrue(recorder.evidence().current_candidate_passed)
+        self.assertIs(False, recorder.evidence().to_document()["required_profiles_passed"])
 
     def test_a_profile_the_parent_did_not_configure_is_refused(self) -> None:
         registry, recorder = self._registry()

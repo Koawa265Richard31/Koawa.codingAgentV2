@@ -227,6 +227,20 @@ class GitFacade:
             for path, fingerprint in self._baseline_fingerprints.items()
         )
 
+    def baseline_ref(self) -> str | None:
+        """交付时的目标基线:HEAD 的提交号;仓库还没有提交时为 ``None``。"""
+
+        try:
+            raw = self._git_command(("rev-parse", "HEAD"), max_bytes=128)
+        except GitFacadeError:
+            return None
+        reference = raw.decode("ascii", "replace").strip()
+        if len(reference) not in (40, 64) or any(
+            character not in "0123456789abcdef" for character in reference
+        ):
+            return None
+        return reference
+
     def diff(
         self,
         *,

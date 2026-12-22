@@ -330,6 +330,112 @@ class D5RequiredProfilesTest(unittest.TestCase):
         self.assertEqual([], second_runner.calls)
         self.assertEqual("required_test_profile_not_run", error["code"])
 
+    # ------------------------------------------------ 逐级交付门(#50)
+
+    def _apply(self, registry, run_id) -> str:
+        """父级落一份补丁,返回回执里的补丁摘要。"""
+
+        base = hashlib.sha256((self.root / "app.py").read_bytes()).hexdigest()
+        patch_json = json.dumps(
+            {
+                "schema_version": 1,
+                "changes": [{
+                    "operation": "update", "path": "app.py", "base_sha256": base,
+                    "hunks": [{"old_start": 1, "old_lines": ["value = 1"], "new_lines": ["value = 2"]}],
+                }],
+            },
+            separators=(",", ":"),
+        )
+        receipt = registry.execute(
+            _call("apply_patch", {"patch_json": patch_json}, "patch"),
+            context=_context(run_id, "patch"),
+        )
+        self.assertFalse(receipt.is_error, receipt.content)
+        return json.loads(receipt.content)["patch_sha256"]
+
+    def _complete(self, registry, run_id) -> dict:
+        self._run_test(registry, run_id, "a")
+        self._run_test(registry, run_id, "b")
+        self._record_git_evidence(registry, run_id)
+        result = self._finalize(registry, run_id)
+        self.assertFalse(result.is_error, result.content)
+        return json.loads(result.content)
+
+    def test_the_final_report_names_the_baseline_and_the_tested_version(self):
+        registry, _ = self._registry({
+            "a": [CommandOutcome.PASSED], "b": [CommandOutcome.PASSED],
+        })
+        run_id = uuid4()
+        self._apply(registry, run_id)
+
+        report = self._complete(registry, run_id)
+
+        head = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(head, report["baseline_ref"])
+        # 被测版本由"基线 + 最终 diff"确定:规定测试与 diff 必须在同一代。
+        self.assertEqual(
+            hashlib.sha256(
+                json.dumps([head, report["diff_sha256"]], ensure_ascii=True, separators=(",", ":"))
+                .encode("ascii")
+            ).hexdigest(),
+            report["tested_version_sha256"],
+        )
+        # 这一轮没有采纳任何子补丁。
+        self.assertNotIn("child_patches", report)
+
+    def test_an_adopted_child_patch_is_reported_with_its_own_evidence(self):
+        registry, _ = self._registry({
+            "a": [CommandOutcome.PASSED], "b": [CommandOutcome.PASSED],
+        })
+        run_id = uuid4()
+        adopted = self._apply(registry, run_id)
+        handed = {
+            "child_agent_id": "child-1", "changed_files": ["app.py"],
+            "tests": {"current_candidate_passed": True, "required_profiles_passed": True},
+        }
+        registry.record_child_handover(run_id, adopted, handed)
+        # 交回了但父级没有采纳的子补丁:不进报告。
+        registry.record_child_handover(run_id, "f" * 64, {
+            "child_agent_id": "child-2", "changed_files": ["elsewhere.py"], "tests": {},
+        })
+
+        report = self._complete(registry, run_id)
+
+        self.assertEqual([handed], report["child_patches"])
+        self.assertEqual([adopted], report["patch_sha256"])
+
+    def test_child_evidence_never_satisfies_the_parents_gate(self):
+        # 子任务的测试只说明子任务自己的候选:父级自己没在当前版本上跑规定
+        # 测试,即使采纳的子补丁带着"通过"的证据,完成闸门照样不放行。
+        registry, runner = self._registry({
+            "a": [CommandOutcome.PASSED], "b": [CommandOutcome.PASSED],
+        })
+        run_id = uuid4()
+        adopted = self._apply(registry, run_id)
+        registry.record_child_handover(run_id, adopted, {
+            "child_agent_id": "child-1", "changed_files": ["app.py"],
+            "tests": {"current_candidate_passed": True, "required_profiles_passed": True},
+        })
+        self._record_git_evidence(registry, run_id)
+
+        error = self._error(self._finalize(registry, run_id))
+
+        self.assertEqual("required_test_profile_not_run", error["code"])
+        self.assertEqual([], runner.calls)
+
+    def test_a_handover_is_refused_unless_it_is_a_sha256_digest(self):
+        registry, _ = self._registry({
+            "a": [CommandOutcome.PASSED], "b": [CommandOutcome.PASSED],
+        })
+        run_id = uuid4()
+        for digest in ("", "abc", "F" * 64, 5):
+            with self.subTest(digest=digest):
+                with self.assertRaises(TypeError):
+                    registry.record_child_handover(run_id, digest, {"tests": {}})
+
 
 if __name__ == "__main__":
     unittest.main()
