@@ -230,7 +230,13 @@ def open_child_workspace(
 
 @dataclass(frozen=True, slots=True)
 class ChildPatch:
-    """副本相对快照的改动,已经试放验证过。"""
+    """副本相对快照的改动,已经试放验证过。
+
+    ``conflicts`` 是与父级候选冲突、没有进入补丁的改动,每项带 ``path``、
+    ``reason``、``operation`` 和子回合想改成的内容(``content``):派单之后
+    父级候选上有了别的写入,补丁按快照基线写、落盘会被拒,由父级判断重叠后
+    决定抛弃、覆盖还是重新派单。
+    """
 
     document: dict
     patch_json: str
@@ -239,6 +245,7 @@ class ChildPatch:
     #: 试放得到的模型可见结果(changes/diff/diff_truncated),与父级自己
     #: apply_patch 拿到的结果同一个形状。
     preview: dict
+    conflicts: tuple[dict, ...] = ()
 
 
 def _current_files(root: Path) -> dict[str, str]:
@@ -476,17 +483,20 @@ def _add_change(path: str, data: bytes, limits: PatchLimits) -> dict:
     }
 
 
-def _original(workspace: ChildWorkspace, path: str) -> bytes:
-    """被改/被删的文件在父级目录里的当前内容;不是快照时的样子就拒绝。"""
+#: 冲突条目里子回合侧内容的单文件上限与总预算(字符)。内容要进父级的模型
+#: 上下文,超出上限的只给路径与原因,不给正文。
+_MAX_CONFLICT_CONTENT_CHARS: Final[int] = 12_000
+_MAX_CONFLICT_DETAIL_CHARS: Final[int] = 48_000
+
+
+def _live_base(workspace: ChildWorkspace, path: str) -> bytes | None:
+    """被改/被删的文件在父级目录里的当前内容;读不到返回 ``None``。"""
 
     origin = workspace.source_root.joinpath(*PurePosixPath(path).parts)
     try:
-        data = origin.read_bytes()
+        return origin.read_bytes()
     except OSError:
-        raise AgentError("delegation_base_changed") from None
-    if _sha256(data) != workspace.manifest.get(path):
-        raise AgentError("delegation_base_changed")
-    return data
+        return None
 
 
 def _dry_run(
@@ -541,6 +551,11 @@ def export_child_patch(
     副本没有任何改动时 ``changed_files`` 为空、``patch_json`` 是空串。
     ``max_patch_chars`` 是调用方在协议上限之外再收的一道(补丁要进父级的模型
     上下文);超过即 ``delegation_patch_too_large``,什么都不交回。
+
+    派单之后父级候选上有了别的写入(#49 冲突流):这些路径的改动**不进补丁**,
+    作为 ``conflicts`` 单独交回——每项带原因和子回合想改成的内容,补丁按快照
+    基线写,落盘会 ``patch_context_mismatch``。无冲突的部分照常导出、试放验证;
+    父级判断重叠后决定抛弃、覆盖还是对冲突部分重新派单。
     """
 
     limits = limits or PatchLimits()
@@ -578,25 +593,77 @@ def export_child_patch(
     changes: list[dict] = []
     originals: dict[str, bytes] = {}
     expected: dict[str, bytes | None] = {}
+    conflicts: list[dict] = []
+    conflict_budget = _MAX_CONFLICT_DETAIL_CHARS
+
+    def _conflict(path: str, reason: str, operation: str) -> None:
+        """记一条冲突:路径、原因、子回合想做的事,以及(能给时)想改成的内容。"""
+
+        nonlocal conflict_budget
+        entry: dict = {"path": path, "reason": reason, "operation": operation}
+        if operation != "delete":
+            data = workspace.root.joinpath(*PurePosixPath(path).parts).read_bytes()
+            if b"\x00" in data:
+                entry["binary"] = True
+            else:
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    entry["binary"] = True
+                else:
+                    if len(text) <= _MAX_CONFLICT_CONTENT_CHARS and conflict_budget >= len(text):
+                        entry["content"] = text
+                        conflict_budget -= len(text)
+                    else:
+                        entry["content_omitted"] = True
+        conflicts.append(entry)
+
     for path in changed:
         _safe_relative(path)
         parts = PurePosixPath(path).parts
+        live = workspace.source_root.joinpath(*parts)
         if path in added:
+            if live.exists():
+                # 父级候选里已经有同名文件:这份新增落不下去,列为冲突。
+                _conflict(path, "candidate_exists", "add")
+                continue
             data = workspace.root.joinpath(*parts).read_bytes()
             changes.append(_add_change(path, data, limits))
             expected[path] = data
-        elif path in deleted:
-            originals[path] = _original(workspace, path)
+            continue
+        before = _live_base(workspace, path)
+        if before is None:
+            if path in deleted:
+                # 父级也把它删了:结局与子回合的意图一致,不算冲突,不再交回。
+                continue
+            # 父级删了它:补丁按快照基线写,落不下去。
+            _conflict(path, "candidate_deleted", "update")
+            continue
+        if _sha256(before) != workspace.manifest.get(path):
+            # 父级改成了别的内容:补丁按快照基线写,落不下去。
+            _conflict(path, "candidate_changed", "delete" if path in deleted else "update")
+            continue
+        if path in deleted:
             changes.append(
-                {"operation": "delete", "path": path, "base_sha256": _sha256(originals[path])},
+                {"operation": "delete", "path": path, "base_sha256": _sha256(before)},
             )
             expected[path] = None
+            originals[path] = before
         else:
-            before = _original(workspace, path)
             after = workspace.root.joinpath(*parts).read_bytes()
             originals[path] = before
             changes.append(_update_change(path, before, after, limits))
             expected[path] = after
+    if not changes:
+        # 每一处改动都与父级候选冲突:没有可交回的补丁,冲突清单就是答案。
+        return ChildPatch(
+            document={"schema_version": 1, "changes": []},
+            patch_json="",
+            patch_sha256="",
+            changed_files=(),
+            preview={},
+            conflicts=tuple(conflicts),
+        )
 
     document = {"schema_version": 1, "changes": changes}
     patch_json = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -617,8 +684,11 @@ def export_child_patch(
         document=document,
         patch_json=patch_json,
         patch_sha256=patch_set.document_sha256,
-        changed_files=tuple(changed),
+        changed_files=tuple(
+            change["path"] for change in changes
+        ),
         preview=preview,
+        conflicts=tuple(conflicts),
     )
 
 

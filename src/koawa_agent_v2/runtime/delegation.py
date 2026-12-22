@@ -1000,6 +1000,13 @@ _PATCH_REFUSED_NOTE: Final[str] = (
     "真实目录没有变化。可以修正 paths 或把任务拆小后重派,也可以自己改。"
     "result 是它的说明。"
 )
+_PATCH_CONFLICT_NOTE: Final[str] = (
+    "子回合副本里改动的 {paths} 与你当前的候选冲突(派单之后候选上有了别的"
+    "写入),这些改动没有进补丁,但 conflicts 每一项带 reason、operation 和"
+    "子回合想改成的内容(content)。结合你候选上的 git_diff 判断重叠后:可以"
+    "抛弃;要覆盖时按当前内容构造补丁落盘;也可以基于更新后的候选重新派单。"
+    "无冲突的部分照常在 patch_json 里,已试放验证。result 是它的说明。"
+)
 
 
 def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
@@ -1008,6 +1015,10 @@ def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
         return _OUTCOME_NOTES.get(state, _OUTCOME_NOTE_OTHER)
     if outcome.get("error_code"):
         return _PATCH_REFUSED_NOTE.format(code=outcome["error_code"])
+    if patch.conflicts:
+        return _PATCH_CONFLICT_NOTE.format(
+            paths="、".join(entry["path"] for entry in patch.conflicts),
+        )
     if not patch.changed_files:
         return _PATCH_NO_CHANGE_NOTE
     if outcome.get("tests") is None:
@@ -1069,6 +1080,10 @@ class DelegationTool:
                         changed_files=list(patch.changed_files),
                         tests=document,
                     )
+            if patch.conflicts:
+                # #49 冲突流:冲突路径的改动没有进补丁;父级可以采纳无冲突的
+                # 部分,冲突的部分基于更新后的候选重新派单。
+                payload["conflicts"] = list(patch.conflicts)
         if outcome.get("error_code"):
             # 失败原因交给父级:父级据此决定重试还是换个做法。
             payload["error_code"] = outcome["error_code"]

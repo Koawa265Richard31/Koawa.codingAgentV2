@@ -631,6 +631,29 @@ class _CodingModel:
         return _text_stream(request, "done")
 
 
+class _ParentEditsDuringChildModel(_CodingModel):
+    """父级在子回合运行期间改了 src.py(模拟并发编辑)。
+
+    子回合的第二个请求带着 read 结果:此时改真实目录,之后子回合交回的补丁
+    还按派单那一刻的快照基线写。
+    """
+
+    def __init__(self, repo: Path, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._repo = repo
+        self._mutated = False
+
+    def stream(self, request: ModelRequest):
+        if (
+            not self._mutated
+            and _is_child_request(request)
+            and _tool_results(request)
+        ):
+            (self._repo / "src.py").write_bytes(b"VALUE = 999\n")
+            self._mutated = True
+        return super().stream(request)
+
+
 def _requests(model, label: str) -> list[ModelRequest]:
     """脚本模型收到的某一侧(``parent`` / ``child``)的请求,按先后顺序。"""
 
@@ -897,6 +920,8 @@ class CodingDelegationPathTest(_AssembledFixture):
         )
         self.assertEqual(["src.py"], payload["changed_files"])
         self.assertNotIn("error_code", payload)
+        # 候选没动过:没有冲突,交回的补丁可以直接落盘。
+        self.assertNotIn("conflicts", payload)
         self.assertIn("真实目录现在还没有任何变化", payload["note"])
         # 子回合这次没跑测试:证据如实说没有运行,更没有"这一版通过了"。
         tests = payload["tests"]
@@ -924,6 +949,30 @@ class CodingDelegationPathTest(_AssembledFixture):
         self.assertEqual(tuple(sorted(CODING_TOOLS)), child.tool_scope)
         self.assertEqual(("src.py",), child.change_scope)
         self.assertEqual(AgentState.COMPLETED, child.state)
+
+    def test_a_conflicting_change_is_held_back_and_reported(self) -> None:
+        # 父级在子回合运行期间改了 src.py:交回时 conflicts 列出它,这份改动
+        # 不进补丁;父级基于更新后的候选重新派单,而不是落盘时才撞
+        # patch_context_mismatch。
+        model = _ParentEditsDuringChildModel(self.repo)
+        app = self._app(model)
+
+        app.run("delegate the fix")
+
+        payload = self._dispatch_payload(model)
+        self.assertEqual("completed", payload["child_state"])
+        # conflicts 带子回合想改成的内容:父级据此判断重叠,决定抛弃、覆盖或重派。
+        self.assertEqual(
+            [{"path": "src.py", "reason": "candidate_changed", "operation": "update",
+              "content": "VALUE = 2\n"}],
+            payload["conflicts"],
+        )
+        # 唯一的一处改动冲突了:没有可交回的补丁。
+        self.assertEqual([], payload["changed_files"])
+        self.assertNotIn("patch_json", payload)
+        self.assertIn("重新派单", payload["note"])
+        # 补丁按派单那一刻的快照基线写;原样落到更新后的候选上确实会被拒。
+        self.assertEqual("VALUE = 999\n", (self.repo / "src.py").read_text(encoding="utf-8"))
 
     def test_the_parent_lands_the_childs_patch_through_its_own_apply_patch(self) -> None:
         model = _CodingModel(apply=True)
