@@ -200,3 +200,8 @@ class SandboxGitFacade(GitFacade):
         except GitFacadeError:
             return False
         return True
+
+    def baseline_ref(self) -> str:
+        """候选的基线提交号;读它不需要再进一次容器。"""
+
+        return self._baseline_ref

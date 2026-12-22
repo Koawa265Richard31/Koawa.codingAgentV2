@@ -647,28 +647,56 @@ class ChildTestRun:
 
 @dataclass(frozen=True, slots=True)
 class ChildTestEvidence:
-    """子回合的测试证据。只说明子回合自己的那一版副本,不说明真实目录。"""
+    """子回合的测试证据。只说明子回合自己的那一版副本,不说明真实目录。
+
+    证据把三样东西对上:目标基线(派单那一刻的快照)、最终补丁(随证据一起
+    交回)、被测的那一版副本。
+    """
 
     runs: tuple[ChildTestRun, ...]
     final_state_digest: str
     side_effect_paths: tuple[str, ...] = ()
+    #: 快照的内容摘要:这份证据的目标基线。
+    baseline_sha256: str = ""
+    #: 规定测试的 profile id,与父级配置里的同一份。
+    required_profiles: tuple[str, ...] = ()
 
-    @property
-    def current_candidate_passed(self) -> bool:
-        """最近一次运行通过,且被测的就是交回的这一版。
+    def _vouches_for_handover(self, run: ChildTestRun) -> bool:
+        """这次运行通过,且被测的就是交回的这一版。
 
         运行前后副本一致、运行之后副本没有再改,才算对得上。测试之后再改过
         代码,证据就说明不了交回的这一版。
         """
 
+        return (
+            run.outcome == "passed"
+            and not run.inputs_changed
+            and run.state_before == run.state_after == self.final_state_digest
+        )
+
+    @property
+    def current_candidate_passed(self) -> bool:
+        """最近一次运行是否替交回的这一版背书。"""
+
         if not self.runs:
             return False
-        last = self.runs[-1]
-        return (
-            last.outcome == "passed"
-            and not last.inputs_changed
-            and last.state_before == last.state_after == self.final_state_digest
-        )
+        return self._vouches_for_handover(self.runs[-1])
+
+    @property
+    def required_profiles_passed(self) -> bool:
+        """每个规定测试 profile 最近一次运行都通过,且被测的都是交回的这一版。
+
+        子任务各自通过的测试只说明各自的候选:这个结论进不了父级的完成闸门,
+        父级落盘之后仍要在自己的候选上重跑规定测试。
+        """
+
+        for profile_id in self.required_profiles:
+            latest = next(
+                (run for run in reversed(self.runs) if run.profile_id == profile_id), None
+            )
+            if latest is None or not self._vouches_for_handover(latest):
+                return False
+        return True
 
     def to_document(self) -> dict[str, object]:
         return {
@@ -684,6 +712,13 @@ class ChildTestEvidence:
                 for run in self.runs[-_MAX_REPORTED_TEST_RUNS:]
             ],
             "side_effect_paths": list(self.side_effect_paths[:_MAX_REPORTED_SIDE_EFFECTS]),
+            "baseline_sha256": self.baseline_sha256,
+            "candidate_sha256": self.final_state_digest,
+            "required_profiles": list(self.required_profiles),
+            # 没有规定测试时不适用,不给一个空心的 true。
+            "required_profiles_passed": (
+                self.required_profiles_passed if self.required_profiles else None
+            ),
         }
 
 
@@ -706,6 +741,10 @@ class _CopyGitFacade(GitFacade):
 
     def baseline_unchanged(self) -> bool:
         return True
+
+    def baseline_ref(self) -> None:
+        # 副本没有提交;它的基线是快照,摘要记在证据的 baseline_sha256 里。
+        return None
 
 
 class _EvidenceRunner:
@@ -757,8 +796,9 @@ def _reportable_side_effect(path: str) -> bool:
 class ChildTestRecorder:
     """编码子回合的测试面:父级同一个运行器绑定在副本上,外加证据记录。"""
 
-    def __init__(self, runner, workspace: ChildWorkspace) -> None:
+    def __init__(self, runner, workspace: ChildWorkspace, *, required_profiles=()) -> None:
         self._workspace = workspace
+        self._required_profiles = tuple(required_profiles)
         self.runner = _EvidenceRunner(runner, workspace)
         self._verification = VerificationLedger(
             _CopyGitFacade(), profile_ids=runner.profile_ids,
@@ -782,6 +822,12 @@ class ChildTestRecorder:
                 path for path in sorted(self._workspace.test_side_effects)
                 if _reportable_side_effect(path)
             ),
+            baseline_sha256=_sha256(
+                json.dumps(
+                    self._workspace.manifest, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ),
+            required_profiles=self._required_profiles,
         )
 
 
