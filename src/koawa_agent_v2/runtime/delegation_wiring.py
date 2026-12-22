@@ -40,7 +40,8 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "范围（目录以 / 结尾，或完整的相对路径；留空 = 不限制），范围外的改动会让"
     "整份补丁被拒。\n"
     "task 写清要做什么、要什么形式的结论；tools 是允许它使用的工具子集，"
-    "留空表示该模式下的全部；scopes 必须是父权限的子集。",
+    "留空表示该模式下的全部；scopes 必须是父权限的子集。start 可选指定子回合"
+    "副本的起点：commit 提交引用或本会话快照引用；省略保持当前父级工作目录。",
     DelegationArguments,
     {
         "type": "object",
@@ -73,6 +74,17 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
                 "type": "array",
                 "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 "maxItems": 16,
+            },
+            "start": {
+                "type": "string",
+                "maxLength": 512,
+                "description": (
+                    "可选起点（只对 mode=patch 有效）。省略或空串 = 派单那一刻"
+                    "父级工作目录。\"commit:<ref>\"（或裸的 Git 引用）从指定"
+                    "提交建立副本；\"snapshot:<id>\" 从本会话已捕获、含父级"
+                    "未提交改动的快照建立副本。引用不可用、不是提交、快照已"
+                    "回收或不属于本会话时派单被拒，不会启动子回合。"
+                ),
             },
         },
         "required": ["task"],
@@ -147,6 +159,7 @@ def build_delegation(
     max_in_flight: int | None,
     build_worker=None,
     child_workspace=None,
+    snapshot_root=None,
 ) -> ThreadDelegationRuntime:
     """构造线程级委派运行时；不签发 Agent、不产生任何事件。
 
@@ -167,6 +180,7 @@ def build_delegation(
         provider=provider,
         model=model,
         max_in_flight=max_in_flight,
+        snapshot_root=snapshot_root,
     )
 
 

@@ -22,6 +22,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -80,24 +81,42 @@ def _closed(directory: Path) -> None:
 
 
 class ChildWorkspace:
-    """父级目录的一份快照副本,以及快照时每个文件的 sha256。"""
+    """父级目录的一份快照副本,以及快照时每个文件的 sha256。
 
-    def __init__(self, root: Path, source_root: Path, manifest: dict[str, str]) -> None:
+    ``check_parent_conflicts`` 只在默认起点(父级当前工作目录)下为真:导出补丁
+    时把父级目录里的当前内容与快照基线比对,发现派单后的并发写入就列为冲突
+    (#49)。从指定提交/快照建立的副本没有"父级当前候选"这一基准,关闭该检查,
+    补丁只按起点基线导出,由父级落盘时自己核对。
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        source_root: Path,
+        manifest: dict[str, str],
+        *,
+        check_parent_conflicts: bool = True,
+        owned_base: Path | None = None,
+    ) -> None:
         self.root = root
         self.source_root = source_root
         self.manifest = dict(manifest)
+        self.check_parent_conflicts = bool(check_parent_conflicts)
+        self._owned_base = owned_base
         self.closed = False
         #: 测试运行期间被测试进程新建或改写的路径(缓存、产物)。它们不是
         #: 子回合的改动:不导出,也不参与"被测的是哪一版"的比对。
         self.test_side_effects: set[str] = set()
 
     def close(self) -> None:
-        """删掉副本;已经删过就是空操作。"""
+        """删掉副本;已经删过就是空操作。由副本自己物化的基线目录一并删掉。"""
 
         if self.closed:
             return
         self.closed = True
         _closed(self.root)
+        if self._owned_base is not None:
+            _closed(self._owned_base)
 
     def state_digest(self) -> str:
         """副本当前全部文件(测试副作用除外)的内容摘要。"""
@@ -181,6 +200,7 @@ def open_child_workspace(
     max_total_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     max_file_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
     parent_dir=None,
+    check_parent_conflicts: bool = True,
 ) -> ChildWorkspace:
     """给 ``source_root`` 拍一份快照。任何一步失败都不留下半份副本。"""
 
@@ -222,7 +242,264 @@ def open_child_workspace(
     except BaseException:
         _closed(root)
         raise
-    return ChildWorkspace(root, source, manifest)
+    return ChildWorkspace(
+        root, source, manifest,
+        check_parent_conflicts=check_parent_conflicts,
+    )
+
+
+# ---------------------------------------------------------------- 提交起点
+
+_COMMIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+        LC_ALL="C",
+    )
+    env.pop("GIT_INDEX_FILE", None)
+    return env
+
+
+def _git_command(source: Path) -> tuple[str, tuple[str, ...]] | None:
+    executable = shutil.which("git")
+    if executable is None:
+        return None
+    return executable, (
+        executable,
+        "-c", f"safe.directory={source}",
+        "-c", "core.fsmonitor=false",
+        "-C", str(source),
+    )
+
+
+def _git_bytes(
+    source: Path, arguments: tuple[str, ...], *, input_bytes: bytes | None = None,
+    max_output: int = 32 * 1024 * 1024,
+) -> subprocess.CompletedProcess[bytes] | None:
+    command = _git_command(source)
+    if command is None:
+        return None
+    _executable, prefix = command
+    try:
+        completed = subprocess.run(
+            (*prefix, *arguments),
+            input=input_bytes,
+            capture_output=True,
+            env=_git_env(),
+            stdin=subprocess.DEVNULL if input_bytes is None else None,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if len(completed.stdout) > max_output:
+        return None
+    return completed
+
+
+def _valid_ref_text(ref: object) -> bool:
+    return (
+        isinstance(ref, str)
+        and bool(ref)
+        and len(ref) <= 256
+        and not ref.startswith("-")
+        and "\x00" not in ref
+        and not any(character.isspace() for character in ref)
+    )
+
+
+def resolve_commit_ref(source_root, ref: str) -> str:
+    """把父级目录仓库里的提交引用解析成完整提交 sha。
+
+    任何不可用都给出稳定码:引用解析不到、解析到的不是提交(blob/tree 等)、
+    或该目录不是可用的 Git 仓库。
+    """
+
+    try:
+        source = Path(source_root).resolve(strict=True)
+    except (OSError, TypeError, ValueError):
+        raise AgentError("delegation_start_unavailable") from None
+    if not _valid_ref_text(ref):
+        raise AgentError("delegation_start_invalid")
+    if not source.is_dir():
+        raise AgentError("delegation_start_unavailable")
+    resolved = _git_bytes(source, ("rev-parse", "--verify", "--quiet", ref))
+    if resolved is None:
+        raise AgentError("delegation_start_unavailable")
+    if resolved.returncode != 0:
+        raise AgentError("delegation_start_unresolved")
+    peeled = _git_bytes(source, ("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"))
+    if peeled is None:
+        raise AgentError("delegation_start_unavailable")
+    if peeled.returncode != 0:
+        raise AgentError("delegation_start_not_commit")
+    try:
+        commit = peeled.stdout.decode("ascii", "strict").strip()
+    except UnicodeError:
+        raise AgentError("delegation_start_unavailable") from None
+    if _COMMIT_OID.fullmatch(commit) is None:
+        raise AgentError("delegation_start_unavailable")
+    return commit
+
+
+def _git_blobs(
+    source: Path, object_ids: list[str], *, max_output: int,
+) -> dict[str, bytes] | None:
+    if not object_ids:
+        return {}
+    request = "".join(identifier + "\n" for identifier in object_ids).encode("ascii")
+    result = _git_bytes(
+        source, ("cat-file", "--batch"), input_bytes=request, max_output=max_output,
+    )
+    if result is None or result.returncode != 0:
+        return None
+    raw = result.stdout
+    contents: dict[str, bytes] = {}
+    offset = 0
+    for identifier in object_ids:
+        newline = raw.find(b"\n", offset)
+        if newline < 0:
+            return None
+        header = raw[offset:newline].split(b" ")
+        if len(header) != 3:
+            return None
+        _object, kind, size_text = header
+        try:
+            size = int(size_text)
+        except ValueError:
+            return None
+        if kind != b"blob" or size < 0:
+            return None
+        start = newline + 1
+        end = start + size
+        if end >= len(raw) or raw[end:end + 1] != b"\n":
+            return None
+        contents[identifier] = raw[start:end]
+        offset = end + 1
+    if offset != len(raw):
+        return None
+    return contents
+
+
+def _materialize_commit(
+    source: Path,
+    commit: str,
+    target: Path,
+    *,
+    max_files: int,
+    max_total_bytes: int,
+    max_file_bytes: int,
+) -> None:
+    """把一个提交的树写成普通文件目录(不带 ``.git``);跳过链接与子模块。"""
+
+    listing = _git_bytes(
+        source, ("ls-tree", "-r", "-z", "-l", "--full-tree", commit),
+    )
+    if listing is None:
+        raise AgentError("delegation_start_unavailable")
+    if listing.returncode != 0:
+        raise AgentError("delegation_start_unresolved")
+    blobs: list[tuple[str, str, int]] = []
+    total = 0
+    for record in listing.stdout.split(b"\x00"):
+        if not record:
+            continue
+        try:
+            metadata, path_bytes = record.split(b"\t", 1)
+            mode, kind, object_id, size_text = metadata.split()
+        except ValueError:
+            raise AgentError("delegation_start_unavailable") from None
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            # 符号链接与子模块不是副本要带的东西(同 open_child_workspace);
+            # gitlink 的 size 列是 "-",不能在跳过之前按整数解析。
+            continue
+        try:
+            path = path_bytes.decode("utf-8", "strict")
+            identifier = object_id.decode("ascii", "strict")
+            size = int(size_text)
+        except (ValueError, UnicodeError):
+            raise AgentError("delegation_start_unavailable") from None
+        relative = _safe_relative(path)
+        if size < 0 or size > max_file_bytes:
+            raise AgentError("delegation_workspace_too_large")
+        total += size
+        if total > max_total_bytes or len(blobs) >= max_files:
+            raise AgentError("delegation_workspace_too_large")
+        if _COMMIT_OID.fullmatch(identifier) is None:
+            raise AgentError("delegation_start_unavailable")
+        blobs.append((relative.as_posix(), identifier, size))
+    if len(blobs) > max_files:
+        raise AgentError("delegation_workspace_too_large")
+    contents = _git_blobs(
+        source,
+        [identifier for _path, identifier, _size in blobs],
+        max_output=total + len(blobs) * 128 + 4096,
+    )
+    if contents is None:
+        raise AgentError("delegation_start_unavailable")
+    for path, identifier, size in blobs:
+        data = contents.get(identifier)
+        if data is None or len(data) != size:
+            raise AgentError("delegation_start_unavailable")
+        target_path = target.joinpath(*PurePosixPath(path).parts)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(data)
+
+
+def open_child_workspace_from_commit(
+    source_root,
+    commit: str,
+    *,
+    max_files: int = DEFAULT_MAX_SNAPSHOT_FILES,
+    max_total_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+    max_file_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
+    parent_dir=None,
+) -> ChildWorkspace:
+    """从 ``source_root`` 仓库的指定提交建立副本(不走父级当前目录)。
+
+    提交树先物化到一份临时基线目录,再走现有的 :func:`open_child_workspace`
+    得到清单与副本;副本关闭时一并删掉基线目录。副本不按父级当前目录核对
+    冲突(见 :class:`ChildWorkspace`)。
+    """
+
+    try:
+        source = Path(source_root).resolve(strict=True)
+    except (OSError, TypeError, ValueError):
+        raise AgentError("delegation_start_unavailable") from None
+    if not isinstance(commit, str) or _COMMIT_OID.fullmatch(commit) is None:
+        raise AgentError("delegation_start_invalid")
+    check = _git_bytes(source, ("cat-file", "-t", commit))
+    if check is None or check.returncode != 0:
+        raise AgentError("delegation_start_unresolved")
+    if check.stdout.strip() != b"commit":
+        raise AgentError("delegation_start_not_commit")
+    base = Path(tempfile.mkdtemp(prefix="koawa-child-base-", dir=parent_dir))
+    try:
+        _materialize_commit(
+            source, commit, base,
+            max_files=max_files,
+            max_total_bytes=max_total_bytes,
+            max_file_bytes=max_file_bytes,
+        )
+        workspace = open_child_workspace(
+            base,
+            max_files=max_files,
+            max_total_bytes=max_total_bytes,
+            max_file_bytes=max_file_bytes,
+            parent_dir=parent_dir,
+            check_parent_conflicts=False,
+        )
+    except BaseException:
+        _closed(base)
+        raise
+    workspace._owned_base = base
+    return workspace
 
 
 # ---------------------------------------------------------------- 导出补丁
@@ -621,6 +898,30 @@ def export_child_patch(
     for path in changed:
         _safe_relative(path)
         parts = PurePosixPath(path).parts
+        if not workspace.check_parent_conflicts:
+            # 指定起点(提交/快照)建立的副本:没有父级当前候选可比,不按父级
+            # 当前目录核对冲突。补丁的 base_sha256 仍指向起点基线里的内容,
+            # 父级落盘时由 apply_patch 自己核对上下文。
+            if path in added:
+                data = workspace.root.joinpath(*parts).read_bytes()
+                changes.append(_add_change(path, data, limits))
+                expected[path] = data
+                continue
+            before = _live_base(workspace, path)
+            if before is None:
+                raise AgentError("delegation_patch_base_missing")
+            if path in deleted:
+                changes.append(
+                    {"operation": "delete", "path": path, "base_sha256": _sha256(before)},
+                )
+                expected[path] = None
+                originals[path] = before
+            else:
+                after = workspace.root.joinpath(*parts).read_bytes()
+                originals[path] = before
+                changes.append(_update_change(path, before, after, limits))
+                expected[path] = after
+            continue
         live = workspace.source_root.joinpath(*parts)
         if path in added:
             if live.exists():
@@ -1027,5 +1328,7 @@ __all__ = [
     "build_child_registry",
     "export_child_patch",
     "open_child_workspace",
+    "open_child_workspace_from_commit",
     "parent_patch_limits",
+    "resolve_commit_ref",
 ]

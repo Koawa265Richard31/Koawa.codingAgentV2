@@ -291,6 +291,12 @@ class AssembledRuntime:
                     close()
                 except Exception as exc:
                     _logger.warning("delegation close failed: %r", exc)
+            close_owner = getattr(delegation, "close", None)
+            if callable(close_owner):
+                try:
+                    close_owner()
+                except Exception as exc:
+                    _logger.warning("delegation snapshot close failed: %r", exc)
         if self.config.workspace_mode is not None:
             _close_mode_resources(self)
 
@@ -1458,6 +1464,7 @@ def _finish_delegation(assembled: AssembledRuntime, control: ControlPlaneRuntime
         max_in_flight=assembled.config.max_in_flight_turns,
         build_worker=assembled.build_worker,
         child_workspace=_child_workspace,
+        snapshot_root=Path(control.staging_root) / "workspace-snapshots",
     )
     delegation.attach(assembled)
     holder.attach(delegation)
