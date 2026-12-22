@@ -49,6 +49,9 @@ from ..tools.repository import (
     register_repository_tools,
 )
 from ..tools.workspace import WorkspacePathResolver
+from ..verification.finalization import VerificationLedger
+from ..verification.git import GitDiffSnapshot, GitFacade, GitStatusSnapshot
+from ..verification.tools import D5ToolLimits, register_test_tool
 from ..workspace.merge import path_in_scope
 
 #: 复制快照的硬上限。超过即拒绝(``delegation_workspace_too_large``),不截断。
@@ -84,6 +87,9 @@ class ChildWorkspace:
         self.source_root = source_root
         self.manifest = dict(manifest)
         self.closed = False
+        #: 测试运行期间被测试进程新建或改写的路径(缓存、产物)。它们不是
+        #: 子回合的改动:不导出,也不参与"被测的是哪一版"的比对。
+        self.test_side_effects: set[str] = set()
 
     def close(self) -> None:
         """删掉副本;已经删过就是空操作。"""
@@ -92,6 +98,16 @@ class ChildWorkspace:
             return
         self.closed = True
         _closed(self.root)
+
+    def state_digest(self) -> str:
+        """副本当前全部文件(测试副作用除外)的内容摘要。"""
+
+        return _state_digest(_current_files(self.root), self.test_side_effects)
+
+
+def _state_digest(files: dict[str, str], exclude: set[str]) -> str:
+    kept = {path: digest for path, digest in sorted(files.items()) if path not in exclude}
+    return _sha256(json.dumps(kept, separators=(",", ":")).encode("utf-8"))
 
 
 def _git_listing(source: Path) -> list[str] | None:
@@ -540,8 +556,10 @@ def export_child_patch(
         if current[path] != workspace.manifest[path]
     )
     changed = sorted(
-        set(added) | set(deleted) | set(modified), key=lambda item: (item.casefold(), item),
+        set(added) | set(deleted) | set(modified), key=lambda item: (item.casefold(), item)
     )
+    # 测试进程留下的缓存和产物不是子回合的改动。
+    changed = [path for path in changed if path not in workspace.test_side_effects]
     if not changed:
         return ChildPatch(
             document={"schema_version": 1, "changes": []},
@@ -604,12 +622,176 @@ def export_child_patch(
     )
 
 
+# ---------------------------------------------------------------- 子回合的测试证据
+
+
+#: 交给父级的测试证据里最多列这么多条运行记录。
+_MAX_REPORTED_TEST_RUNS: Final[int] = 8
+#: 交给父级的"测试副作用路径"最多列这么多条。
+_MAX_REPORTED_SIDE_EFFECTS: Final[int] = 16
+
+
+@dataclass(frozen=True, slots=True)
+class ChildTestRun:
+    """子回合在自己的副本上的一次测试运行。"""
+
+    profile_id: str
+    outcome: str
+    exit_code: int | None
+    #: 运行器报的"运行期间输入变了"。
+    inputs_changed: bool
+    #: 运行前、运行后副本的内容摘要(测试副作用不计入)。
+    state_before: str
+    state_after: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChildTestEvidence:
+    """子回合的测试证据。只说明子回合自己的那一版副本,不说明真实目录。"""
+
+    runs: tuple[ChildTestRun, ...]
+    final_state_digest: str
+    side_effect_paths: tuple[str, ...] = ()
+
+    @property
+    def current_candidate_passed(self) -> bool:
+        """最近一次运行通过,且被测的就是交回的这一版。
+
+        运行前后副本一致、运行之后副本没有再改,才算对得上。测试之后再改过
+        代码,证据就说明不了交回的这一版。
+        """
+
+        if not self.runs:
+            return False
+        last = self.runs[-1]
+        return (
+            last.outcome == "passed"
+            and not last.inputs_changed
+            and last.state_before == last.state_after == self.final_state_digest
+        )
+
+    def to_document(self) -> dict[str, object]:
+        return {
+            "run_count": len(self.runs),
+            "current_candidate_passed": self.current_candidate_passed,
+            "runs": [
+                {
+                    "profile_id": run.profile_id,
+                    "outcome": run.outcome,
+                    "exit_code": run.exit_code,
+                    "inputs_changed": run.inputs_changed,
+                }
+                for run in self.runs[-_MAX_REPORTED_TEST_RUNS:]
+            ],
+            "side_effect_paths": list(self.side_effect_paths[:_MAX_REPORTED_SIDE_EFFECTS]),
+        }
+
+
+class _CopyGitFacade(GitFacade):
+    """验证账本需要一个 GitFacade;副本不带 ``.git``,这里给一个没有仓库的。
+
+    账本的测试路径(``reserve_test`` / ``record_test``)不读 Git。父级目录里受
+    保护的文件在副本里是快照的一部分,仍由保护模式拦。
+    """
+
+    def __init__(self) -> None:
+        self._baseline = GitStatusSnapshot((), _sha256(b"[]"))
+        self._protected_paths = self._baseline_paths = frozenset()
+
+    def status(self, *, progress_guard=None) -> GitStatusSnapshot:
+        return GitStatusSnapshot((), _sha256(b"[]"))
+
+    def diff(self, *, progress_guard=None) -> GitDiffSnapshot:
+        return GitDiffSnapshot((), "", _sha256(b""), False, _sha256(b"[]"))
+
+    def baseline_unchanged(self) -> bool:
+        return True
+
+
+class _EvidenceRunner:
+    """子回合的测试运行器:同一个运行器,多记一份"被测的是哪一版副本"。"""
+
+    def __init__(self, runner, workspace: ChildWorkspace) -> None:
+        self._runner = runner
+        self._workspace = workspace
+        self.runs: list[ChildTestRun] = []
+
+    def __getattr__(self, name):
+        # ``release_contract`` 之类的访问器原样透给真实运行器。
+        return getattr(self._runner, name)
+
+    @property
+    def profile_ids(self):
+        return self._runner.profile_ids
+
+    def validate_profile(self, profile_id: str) -> None:
+        self._runner.validate_profile(profile_id)
+
+    def run(self, profile_id: str, **options):
+        before = _current_files(self._workspace.root)
+        result = self._runner.run(profile_id, **options)
+        after = _current_files(self._workspace.root)
+        touched = {
+            path for path in set(before) | set(after) if before.get(path) != after.get(path)
+        }
+        self._workspace.test_side_effects.update(touched)
+        self.runs.append(
+            ChildTestRun(
+                profile_id=profile_id,
+                outcome=result.outcome.value,
+                exit_code=result.exit_code,
+                inputs_changed=bool(result.inputs_changed),
+                state_before=_state_digest(before, touched),
+                state_after=_state_digest(after, touched),
+            )
+        )
+        return result
+
+
+def _reportable_side_effect(path: str) -> bool:
+    """字节码缓存不值得占父级的上下文;它们已经不会进入补丁。"""
+
+    return "__pycache__" not in PurePosixPath(path).parts[:-1]
+
+
+class ChildTestRecorder:
+    """编码子回合的测试面:父级同一个运行器绑定在副本上,外加证据记录。"""
+
+    def __init__(self, runner, workspace: ChildWorkspace) -> None:
+        self._workspace = workspace
+        self.runner = _EvidenceRunner(runner, workspace)
+        self._verification = VerificationLedger(
+            _CopyGitFacade(), profile_ids=runner.profile_ids,
+        )
+
+    def register(self, registry) -> None:
+        register_test_tool(
+            registry,
+            runner=self.runner,
+            git=_CopyGitFacade(),
+            verification=self._verification,
+            limits=D5ToolLimits(),
+            release_contracts=getattr(self.runner, "release_contract", None),
+        )
+
+    def evidence(self) -> ChildTestEvidence:
+        return ChildTestEvidence(
+            runs=tuple(self.runner.runs),
+            final_state_digest=self._workspace.state_digest(),
+            side_effect_paths=tuple(
+                path for path in sorted(self._workspace.test_side_effects)
+                if _reportable_side_effect(path)
+            ),
+        )
+
+
 # ---------------------------------------------------------------- 子回合工具面
 
-#: 编码子回合在副本里能用的工具:读三个 + apply_patch。没有 git 类工具
+#: 编码子回合在副本里能用的工具:读三个 + apply_patch + run_test_profile
+#: (测试面要父级配置了可用的测试 profile 才会登记)。没有 git 类工具
 #: (repo_map/git_status/git_diff)——副本不带 .git,它们在副本上没有意义。
 CODING_TOOLS: Final = frozenset(
-    {"read_file", "list_files", "search_text", "apply_patch"}
+    {"read_file", "list_files", "search_text", "apply_patch", "run_test_profile"}
 )
 
 
@@ -640,12 +822,14 @@ def build_child_registry(
     protected_patterns: tuple[str, ...] = (),
     repository_limits: RepositoryToolLimits | None = None,
     patch_limits: PatchLimits | None = None,
+    test_recorder: ChildTestRecorder | None = None,
 ) -> RepositoryToolRegistry:
     """给副本配一份工具面:读三个 + apply_patch,全部绑定在副本目录上。
 
     与父级的 coding 注册表同一个构造方式(``build_coding_tool_registry``),
     多两样:父级配置里的保护模式照旧生效(子回合当场知道哪些路径不许改,
-    而不是等父级落盘时才被拒),以及上面那个范围门。
+    而不是等父级落盘时才被拒),以及上面那个范围门。给了 ``test_recorder``
+    时再加 ``run_test_profile``:测试跑在副本上,证据记在 recorder 里。
     """
 
     repository_limits = repository_limits or RepositoryToolLimits()
@@ -674,6 +858,8 @@ def build_child_registry(
             protected_patterns=tuple(protected_patterns),
             path_gate=_scope_gate(tuple(change_scope)),
         )
+        if test_recorder is not None:
+            test_recorder.register(registry)
         return registry
     except BaseException:
         resolver.close()
@@ -715,6 +901,9 @@ def parent_patch_limits(registry) -> PatchLimits:
 __all__ = [
     "CODING_TOOLS",
     "ChildPatch",
+    "ChildTestEvidence",
+    "ChildTestRecorder",
+    "ChildTestRun",
     "ChildWorkspace",
     "DEFAULT_MAX_SNAPSHOT_BYTES",
     "DEFAULT_MAX_SNAPSHOT_FILE_BYTES",

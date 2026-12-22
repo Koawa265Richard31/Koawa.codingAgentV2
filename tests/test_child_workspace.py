@@ -12,10 +12,12 @@ import json
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from koawa_agent_v2.agents.graph import AgentError
 from koawa_agent_v2.editing.protocol import (
@@ -29,12 +31,19 @@ from koawa_agent_v2.execution.loop import ToolExecutionContext
 from koawa_agent_v2.model.protocol import ModelCallRef
 from koawa_agent_v2.runtime.child_workspace import (
     DEFAULT_MAX_SNAPSHOT_FILES,
+    ChildTestRecorder,
     build_child_registry,
     export_child_patch,
     open_child_workspace,
     parent_patch_limits,
 )
 from koawa_agent_v2.tools.workspace import WorkspacePathResolver
+from koawa_agent_v2.verification.runner import (
+    CommandProfile,
+    RepositoryTrust,
+    TrustedCommandRunner,
+)
+from koawa_agent_v2.verification.tools import RunTestArguments
 
 
 def _sha(data: bytes) -> str:
@@ -576,6 +585,145 @@ class ChildRegistryTest(_WorkspaceCase):
         self.assertTrue(result.is_error)
         self.assertIn("protected_path_forbidden", result.content)
         self.assertEqual(b"s3cret\n", (self.workspace.root / "secret.txt").read_bytes())
+
+
+class ChildTestEvidenceTest(_WorkspaceCase):
+    """编码子回合在副本上跑测试:证据对上被测的那一版,测试副作用不进补丁。"""
+
+    #: 跑测试的进程往工作目录里写两样东西:一个产物、一个字节码缓存。
+    _ARTIFACT_SCRIPT = (
+        "import pathlib; pathlib.Path('artifact.txt').write_text('x'); "
+        "pathlib.Path('__pycache__').mkdir(); "
+        "pathlib.Path('__pycache__/m.pyc').write_bytes(b'\\x00')"
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("app.py", "def add(left, right):\n    return left - right\n")
+        self.write(
+            "test_app.py",
+            "import unittest\nfrom app import add\n\n"
+            "class AppTest(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(5, add(2, 3))\n",
+        )
+        self.workspace = self.open()
+
+    def _registry(self, *, script: str | None = None):
+        argv = (
+            (sys.executable, "-B", "-c", script) if script
+            else (sys.executable, "-B", "-m", "unittest", "test_app")
+        )
+        profile = CommandProfile("unit", argv, timeout_seconds=30, profile_version="v1")
+        runner = TrustedCommandRunner(
+            self.workspace.root, (profile,), trust=RepositoryTrust.BUILTIN_FIXTURE,
+        )
+        recorder = ChildTestRecorder(runner, self.workspace)
+        registry = build_child_registry(self.workspace.root, test_recorder=recorder)
+        self.addCleanup(registry.close)
+        return registry, recorder
+
+    def _run(self, registry, profile_id: str = "unit"):
+        ref = ModelCallRef(uuid4(), "call-test")
+        context = ToolExecutionContext(
+            run_id=uuid4(), model_turn_id=ref.model_turn_id, model_round=1,
+            call_ref=ref, turn_id=uuid4(), turn_version=1, execution_id=uuid4(),
+        )
+        return registry._entries["run_test_profile"].handler(
+            RunTestArguments(profile_id=profile_id), context=context,
+        )
+
+    def _fix_the_copy(self, registry) -> None:
+        document = {
+            "schema_version": 1,
+            "changes": [{
+                "operation": "update", "path": "app.py",
+                "base_sha256": _sha(b"def add(left, right):\n    return left - right\n"),
+                "hunks": [{
+                    "old_start": 2,
+                    "old_lines": ["    return left - right"],
+                    "new_lines": ["    return left + right"],
+                }],
+            }],
+        }
+        ref = ModelCallRef(uuid4(), "call-patch")
+        context = ToolExecutionContext(
+            run_id=uuid4(), model_turn_id=ref.model_turn_id, model_round=1,
+            call_ref=ref, turn_id=uuid4(), turn_version=1,
+        )
+        result = registry._entries["apply_patch"].handler(
+            type("Arguments", (), {"patch_json": json.dumps(document)})(),
+            context=context,
+        )
+        self.assertFalse(result.is_error, result.content)
+
+    def test_the_copy_gets_a_test_tool_and_the_evidence_names_the_tested_version(self) -> None:
+        registry, recorder = self._registry()
+
+        self.assertIn("run_test_profile", [item.name for item in registry.definitions()])
+        broken = self._run(registry)
+        self._fix_the_copy(registry)
+        fixed = self._run(registry)
+
+        # 回执按父级同一条规则出具:profile 不声明发布契约时,子回合模型看到的
+        # 是扣留(与父级一样);证据里的结论取自运行器的可信事实。
+        self.assertEqual("withheld", json.loads(broken.content)["verdict"])
+        self.assertEqual("withheld", json.loads(fixed.content)["verdict"])
+        evidence = recorder.evidence()
+        self.assertEqual(("failed", "passed"), tuple(run.outcome for run in evidence.runs))
+        self.assertEqual((1, 0), tuple(run.exit_code for run in evidence.runs))
+        # 通过的那一版就是副本现在的样子。
+        self.assertTrue(evidence.current_candidate_passed)
+        self.assertEqual((), evidence.side_effect_paths)
+        # 反向对照:真实目录里的 app.py 没修,同一个测试在那里会失败。
+        self.assertIn("left - right", (self.source / "app.py").read_text(encoding="utf-8"))
+
+    def test_an_edit_after_the_last_passing_run_stales_the_evidence(self) -> None:
+        registry, recorder = self._registry()
+        self._fix_the_copy(registry)
+        self._run(registry)
+        self.assertTrue(recorder.evidence().current_candidate_passed)
+
+        (self.workspace.root / "app.py").write_text("def add(left, right):\n    return 0\n")
+
+        evidence = recorder.evidence()
+        self.assertFalse(evidence.current_candidate_passed)
+        document = evidence.to_document()
+        self.assertEqual(1, document["run_count"])
+        self.assertIs(False, document["current_candidate_passed"])
+        self.assertEqual(("unit", "passed", False), (
+            document["runs"][0]["profile_id"],
+            document["runs"][0]["outcome"],
+            document["runs"][0]["inputs_changed"],
+        ))
+
+    def test_files_written_by_the_test_process_stay_out_of_the_patch(self) -> None:
+        registry, recorder = self._registry(script=self._ARTIFACT_SCRIPT)
+
+        result = self._run(registry)
+
+        self.assertFalse(result.is_error, result.content)
+        evidence = recorder.evidence()
+        # 产物报给父级;字节码缓存不值得占父级的上下文。
+        self.assertEqual(("artifact.txt",), evidence.side_effect_paths)
+        self.assertTrue(evidence.current_candidate_passed)
+        # 测试进程写的东西不是子回合的改动:导出的补丁里没有它们。
+        self.assertEqual((), export_child_patch(self.workspace).changed_files)
+        self.assertEqual(
+            {"run_count": 1, "current_candidate_passed": True,
+             "runs": [{"profile_id": "unit", "outcome": "passed", "exit_code": 0,
+                       "inputs_changed": False}],
+             "side_effect_paths": ["artifact.txt"]},
+            evidence.to_document(),
+        )
+
+    def test_a_profile_the_parent_did_not_configure_is_refused(self) -> None:
+        registry, recorder = self._registry()
+
+        result = self._run(registry, profile_id="other")
+
+        self.assertTrue(result.is_error)
+        self.assertIn("unknown_command_profile", result.content)
+        self.assertEqual((), recorder.evidence().runs)
 
 
 class ParentPatchLimitsTest(_WorkspaceCase):

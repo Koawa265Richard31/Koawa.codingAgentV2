@@ -438,5 +438,166 @@ class SandboxWorkspaceContainerTest(unittest.TestCase):
                 )
 
 
+_CHILD_PREFIX = "你是被父 Agent 委派的子 Agent"
+
+
+class _DelegatingModel:
+    """父回合派一个编码子回合,落盘后在候选上测试、交付;子回合在自己的副本里
+    读、改、跑测试。两侧都用真实容器链路。"""
+
+    def __init__(self) -> None:
+        self.requests: list[ModelRequest] = []
+        self.parent_round = 0
+        self.child_round = 0
+
+    def stream(self, request: ModelRequest):
+        self.requests.append(request)
+        is_child = any(
+            isinstance(item, InstructionMessage)
+            and item.content.startswith(_CHILD_PREFIX)
+            for item in request.input_items
+        )
+        if is_child:
+            self.child_round += 1
+            return self._child(request)
+        self.parent_round += 1
+        return self._parent(request)
+
+    def _child(self, request: ModelRequest):
+        turn = self.child_round
+
+        def tool(name, arguments):
+            return _stream(request, _call(name, arguments, f"c-{name}"), FinishReason.TOOL_CALLS, f"c{turn}")
+
+        if turn == 1:
+            return tool("read_file", {"path": "app.py", "start_line": 1, "max_lines": 50})
+        if turn == 2:
+            read, is_error = _result(request, "c-read_file")
+            assert not is_error, read
+            patch = json.dumps(
+                {
+                    "schema_version": 1,
+                    "changes": [{
+                        "operation": "update", "path": "app.py", "base_sha256": read["sha256"],
+                        "hunks": [{"old_start": 2, "old_lines": ["    return left - right"],
+                                   "new_lines": [FIXED_LINE]}],
+                    }],
+                },
+                separators=(",", ":"),
+            )
+            return tool("apply_patch", {"patch_json": patch})
+        if turn == 3:
+            return tool("run_test_profile", {"profile_id": "unit"})
+        return _stream(
+            request, AssistantTextItem(0, "child-final", "fixed and tested in my copy"),
+            FinishReason.STOP, f"c{turn}",
+        )
+
+    def _parent(self, request: ModelRequest):
+        turn = self.parent_round
+
+        def tool(call_id, name, arguments):
+            return _stream(request, _call(name, arguments, call_id), FinishReason.TOOL_CALLS, f"p{turn}")
+
+        if turn == 1:
+            return tool("dispatch", "dispatch_child_task", {
+                "task": "Fix add() in app.py and run the tests in your copy.",
+                "paths": ["app.py"], "mode": "patch",
+            })
+        if turn == 2:
+            handed, is_error = _result(request, "dispatch")
+            assert not is_error, handed
+            assert handed["child_state"] == "completed", handed
+            return tool("land", "apply_patch", {"patch_json": handed["patch_json"]})
+        if turn == 3:
+            return tool("test-after", "run_test_profile", {"profile_id": "unit"})
+        if turn == 4:
+            return tool("status", "git_status", {})
+        if turn == 5:
+            return tool("diff", "git_diff", {})
+        if turn == 6:
+            return tool("finalize", "finalize_task", {})
+        return _stream(
+            request, AssistantTextItem(0, "final", "landed and verified"),
+            FinishReason.STOP, f"p{turn}",
+        )
+
+
+class SandboxWriteDelegationContainerTest(unittest.TestCase):
+    def test_a_coding_child_tests_its_copy_in_a_container_under_sandbox_write(self) -> None:
+        image_id = _image_id()
+        with tempfile.TemporaryDirectory(prefix="koawa-swt-delegate-") as temporary:
+            base = Path(temporary)
+            root = base / "repo"
+            root.mkdir()
+            file = root / "app.py"
+            file.write_text(BROKEN, encoding="utf-8")
+            (root / "test_app.py").write_text(TEST, encoding="utf-8")
+            _init_repo(root)
+            profile = TestProfileConfig(
+                "unit", ("/usr/local/bin/python", "-B", "-m", "unittest", "test_app"),
+                profile_version="v1", release_mode="detailed",
+                audience_policy_ref="audience/fixture", environment_ref="env/fixture-container",
+                scratch_policy_ref="scratch/fixture",
+            )
+            config = RuntimeConfig(
+                repo=root, db=base / "state" / "agent.sqlite3",
+                provider=ProviderConfig("http://127.0.0.1:1/v1", "P0_TEST_KEY", "test-model"),
+                sandbox=SandboxConfig(runner=SandboxRunner.DOCKER, image_id=image_id),
+                test_profiles=(profile,), policy=PolicyConfig(),
+                system_prompt="Delegate the fix, land it, test and finalize evidence.",
+                workspace_mode=WorkspaceMode.SANDBOX_WRITE,
+            )
+            model = _DelegatingModel()
+            with AppRuntime(config, model_client=model) as app:
+                outcome = app.run("delegate the fix")
+                self.assertTrue(outcome.ok, outcome.to_json())
+                self.assertEqual((7, 4), (model.parent_round, model.child_round))
+
+                handed_request = next(
+                    request for request in model.requests
+                    if any(
+                        isinstance(item, ToolResultMessage)
+                        and item.call_ref.call_id == "dispatch"
+                        for item in request.input_items
+                    )
+                )
+                handed, _ = _result(handed_request, "dispatch")
+                self.assertEqual(["app.py"], handed["changed_files"])
+                # 子回合的测试在容器里跑在它自己的副本上:通过的那一版就是交回的这一版。
+                self.assertEqual(
+                    {"run_count": 1, "current_candidate_passed": True,
+                     "runs": [{"profile_id": "unit", "outcome": "passed", "exit_code": 0,
+                               "inputs_changed": False}],
+                     "side_effect_paths": []},
+                    handed["tests"],
+                )
+                final_receipt, _ = _result(model.requests[-1], "finalize")
+                self.assertEqual("passed", final_receipt["test"]["outcome"])
+                self.assertEqual("not_applied", final_receipt["workspace"]["host_delivery_status"])
+                # 宿主工作区没动;父级把补丁落在了候选上。
+                self.assertEqual(BROKEN, file.read_text(encoding="utf-8"))
+                candidate = Path(app._ensure_execution_plane().sandbox_write_mode.candidate_root)
+                self.assertEqual(
+                    BROKEN.replace("    return left - right", FIXED_LINE),
+                    (candidate / "app.py").read_text(encoding="utf-8"),
+                )
+                types: Counter = Counter()
+                position = 0
+                while True:
+                    events = app.assembled.store.read_all(after_position=position, limit=500)
+                    types.update(
+                        event.event_type for event in events
+                        if event.event_type.startswith("sandbox.")
+                    )
+                    if len(events) < 500:
+                        break
+                    position = events[-1].global_position
+                started = types["sandbox.container-started.v1"]
+                # 建基线 9 次、两侧各自的工具调用和测试都各启动过容器,且全部已释放。
+                self.assertGreaterEqual(started, 9 + 1 + 3)
+                self.assertEqual(started, types["sandbox.container-released.v1"])
+
+
 if __name__ == "__main__":
     unittest.main()
