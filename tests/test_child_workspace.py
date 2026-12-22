@@ -227,10 +227,15 @@ class ExportTest(_WorkspaceCase):
 
         patch = export_child_patch(workspace)
 
-        # #49 冲突流:不再整份拒绝。冲突路径不进补丁,单独交回父级处理。
+        # #49 冲突流:不再整份拒绝。冲突条目带子回合想改成的内容,父级据此
+        # 判断重叠后决定抛弃、覆盖还是重新派单。
         self.assertEqual((), patch.changed_files)
         self.assertEqual("", patch.patch_json)
-        self.assertEqual(("a.txt",), patch.conflicts)
+        self.assertEqual(
+            ({"path": "a.txt", "reason": "candidate_changed", "operation": "update",
+              "content": "one\nchild\n"},),
+            patch.conflicts,
+        )
 
     def test_a_file_the_parent_deleted_since_the_snapshot_is_a_conflict(self) -> None:
         self.write("a.txt", "one\n")
@@ -240,8 +245,25 @@ class ExportTest(_WorkspaceCase):
 
         patch = export_child_patch(workspace)
 
-        self.assertEqual(("a.txt",), patch.conflicts)
+        self.assertEqual(
+            ({"path": "a.txt", "reason": "candidate_deleted", "operation": "update",
+              "content": "one\nchild\n"},),
+            patch.conflicts,
+        )
         self.assertEqual((), patch.changed_files)
+
+    def test_a_file_both_sides_deleted_is_not_a_conflict(self) -> None:
+        # 父级也把它删了:结局与子回合的意图一致,不冲突也不交回。
+        self.write("a.txt", "one\n")
+        self.write("keep.txt", "keep\n")
+        workspace = self.open()
+        (workspace.root / "a.txt").unlink()
+        (self.source / "a.txt").unlink()
+
+        patch = export_child_patch(workspace)
+
+        self.assertEqual((), patch.changed_files)
+        self.assertEqual((), patch.conflicts)
 
     def test_an_added_file_that_already_exists_in_the_candidate_is_a_conflict(self) -> None:
         self.write("a.txt", "a\n")
@@ -251,7 +273,11 @@ class ExportTest(_WorkspaceCase):
 
         patch = export_child_patch(workspace)
 
-        self.assertEqual(("fresh.txt",), patch.conflicts)
+        self.assertEqual(
+            ({"path": "fresh.txt", "reason": "candidate_exists", "operation": "add",
+              "content": "fresh\n"},),
+            patch.conflicts,
+        )
         self.assertEqual((), patch.changed_files)
 
     def test_a_conflicting_file_is_left_out_and_the_rest_still_lands(self) -> None:
@@ -266,12 +292,30 @@ class ExportTest(_WorkspaceCase):
         patch = export_child_patch(workspace)
 
         self.assertEqual(("clean.txt",), patch.changed_files)
-        self.assertEqual(("conflict.txt",), patch.conflicts)
+        self.assertEqual(
+            ({"path": "conflict.txt", "reason": "candidate_changed", "operation": "update",
+              "content": "original\nchild\n"},),
+            patch.conflicts,
+        )
         self.assertTrue(patch.preview["ok"])
         applied = _apply(self.source, patch.patch_json)
         self.assertTrue(applied["ok"])
         self.assertEqual(b"clean\nchild\n", (self.source / "clean.txt").read_bytes())
         self.assertEqual(b"original\nparent\n", (self.source / "conflict.txt").read_bytes())
+
+    def test_a_conflicted_binary_file_reports_itself_without_content(self) -> None:
+        self.write("blob.bin", b"\x00\x01")
+        workspace = self.open()
+        (workspace.root / "blob.bin").write_bytes(b"\x00\x02")
+        (self.source / "blob.bin").write_bytes(b"\x00\x03")
+
+        patch = export_child_patch(workspace)
+
+        self.assertEqual(
+            ({"path": "blob.bin", "reason": "candidate_changed", "operation": "update",
+              "binary": True},),
+            patch.conflicts,
+        )
 
     def test_conflicts_are_stable_when_the_parent_undoes_its_change(self) -> None:
         self.write("a.txt", "a\n")
@@ -279,7 +323,10 @@ class ExportTest(_WorkspaceCase):
         (workspace.root / "a.txt").write_bytes(b"a\nchild\n")
         # 父级改了又改回快照的内容:字节一致,补丁照常交付,不算冲突。
         (self.source / "a.txt").write_bytes(b"b\n")
-        self.assertEqual(("a.txt",), export_child_patch(workspace).conflicts)
+        self.assertEqual(
+            ("a.txt",),
+            tuple(entry["path"] for entry in export_child_patch(workspace).conflicts),
+        )
         (self.source / "a.txt").write_bytes(b"a\n")
         patch = export_child_patch(workspace)
         self.assertEqual((), patch.conflicts)

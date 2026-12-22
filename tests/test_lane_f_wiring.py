@@ -961,7 +961,12 @@ class CodingDelegationPathTest(_AssembledFixture):
 
         payload = self._dispatch_payload(model)
         self.assertEqual("completed", payload["child_state"])
-        self.assertEqual(["src.py"], payload["conflicts"])
+        # conflicts 带子回合想改成的内容:父级据此判断重叠,决定抛弃、覆盖或重派。
+        self.assertEqual(
+            [{"path": "src.py", "reason": "candidate_changed", "operation": "update",
+              "content": "VALUE = 2\n"}],
+            payload["conflicts"],
+        )
         # 唯一的一处改动冲突了:没有可交回的补丁。
         self.assertEqual([], payload["changed_files"])
         self.assertNotIn("patch_json", payload)

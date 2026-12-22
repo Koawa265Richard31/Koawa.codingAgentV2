@@ -1001,10 +1001,11 @@ _PATCH_REFUSED_NOTE: Final[str] = (
     "result 是它的说明。"
 )
 _PATCH_CONFLICT_NOTE: Final[str] = (
-    "子回合副本里改动的 {paths} 与你当前的候选冲突(派单之后你更新过它们),"
-    "这些改动没有进补丁。交回的 patch_json 只含无冲突的部分,已经试放验证过,"
-    "可以直接落盘。conflicts 里的路径要基于更新后的候选重新派单(子任务会从"
-    "现在的内容起拍),或者你自己改。result 是它的说明。"
+    "子回合副本里改动的 {paths} 与你当前的候选冲突(派单之后候选上有了别的"
+    "写入),这些改动没有进补丁,但 conflicts 每一项带 reason、operation 和"
+    "子回合想改成的内容(content)。结合你候选上的 git_diff 判断重叠后:可以"
+    "抛弃;要覆盖时按当前内容构造补丁落盘;也可以基于更新后的候选重新派单。"
+    "无冲突的部分照常在 patch_json 里,已试放验证。result 是它的说明。"
 )
 
 
@@ -1016,7 +1017,7 @@ def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
         return _PATCH_REFUSED_NOTE.format(code=outcome["error_code"])
     if patch.conflicts:
         return _PATCH_CONFLICT_NOTE.format(
-            paths="、".join(patch.conflicts),
+            paths="、".join(entry["path"] for entry in patch.conflicts),
         )
     if not patch.changed_files:
         return _PATCH_NO_CHANGE_NOTE
