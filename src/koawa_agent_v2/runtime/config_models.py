@@ -26,6 +26,7 @@ from typing import Any, Mapping
 
 from ..authorization.policy import Decision, PolicyError, origin_from_url
 from ..control.durable_json import validate_runtime_ingress
+from ..disclosure import DEFAULT_DISCLOSURE_MODE, DisclosureMode
 from ..mode_names import WorkspaceMode
 from ..model.openai_client import ReasoningEffort, reasoning_family
 from ..workspace.task_grant_rules import (
@@ -1117,8 +1118,14 @@ class RuntimeConfig:
     user_trust_mounts: tuple[str, ...] = ()
     # workspace_write 档位声明块；None = 未声明（选中该档时装配层拒绝）。
     workspace_write: WorkspaceWriteConfig | None = None
+    # 模型披露模式（full / restricted），与工作区档位相互独立。缺省（旧配置
+    # 未写此项）= restricted（失败关闭）：历史记录和摘要只复用既有授权与
+    # 当前许可的交集，旧数据不会自动获得全量披露权限。
+    disclosure_mode: DisclosureMode = DEFAULT_DISCLOSURE_MODE
 
     def __post_init__(self) -> None:
+        if not isinstance(self.disclosure_mode, DisclosureMode):
+            raise RuntimeConfigError("invalid_disclosure_mode")
         if self.workspace_mode is not None and not isinstance(
             self.workspace_mode, WorkspaceMode
         ):

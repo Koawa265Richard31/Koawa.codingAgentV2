@@ -253,4 +253,7 @@ def _turn_document_from_state(turn) -> dict[str, Any]:
         # TurnState.outcome persists the worker final_text on completion.
         "final_text": turn.outcome,
         "error": turn.error,
+        "disclosure_mode": getattr(
+            getattr(turn, "disclosure_mode", None), "value", None,
+        ),
     }

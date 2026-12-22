@@ -1,0 +1,395 @@
+"""Runtime-to-model disclosure contract: two modes, one decision point.
+
+The workspace permission mode decides which local paths and actions the
+Runtime may use; this module decides which content may be sent to the model
+(``docs/open-active/model-disclosure.md``).  Both dimensions are independent:
+``user_trust`` may be combined with restricted disclosure.
+
+Two disclosure modes exist:
+
+- ``full``: content authorized for the actual model recipient may be sent
+  with its full body (authorized source, diff, tool results, ...).  Runtime
+  self-use host environment and service credentials stay local.
+- ``restricted``: authorized source/tests, synthetic data and explicitly
+  allowed fixed fields may be sent.  Real environment configuration, real
+  business data and derived values stay local; unknown/mixed content falls
+  back to fixed fields only.
+
+Every model-facing entry point (context assembly, tool receipts, history and
+summary reuse) calls :func:`decide_disclosure` so the mode, actual recipient,
+purpose and content class are checked in one place.  Persisted records carry
+the mode that was active when they were produced; reusing them intersects
+that recorded mode with the current mode, so a restricted result never gains
+full disclosure permission later.  Records without a recorded mode carry an
+unknown provenance: in restricted mode their free-text body is withheld and
+only fixed fields remain (fail closed); in full mode authorized legacy
+content may still be sent, but it is never upgraded to full provenance.
+Existing configs that omit ``disclosure_mode`` default to restricted.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+__all__ = [
+    "ContentClass",
+    "DEFAULT_DISCLOSURE_MODE",
+    "DisclosureContent",
+    "DisclosureDecision",
+    "DisclosureMode",
+    "DisclosurePurpose",
+    "DisclosureRecipient",
+    "DisclosureSource",
+    "DisclosureVerdict",
+    "decide_disclosure",
+    "intersect_disclosure_modes",
+    "recipient_from_provider",
+    "recorded_disclosure_mode",
+    "reuse_recorded_decision",
+]
+
+
+class DisclosureMode(StrEnum):
+    """Content disclosure mode: full body or restricted disclosure."""
+
+    FULL = "full"
+    RESTRICTED = "restricted"
+
+
+# Missing/legacy configuration keeps the restrictive side (fail closed):
+# existing configs that do not set ``disclosure_mode`` behave as before.
+DEFAULT_DISCLOSURE_MODE = DisclosureMode.RESTRICTED
+
+
+class DisclosurePurpose(StrEnum):
+    """Why the content is about to be sent to the model."""
+
+    CONTEXT_ASSEMBLY = "context_assembly"
+    TOOL_RECEIPT = "tool_receipt"
+    HISTORY_REUSE = "history_reuse"
+    SUMMARY_REUSE = "summary_reuse"
+
+
+class ContentClass(StrEnum):
+    """Coarse content classes from the model-disclosure contract."""
+
+    # Runtime-authored system instructions, fixed approvals, plan state and
+    # fixed status fields: safe fixed content.
+    RUNTIME_FIXED = "runtime_fixed"
+    # Authorized repository source/tests/diff and other shareable code.
+    AUTHORIZED_SOURCE = "authorized_source"
+    # Approved synthetic data (never real business data).
+    SYNTHETIC_DATA = "synthetic_data"
+    # Explicitly allowed structured fields; never free-text bodies.
+    FIXED_FIELDS = "fixed_fields"
+    # Real environment configuration or real business data (and derived
+    # values containing actual data).
+    REAL_DATA = "real_data"
+    # External/tool body whose source cannot be confirmed as shareable.
+    EXTERNAL_BODY = "external_body"
+    # History entries and model summaries derived from prior content.
+    DERIVED_CONTENT = "derived_content"
+    # Runtime-self host environment or service credentials: never sent.
+    SECRET = "secret"
+
+
+class DisclosureSource(StrEnum):
+    """Data provenance retained across Runtime storage."""
+
+    RUNTIME = "runtime"
+    USER = "user"
+    REPOSITORY = "repository_file"
+    TOOL = "tool_result"
+    MCP = "mcp_receipt"
+    ENVIRONMENT = "environment"
+    HISTORY = "history"
+    SUMMARY = "summary"
+    UNKNOWN = "unknown"
+
+
+class DisclosureVerdict(StrEnum):
+    """Result of the centralized disclosure decision."""
+
+    # The content body may be sent to the recipient.
+    ALLOW = "allow"
+    # Only explicitly permitted fixed fields (status/refs) may be sent.
+    FIXED_FIELDS = "fixed_fields"
+    # Nothing from the content may be sent.
+    WITHHOLD = "withhold"
+
+
+@dataclass(frozen=True, slots=True)
+class DisclosureRecipient:
+    """The actual model recipient being checked (never a credential value)."""
+
+    provider: str
+    model: str
+    endpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("provider", "model"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be non-empty text")
+        if self.endpoint is not None and (
+            not isinstance(self.endpoint, str) or not self.endpoint.strip()
+        ):
+            raise ValueError("endpoint must be non-empty text or None")
+
+    def to_document(self) -> dict[str, str]:
+        document = {"provider": self.provider, "model": self.model}
+        if self.endpoint is not None:
+            document["endpoint"] = self.endpoint
+        return document
+
+
+@dataclass(frozen=True, slots=True)
+class DisclosureContent:
+    """One piece of content and its authorization for the model."""
+
+    content_class: ContentClass
+    source: DisclosureSource = DisclosureSource.UNKNOWN
+    authorized: bool = False
+    # Recipient bound by an approval/record; when set the actual recipient
+    # must match exactly.  None means the content itself is not recipient-bound.
+    bound_recipient: DisclosureRecipient | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.content_class, ContentClass):
+            raise TypeError("content_class must be ContentClass")
+        if not isinstance(self.source, DisclosureSource):
+            raise TypeError("source must be DisclosureSource")
+        if not isinstance(self.authorized, bool):
+            raise TypeError("authorized must be bool")
+        if self.bound_recipient is not None and not isinstance(
+            self.bound_recipient, DisclosureRecipient
+        ):
+            raise TypeError("bound_recipient must be DisclosureRecipient or None")
+
+
+@dataclass(frozen=True, slots=True)
+class DisclosureDecision:
+    """Centralized verdict carrying the effective (intersected) mode."""
+
+    verdict: DisclosureVerdict
+    mode: DisclosureMode
+    reason: str
+    purpose: DisclosurePurpose
+
+    @property
+    def allowed_body(self) -> bool:
+        return self.verdict is DisclosureVerdict.ALLOW
+
+    @property
+    def allowed_fixed_fields(self) -> bool:
+        return self.verdict in (
+            DisclosureVerdict.ALLOW,
+            DisclosureVerdict.FIXED_FIELDS,
+        )
+
+
+def intersect_disclosure_modes(
+    *modes: DisclosureMode | None,
+) -> DisclosureMode:
+    """Intersection of permissions: restricted wins, None/missing is restricted."""
+
+    result = DisclosureMode.FULL
+    for mode in modes:
+        if mode is None:
+            return DisclosureMode.RESTRICTED
+        if not isinstance(mode, DisclosureMode):
+            raise TypeError("mode must be DisclosureMode or None")
+        if mode is DisclosureMode.RESTRICTED:
+            result = DisclosureMode.RESTRICTED
+    return result
+
+
+def recorded_disclosure_mode(
+    document: Mapping[str, Any] | None,
+) -> DisclosureMode | None:
+    """Read the persisted producing mode; missing/invalid means unknown (None).
+
+    Unknown legacy provenance is distinct from an explicitly recorded
+    ``restricted`` mode: a restricted-origin record was produced under the
+    restricted disclosure policy and stays restricted, while an unmarked
+    legacy record could contain full-origin content and must not replay its
+    body in restricted mode.
+    """
+
+    if not isinstance(document, Mapping):
+        return None
+    raw = document.get("disclosure_mode")
+    if isinstance(raw, DisclosureMode):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return DisclosureMode(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def recipient_from_provider(provider: object) -> DisclosureRecipient:
+    """Build the actual recipient identity from a ProviderConfig-like object."""
+
+    return DisclosureRecipient(
+        provider=str(getattr(provider, "provider")),
+        model=str(getattr(provider, "model")),
+        endpoint=getattr(provider, "base_url", None),
+    )
+
+
+def decide_disclosure(
+    current_mode: DisclosureMode,
+    *,
+    content: DisclosureContent,
+    purpose: DisclosurePurpose,
+    recipient: DisclosureRecipient | None = None,
+    produced_mode: DisclosureMode | None = None,
+) -> DisclosureDecision:
+    """The single arbitration point for sending content to the model.
+
+    ``produced_mode`` is the mode recorded when persisted content was
+    produced.  For history/summary reuse a missing recorded mode is treated
+    as restricted (legacy records keep their existing restricted permission
+    only).  The effective mode is the intersection of current and recorded
+    permissions, so restricted-origin content never becomes full content.
+    """
+
+    if not isinstance(current_mode, DisclosureMode):
+        raise TypeError("current_mode must be DisclosureMode")
+    if not isinstance(content, DisclosureContent):
+        raise TypeError("content must be DisclosureContent")
+    if not isinstance(purpose, DisclosurePurpose):
+        raise TypeError("purpose must be DisclosurePurpose")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    if produced_mode is not None and not isinstance(produced_mode, DisclosureMode):
+        raise TypeError("produced_mode must be DisclosureMode or None")
+
+    reuse = purpose in (
+        DisclosurePurpose.HISTORY_REUSE,
+        DisclosurePurpose.SUMMARY_REUSE,
+    )
+    unknown_origin = reuse and produced_mode is None
+    if produced_mode is not None:
+        effective = intersect_disclosure_modes(current_mode, produced_mode)
+    elif reuse:
+        # Legacy history/summary records have no recorded mode: fail closed
+        # unless the current mode permits full authorized content.
+        effective = DisclosureMode.RESTRICTED
+    else:
+        effective = current_mode
+
+    if content.bound_recipient is not None:
+        if recipient is None:
+            return DisclosureDecision(
+                DisclosureVerdict.WITHHOLD, effective, "recipient_unverified",
+                purpose,
+            )
+        if recipient != content.bound_recipient:
+            return DisclosureDecision(
+                DisclosureVerdict.WITHHOLD, effective, "recipient_mismatch",
+                purpose,
+            )
+
+    if not content.authorized:
+        return DisclosureDecision(
+            DisclosureVerdict.WITHHOLD, effective, "not_authorized", purpose,
+        )
+    if content.content_class is ContentClass.SECRET:
+        return DisclosureDecision(
+            DisclosureVerdict.WITHHOLD,
+            effective,
+            "secret_never_disclosed",
+            purpose,
+        )
+
+    if content.content_class is ContentClass.DERIVED_CONTENT:
+        if unknown_origin:
+            if current_mode is DisclosureMode.RESTRICTED:
+                return DisclosureDecision(
+                    DisclosureVerdict.FIXED_FIELDS,
+                    DisclosureMode.RESTRICTED,
+                    "restricted_mode_unknown_provenance",
+                    purpose,
+                )
+            # Authorized legacy content may be used in full mode, but it is
+            # never marked as full-origin provenance.
+            return DisclosureDecision(
+                DisclosureVerdict.ALLOW,
+                DisclosureMode.RESTRICTED,
+                "allowed_legacy_under_full_mode",
+                purpose,
+            )
+        if produced_mode is DisclosureMode.FULL and current_mode is DisclosureMode.RESTRICTED:
+            return DisclosureDecision(
+                DisclosureVerdict.FIXED_FIELDS,
+                DisclosureMode.RESTRICTED,
+                "restricted_mode_blocks_full_origin_derived",
+                purpose,
+            )
+        reason = (
+            "allowed_restricted_origin"
+            if effective is DisclosureMode.RESTRICTED
+            else "allowed"
+        )
+        return DisclosureDecision(
+            DisclosureVerdict.ALLOW, effective, reason, purpose,
+        )
+
+    if content.content_class in (
+        ContentClass.RUNTIME_FIXED,
+        ContentClass.AUTHORIZED_SOURCE,
+        ContentClass.SYNTHETIC_DATA,
+        ContentClass.FIXED_FIELDS,
+    ):
+        reason = (
+            "allowed_restricted_origin"
+            if effective is DisclosureMode.RESTRICTED
+            else "allowed"
+        )
+        return DisclosureDecision(
+            DisclosureVerdict.ALLOW, effective, reason, purpose,
+        )
+
+    # REAL_DATA and EXTERNAL_BODY: full mode may release an authorized body;
+    # restricted (or restricted-origin) content only yields fixed fields.
+    if effective is DisclosureMode.FULL:
+        return DisclosureDecision(
+            DisclosureVerdict.ALLOW, effective, "allowed_full_mode", purpose,
+        )
+    return DisclosureDecision(
+        DisclosureVerdict.FIXED_FIELDS,
+        effective,
+        "restricted_mode_withholds_body",
+        purpose,
+    )
+
+
+def reuse_recorded_decision(
+    record: Mapping[str, Any] | None,
+    current_mode: DisclosureMode,
+    *,
+    content_class: ContentClass,
+    purpose: DisclosurePurpose,
+    source: DisclosureSource = DisclosureSource.UNKNOWN,
+    recipient: DisclosureRecipient | None = None,
+    authorized: bool = True,
+    bound_recipient: DisclosureRecipient | None = None,
+) -> DisclosureDecision:
+    """Decide reuse of one persisted record using its recorded mode."""
+
+    return decide_disclosure(
+        current_mode,
+        content=DisclosureContent(
+            content_class, source, authorized=authorized,
+            bound_recipient=bound_recipient,
+        ),
+        purpose=purpose,
+        recipient=recipient,
+        produced_mode=recorded_disclosure_mode(record),
+    )

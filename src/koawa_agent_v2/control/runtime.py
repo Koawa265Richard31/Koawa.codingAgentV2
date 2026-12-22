@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from ..disclosure import DisclosureMode
 from .event_store import (
     AppendReceipt,
     EventMetadata,
@@ -185,6 +186,7 @@ class ThreadRuntime:
         expected_thread_version: int,
         turn_id: UUID | str | None = None,
         command_id: UUID | str | None = None,
+        disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
     ) -> TurnState:
         """在 Thread 中创建唯一活跃 Turn，并原子更新 Thread/Turn 两条流。
 
@@ -193,6 +195,8 @@ class ThreadRuntime:
         ``thread.turn-attached`` 与 ``turn.created``，避免只完成一半的悬空状态。
         """
         resolved_thread_id = _as_uuid(thread_id, "thread_id")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
         canonical_input = self._canonical_required(
             user_input,
             self._text_policy.user_input_max_utf8_bytes,
@@ -214,6 +218,7 @@ class ThreadRuntime:
                 "turn_id": resolved_turn_id,
                 "user_input": canonical_input.value,
                 "expected_thread_version": expected_thread_version,
+                "disclosure_mode": disclosure_mode.value,
                 **_canonical_args(canonical_input),
             },
         )
@@ -258,6 +263,7 @@ class ThreadRuntime:
                 "turn_id": str(resolved_turn_id),
                 "thread_id": str(resolved_thread_id),
                 "user_input": canonical_input.value,
+                "disclosure_mode": disclosure_mode.value,
             },
             event_slot="turn-created",
             **metadata_args,

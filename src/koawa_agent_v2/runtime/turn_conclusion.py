@@ -36,6 +36,7 @@ from ..control.event_store import (
 )
 from ..control.models import CompletionEvidenceRef, RunState, TurnState
 from ..control.run_effects import RunEffectIndex, RunEffectInspection
+from ..disclosure import DisclosureMode, recorded_disclosure_mode
 from ..recovery.redaction import redact_text
 
 MEMORY_STREAM_CATEGORY = "turn-memory"
@@ -86,6 +87,15 @@ class TurnConclusion:
     authoritative_digest: str
     untrusted_summary: str | None
     source_heads_digest: str
+    # 记录构造该结论时的披露模式；None = 旧记录未知来源（受限模式下不复用
+    # 正文；复用时取与当前许可的交集，受限来源不自动获得全量权限）。
+    disclosure_mode: DisclosureMode | None = None
+
+    def __post_init__(self) -> None:
+        if self.disclosure_mode is not None and not isinstance(
+            self.disclosure_mode, DisclosureMode
+        ):
+            raise TurnConclusionError("invalid_disclosure_mode")
 
     def document(self) -> dict[str, Any]:
         """Canonical bounded payload (never raw args/results/reasoning)."""
@@ -114,6 +124,9 @@ class TurnConclusion:
             "authoritative_digest": self.authoritative_digest,
             "untrusted_summary": self.untrusted_summary,
             "source_heads_digest": self.source_heads_digest,
+            "disclosure_mode": (
+                None if self.disclosure_mode is None else self.disclosure_mode.value
+            ),
         }
 
     @classmethod
@@ -147,6 +160,7 @@ class TurnConclusion:
                 authoritative_digest=payload["authoritative_digest"],
                 untrusted_summary=payload.get("untrusted_summary"),
                 source_heads_digest=payload["source_heads_digest"],
+                disclosure_mode=recorded_disclosure_mode(payload),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise TurnConclusionError("turn_conclusion_payload_invalid") from None
@@ -228,13 +242,19 @@ def _changed_files_from_result(content: str) -> tuple[str, ...]:
 class TurnConclusionStore:
     """Build, persist and verify TurnConclusion facts (D23-A)."""
 
-    def __init__(self, event_store, runtime) -> None:
+    def __init__(
+        self, event_store, runtime, *,
+        disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    ) -> None:
         if not hasattr(event_store, "append_batch") or not hasattr(
             event_store, "read_stream"
         ):
             raise TypeError("event_store must implement EventStore")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
         self.event_store = event_store
         self.runtime = runtime
+        self._disclosure_mode = disclosure_mode
 
     # -- streams -----------------------------------------------------------
 
@@ -462,6 +482,7 @@ class TurnConclusionStore:
             authoritative_digest="",
             untrusted_summary=None,
             source_heads_digest=heads_digest,
+            disclosure_mode=self._disclosure_mode,
         )
         document = conclusion.document()
         document["untrusted_summary"] = None

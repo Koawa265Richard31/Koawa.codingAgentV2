@@ -13,6 +13,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Protocol
 from uuid import UUID
 
+from ..disclosure import DisclosureMode, recorded_disclosure_mode
+
 if TYPE_CHECKING:
     from .event_store import StreamId
 
@@ -204,6 +206,8 @@ class TurnState:
     # recovery run lease overlay: set by turn.recovery-lease-claimed.v1 and
     # cleared by release/terminal; heartbeat/release must match run+token.
     recovery_claim_token: UUID | None = None
+    # 创建该 Turn 时配置的模型披露模式；None = 旧记录未知来源。
+    disclosure_mode: DisclosureMode | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -514,6 +518,7 @@ def _apply_turn_event(
             last_resume_version=None,
             outcome=None,
             error=None,
+            disclosure_mode=recorded_disclosure_mode(event.payload),
             version=event.stream_version,
             created_at=event.occurred_at,
             updated_at=event.occurred_at,

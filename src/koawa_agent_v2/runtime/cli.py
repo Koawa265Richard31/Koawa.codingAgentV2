@@ -747,20 +747,25 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         SessionHistoryError,
         SessionHistoryLimits,
         SessionTurn,
+        SummaryRecord,
         load_project_note,
         summarize_via_client,
     )
     from .turn_conclusion import TurnConclusionStore
+    from ..disclosure import DisclosureMode, recipient_from_provider
     from ..plan import PlanDurableJournal, PlanError
 
     config = app.config
+    recipient = recipient_from_provider(config.provider)
     limits = SessionHistoryLimits(
         max_turns=config.history_max_turns,
         max_chars=config.history_max_chars,
         compact_min_turns=config.compact_min_turns,
     )
     conclusions = TurnConclusionStore(
-        app.assembled.store, app.assembled.runtime
+        app.assembled.store,
+        app.assembled.runtime,
+        disclosure_mode=config.disclosure_mode,
     )
     summarize = None
     if hasattr(app.assembled.client, "_endpoint"):
@@ -778,13 +783,35 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             thread_id = _UUID(document["thread_id"])
         except Exception:
             thread_id = None
-    preloaded_summaries: list[str] = []
+    preloaded_summaries: list[SummaryRecord] = []
     if marker.exists():
         try:
             document = _json.loads(marker.read_text(encoding="utf-8"))
             saved = document.get("summaries")
+            saved_modes = document.get("summary_disclosure_modes")
             if isinstance(saved, list):
-                preloaded_summaries = [item for item in saved if isinstance(item, str)]
+                for index, item in enumerate(saved):
+                    if isinstance(item, dict):
+                        try:
+                            preloaded_summaries.append(
+                                SummaryRecord.from_document(item)
+                            )
+                        except ValueError:
+                            continue
+                        continue
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    mode: DisclosureMode | None = None
+                    if (
+                        isinstance(saved_modes, list)
+                        and index < len(saved_modes)
+                        and isinstance(saved_modes[index], str)
+                    ):
+                        try:
+                            mode = DisclosureMode(saved_modes[index])
+                        except ValueError:
+                            mode = None
+                    preloaded_summaries.append(SummaryRecord(item, mode))
         except Exception:
             preloaded_summaries = []
 
@@ -797,7 +824,12 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                     "thread_id": str(thread_id),
                     # D13-D23-005: persist cross-turn summaries so a restart
                     # replays them instead of re-calling the summary model.
+                    # The producing disclosure mode rides each summary so a
+                    # restricted summary is never replayed as full content.
                     "summaries": list(history.export_summaries()),
+                    "summary_disclosure_modes": [
+                        mode.value for mode in history.export_summary_modes()
+                    ],
                 },
                 ensure_ascii=False,
             ),
@@ -810,6 +842,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         summarize=summarize,
         conclusions=conclusions,
         memory=config.memory,
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient,
     )
     if thread_id is not None:
         try:
@@ -822,6 +856,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 summarize=summarize,
                 conclusions=conclusions,
                 memory=config.memory,
+                disclosure_mode=config.disclosure_mode,
+                recipient=recipient,
             )
         except SessionHistoryError:
             thread_id = None
@@ -1005,6 +1041,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                     provider=config.provider.provider,
                     limits=limits,
                     summarize=summarize,
+                    disclosure_mode=config.disclosure_mode,
+                    recipient=recipient,
                 )
                 print(f"switched to thread {thread_id}")
             except (ValueError, SessionHistoryError) as exc:
@@ -1046,7 +1084,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                     status=payload.get("status"),
                     error=payload.get("error"),
                     changed_files=_turn_changed_files(app, before_position),
-                )
+                ),
+                disclosure_mode=config.disclosure_mode,
             )
             drain_approvals()
         elif payload.get("status") == "waiting_for_approval":
@@ -1062,7 +1101,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                         turn_id=_UUID(payload["turn_id"]),
                         status=payload.get("status"),
                         error=payload.get("error"),
-                    )
+                    ),
+                    disclosure_mode=config.disclosure_mode,
                 )
             error_text = payload.get("error") or ""
             print(f"  [turn failed: {outcome.code}]")

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from ..control.event_store import StreamId
+from ..disclosure import DisclosureMode
 from .app_base import _turn_document_from_state
 
 
@@ -91,6 +92,9 @@ class ProjectionCommands:
             ):
                 continue
             fact["turn_id"] = str(turn.turn_id)
+            turn_mode = getattr(turn, "disclosure_mode", None)
+            if not isinstance(turn_mode, DisclosureMode):
+                turn_mode = self.config.disclosure_mode
             try:
                 publish_test_fact(
                     self.assembled.store,
@@ -98,6 +102,7 @@ class ProjectionCommands:
                     thread_id=turn.thread_id,
                     run_id=turn.current_run_id,
                     fact=fact,
+                    disclosure_mode=turn_mode,
                 )
                 status["published"] += 1
             except Exception as exc:
@@ -162,7 +167,14 @@ class ProjectionCommands:
         try:
             from .turn_conclusion import TurnConclusionStore
 
-            store = TurnConclusionStore(self.assembled.store, self.assembled.runtime)
+            turn_mode = getattr(turn, "disclosure_mode", None)
+            if not isinstance(turn_mode, DisclosureMode):
+                turn_mode = self.config.disclosure_mode
+            store = TurnConclusionStore(
+                self.assembled.store,
+                self.assembled.runtime,
+                disclosure_mode=turn_mode,
+            )
             conclusion = store.build(turn.turn_id)
             store.persist(conclusion)
         except Exception:

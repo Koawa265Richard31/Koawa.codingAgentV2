@@ -11,6 +11,7 @@ original public surface (the types are shared objects, not redefined).
 
 from __future__ import annotations
 
+from ..disclosure import DisclosureMode
 from ..mode_names import WorkspaceMode
 from .config_credentials import resolve_api_key, resolve_canary_key
 from .config_loading import (
