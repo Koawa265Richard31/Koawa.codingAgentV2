@@ -219,6 +219,72 @@ class ExportTest(_WorkspaceCase):
         self.assertEqual("", patch.patch_sha256)
         self.assertEqual({"schema_version": 1, "changes": []}, patch.document)
 
+    def test_a_file_the_parent_changed_since_the_snapshot_is_reported_as_a_conflict(self) -> None:
+        self.write("a.txt", "one\n")
+        workspace = self.open()
+        (workspace.root / "a.txt").write_bytes(b"one\nchild\n")
+        (self.source / "a.txt").write_bytes(b"one\nsomeone else\n")
+
+        patch = export_child_patch(workspace)
+
+        # #49 冲突流:不再整份拒绝。冲突路径不进补丁,单独交回父级处理。
+        self.assertEqual((), patch.changed_files)
+        self.assertEqual("", patch.patch_json)
+        self.assertEqual(("a.txt",), patch.conflicts)
+
+    def test_a_file_the_parent_deleted_since_the_snapshot_is_a_conflict(self) -> None:
+        self.write("a.txt", "one\n")
+        workspace = self.open()
+        (workspace.root / "a.txt").write_bytes(b"one\nchild\n")
+        (self.source / "a.txt").unlink()
+
+        patch = export_child_patch(workspace)
+
+        self.assertEqual(("a.txt",), patch.conflicts)
+        self.assertEqual((), patch.changed_files)
+
+    def test_an_added_file_that_already_exists_in_the_candidate_is_a_conflict(self) -> None:
+        self.write("a.txt", "a\n")
+        workspace = self.open()
+        (workspace.root / "fresh.txt").write_bytes(b"fresh\n")
+        (self.source / "fresh.txt").write_bytes(b"parent added it first\n")
+
+        patch = export_child_patch(workspace)
+
+        self.assertEqual(("fresh.txt",), patch.conflicts)
+        self.assertEqual((), patch.changed_files)
+
+    def test_a_conflicting_file_is_left_out_and_the_rest_still_lands(self) -> None:
+        self.write("conflict.txt", "original\n")
+        self.write("clean.txt", "clean\n")
+        workspace = self.open()
+        (workspace.root / "conflict.txt").write_bytes(b"original\nchild\n")
+        (workspace.root / "clean.txt").write_bytes(b"clean\nchild\n")
+        # 父级只动了其中一个:另一个照常交付,并且真的能在父级候选上落盘。
+        (self.source / "conflict.txt").write_bytes(b"original\nparent\n")
+
+        patch = export_child_patch(workspace)
+
+        self.assertEqual(("clean.txt",), patch.changed_files)
+        self.assertEqual(("conflict.txt",), patch.conflicts)
+        self.assertTrue(patch.preview["ok"])
+        applied = _apply(self.source, patch.patch_json)
+        self.assertTrue(applied["ok"])
+        self.assertEqual(b"clean\nchild\n", (self.source / "clean.txt").read_bytes())
+        self.assertEqual(b"original\nparent\n", (self.source / "conflict.txt").read_bytes())
+
+    def test_conflicts_are_stable_when_the_parent_undoes_its_change(self) -> None:
+        self.write("a.txt", "a\n")
+        workspace = self.open()
+        (workspace.root / "a.txt").write_bytes(b"a\nchild\n")
+        # 父级改了又改回快照的内容:字节一致,补丁照常交付,不算冲突。
+        (self.source / "a.txt").write_bytes(b"b\n")
+        self.assertEqual(("a.txt",), export_child_patch(workspace).conflicts)
+        (self.source / "a.txt").write_bytes(b"a\n")
+        patch = export_child_patch(workspace)
+        self.assertEqual((), patch.conflicts)
+        self.assertEqual(("a.txt",), patch.changed_files)
+
     def test_add_update_and_delete_round_trip_through_the_real_applier(self) -> None:
         self.write("keep.txt", "keep\n")
         self.write("edit.txt", "one\ntwo\nthree\nfour\n")
@@ -278,26 +344,6 @@ class ExportTest(_WorkspaceCase):
         with self.assertRaises(AgentError) as raised:
             export_child_patch(workspace)
         self.assertEqual("delegation_patch_unsupported_file", raised.exception.code)
-
-    def test_a_file_the_parent_changed_since_the_snapshot_is_refused(self) -> None:
-        self.write("a.txt", "one\n")
-        workspace = self.open()
-        (workspace.root / "a.txt").write_bytes(b"one\nchild\n")
-        (self.source / "a.txt").write_bytes(b"one\nsomeone else\n")
-
-        with self.assertRaises(AgentError) as raised:
-            export_child_patch(workspace)
-        self.assertEqual("delegation_base_changed", raised.exception.code)
-
-    def test_a_file_the_parent_deleted_since_the_snapshot_is_refused(self) -> None:
-        self.write("a.txt", "one\n")
-        workspace = self.open()
-        (workspace.root / "a.txt").write_bytes(b"one\nchild\n")
-        (self.source / "a.txt").unlink()
-
-        with self.assertRaises(AgentError) as raised:
-            export_child_patch(workspace)
-        self.assertEqual("delegation_base_changed", raised.exception.code)
 
     def test_changes_outside_the_declared_scope_are_refused_as_a_whole(self) -> None:
         self.write("src/a.py", "a = 1\n")
