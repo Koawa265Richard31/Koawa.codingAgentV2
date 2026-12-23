@@ -1237,6 +1237,8 @@ def build_child_registry(
     repository_limits: RepositoryToolLimits | None = None,
     patch_limits: PatchLimits | None = None,
     test_recorder: ChildTestRecorder | None = None,
+    disclosure_mode=None,
+    recipient=None,
 ) -> RepositoryToolRegistry:
     """给副本配一份工具面:读三个 + apply_patch,全部绑定在副本目录上。
 
@@ -1263,7 +1265,11 @@ def build_child_registry(
     )
     try:
         registry = RepositoryToolRegistry(resolver)
-        register_repository_tools(registry, resolver, limits=repository_limits)
+        register_kwargs = {"limits": repository_limits}
+        if disclosure_mode is not None:
+            register_kwargs["disclosure_mode"] = disclosure_mode
+            register_kwargs["recipient"] = recipient
+        register_repository_tools(registry, resolver, **register_kwargs)
         register_patch_tool(
             registry,
             root,

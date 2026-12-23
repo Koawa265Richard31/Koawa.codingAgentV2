@@ -30,6 +30,7 @@ pre-upgrade behavior); restricted is an explicit user choice.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -45,7 +46,10 @@ __all__ = [
     "DisclosureRecipient",
     "DisclosureSource",
     "DisclosureVerdict",
+    "FILE_CONTENT_WITHHELD_NOTICE",
+    "FileDisclosureResult",
     "decide_disclosure",
+    "decide_file_disclosure",
     "intersect_disclosure_modes",
     "recipient_from_provider",
     "recorded_disclosure_mode",
@@ -455,4 +459,300 @@ def reuse_recorded_decision(
         purpose=purpose,
         recipient=recipient,
         produced_mode=recorded_disclosure_mode(record),
+    )
+
+
+# ---------------------------------------------------------------------------
+# File disclosure rule (shared by AGENTS.md injection and read_file)
+# ---------------------------------------------------------------------------
+
+FILE_CONTENT_WITHHELD_NOTICE = (
+    "[file-content-withheld] 当前披露模式下不可披露该文件正文。"
+)
+
+_SECRET_FILE_NAME = re.compile(
+    r"(?i)^(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.pypirc|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|"
+    r"credentials(?:\..*)?|"
+    r".*\.(?:pem|key|p12|pfx|jks|keystore))$"
+)
+_REAL_DATA_FILE_NAME = re.compile(
+    r"(?i)^(?:.*\.(?:sqlite3?|db|csv|tsv|parquet|xlsx?|log|dump|bak)|"
+    r".*\.local\.(?:json|ya?ml|toml|ini|conf|cfg|properties)|"
+    r".*\.secrets?\.(?:json|ya?ml|toml|ini|conf|cfg|properties))$"
+)
+_PRIVATE_PATH_SEGMENTS = frozenset({".ssh", ".aws", ".gnupg"})
+_SECRET_LINE = re.compile(
+    r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|\b[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|password|passwd|secret|token|credential)"
+    r"s?\s*=\s*\S+"
+    r"|\b[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|password|passwd|secret|token|credential)"
+    r"s?\s*:\s*\S{6,})"
+)
+_MULTILINE_SECRET = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_REAL_DATA_LINE = re.compile(
+    r"(?i)(?:\b(?:database_url|db_url|dsn|connection_string|redis_url|"
+    r"mongo(?:db)?_uri|pgpassword|mysql_pwd|aws_secret_access_key)\s*[:=]"
+    r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s\"']+)"
+)
+_REDACTED_ONLY = "[REDACTED]"
+_SECRET_ASSIGNMENT_VALUE = re.compile(
+    r"(?i)(\b[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|password|passwd|secret|token|credential)"
+    r"s?\s*(?:=|:)\s*)(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_BEARER_VALUE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}")
+_KEY_SHAPE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{16})\b"
+)
+
+
+def _redact_secret_line(line: str) -> str:
+    redacted = _BEARER_VALUE.sub(_REDACTED_ONLY, line)
+    redacted = _KEY_SHAPE.sub(_REDACTED_ONLY, redacted)
+    return _SECRET_ASSIGNMENT_VALUE.sub(
+        lambda match: match.group(1) + _REDACTED_ONLY, redacted,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FileDisclosureResult:
+    """Visible file text plus the centralized decision behind it."""
+
+    verdict: DisclosureVerdict
+    content: str
+    withheld_lines: int
+    decision: DisclosureDecision
+
+    @property
+    def allowed_body(self) -> bool:
+        return self.verdict is DisclosureVerdict.ALLOW
+
+    @property
+    def withheld(self) -> bool:
+        return self.verdict is not DisclosureVerdict.ALLOW
+
+
+def _file_path_class(path: str) -> ContentClass | None:
+    normalized = str(path).replace("\\", "/").strip("/")
+    segments = [segment for segment in normalized.split("/") if segment]
+    base = segments[-1].lower() if segments else ""
+    if any(segment.lower() in _PRIVATE_PATH_SEGMENTS for segment in segments[:-1]):
+        return ContentClass.SECRET
+    if _SECRET_FILE_NAME.match(base):
+        return ContentClass.SECRET
+    if _REAL_DATA_FILE_NAME.match(base):
+        return ContentClass.REAL_DATA
+    return None
+
+
+def _line_class(line: str) -> ContentClass:
+    stripped = line.strip()
+    if stripped == _REDACTED_ONLY:
+        return ContentClass.SECRET
+    if _SECRET_LINE.search(line):
+        return ContentClass.SECRET
+    if _REAL_DATA_LINE.search(line):
+        return ContentClass.REAL_DATA
+    return ContentClass.AUTHORIZED_SOURCE
+
+
+def _file_decision(
+    current_mode: DisclosureMode,
+    *,
+    content_class: ContentClass,
+    source: DisclosureSource,
+    authorized: bool,
+    purpose: DisclosurePurpose,
+    recipient: DisclosureRecipient | None,
+    produced_mode: DisclosureMode | None,
+) -> DisclosureDecision:
+    return decide_disclosure(
+        current_mode,
+        content=DisclosureContent(
+            content_class, source, authorized=authorized, bound_recipient=None,
+        ),
+        purpose=purpose,
+        recipient=recipient,
+        produced_mode=produced_mode,
+    )
+
+
+def decide_file_disclosure(
+    current_mode: DisclosureMode,
+    *,
+    path: str,
+    content: str,
+    purpose: DisclosurePurpose = DisclosurePurpose.CONTEXT_ASSEMBLY,
+    recipient: DisclosureRecipient | None = None,
+    source: DisclosureSource = DisclosureSource.REPOSITORY,
+    authorized: bool = True,
+    produced_mode: DisclosureMode | None = None,
+    full_content: str | None = None,
+) -> FileDisclosureResult:
+    """Apply the shared file disclosure rule to one repository file body.
+
+    A path classified as a credential/environment file is checked as a whole.
+    Other file bodies are checked line by line: credential/real-data lines are
+    withheld first, then each remaining line goes through the central
+    decision with its own content class.  A mixed file therefore keeps only
+    the independently confirmable lines; when nothing remains the fixed
+    withheld notice is returned.  Content with no withheld line is returned
+    unchanged byte-for-byte.
+    """
+
+    if not isinstance(current_mode, DisclosureMode):
+        raise TypeError("current_mode must be DisclosureMode")
+    if not isinstance(path, str):
+        raise TypeError("path must be str")
+    if not isinstance(content, str):
+        raise TypeError("content must be str")
+    if not isinstance(purpose, DisclosurePurpose):
+        raise TypeError("purpose must be DisclosurePurpose")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    if not isinstance(source, DisclosureSource):
+        raise TypeError("source must be DisclosureSource")
+    if not isinstance(authorized, bool):
+        raise TypeError("authorized must be bool")
+    if produced_mode is not None and not isinstance(produced_mode, DisclosureMode):
+        raise TypeError("produced_mode must be DisclosureMode or None")
+    if full_content is not None and not isinstance(full_content, str):
+        raise TypeError("full_content must be str or None")
+
+    path_class = _file_path_class(path)
+    total_lines = len(content.splitlines())
+    as_whole = path_class in (ContentClass.SECRET, ContentClass.REAL_DATA)
+    source_text = content if full_content is None else full_content
+    if _MULTILINE_SECRET.search(source_text):
+        as_whole = True
+        path_class = ContentClass.SECRET
+    allow_redaction = (
+        current_mode is DisclosureMode.FULL
+        and produced_mode in (None, DisclosureMode.FULL)
+    )
+    if as_whole:
+        content_class = path_class or ContentClass.SECRET
+        decision = _file_decision(
+            current_mode,
+            content_class=content_class,
+            source=source,
+            authorized=authorized,
+            purpose=purpose,
+            recipient=recipient,
+            produced_mode=produced_mode,
+        )
+        if decision.allowed_body and content_class is not ContentClass.SECRET:
+            # Even a full-mode real-data file never releases credential lines.
+            lines = content.splitlines(keepends=True)
+            kept: list[str] = []
+            withheld = 0
+            for line in lines:
+                if _line_class(line) is ContentClass.SECRET:
+                    withheld += 1
+                    kept.append(
+                        _redact_secret_line(line) if allow_redaction else ""
+                    )
+                    continue
+                kept.append(line)
+            visible = "".join(kept)
+            if visible.strip():
+                return FileDisclosureResult(
+                    DisclosureVerdict.ALLOW, visible, withheld, decision,
+                )
+        return FileDisclosureResult(
+            DisclosureVerdict.WITHHOLD if decision.verdict is DisclosureVerdict.WITHHOLD
+            else DisclosureVerdict.FIXED_FIELDS,
+            FILE_CONTENT_WITHHELD_NOTICE,
+            total_lines,
+            decision,
+        )
+
+    lines = content.splitlines(keepends=True)
+    kept_lines: list[str] = []
+    withheld_lines = 0
+    first_denied: DisclosureDecision | None = None
+    allowed_decision: DisclosureDecision | None = None
+    for line in lines:
+        if not line.strip():
+            kept_lines.append(line)
+            continue
+        content_class = _line_class(line)
+        decision = _file_decision(
+            current_mode,
+            content_class=content_class,
+            source=source,
+            authorized=authorized,
+            purpose=purpose,
+            recipient=recipient,
+            produced_mode=produced_mode,
+        )
+        if decision.allowed_body:
+            kept_lines.append(line)
+            allowed_decision = allowed_decision or decision
+        elif (
+            content_class is ContentClass.SECRET
+            and allow_redaction
+        ):
+            # Full mode may keep authorized file text but credential values
+            # stay local: only the redacted line rides.
+            withheld_lines += 1
+            kept_lines.append(_redact_secret_line(line))
+        else:
+            withheld_lines += 1
+            first_denied = first_denied or decision
+    if withheld_lines == 0:
+        return FileDisclosureResult(
+            DisclosureVerdict.ALLOW,
+            content,
+            0,
+            allowed_decision
+            or _file_decision(
+                current_mode,
+                content_class=ContentClass.AUTHORIZED_SOURCE,
+                source=source,
+                authorized=authorized,
+                purpose=purpose,
+                recipient=recipient,
+                produced_mode=produced_mode,
+            ),
+        )
+    visible = "".join(kept_lines)
+    if not visible.strip():
+        decision = first_denied or _file_decision(
+            current_mode,
+            content_class=ContentClass.SECRET,
+            source=source,
+            authorized=authorized,
+            purpose=purpose,
+            recipient=recipient,
+            produced_mode=produced_mode,
+        )
+        verdict = (
+            DisclosureVerdict.WITHHOLD
+            if decision.verdict is DisclosureVerdict.WITHHOLD
+            else DisclosureVerdict.FIXED_FIELDS
+        )
+        return FileDisclosureResult(
+            verdict, FILE_CONTENT_WITHHELD_NOTICE, withheld_lines, decision,
+        )
+    decision = allowed_decision or _file_decision(
+        current_mode,
+        content_class=ContentClass.AUTHORIZED_SOURCE,
+        source=source,
+        authorized=authorized,
+        purpose=purpose,
+        recipient=recipient,
+        produced_mode=produced_mode,
+    )
+    return FileDisclosureResult(
+        DisclosureVerdict.ALLOW, visible, withheld_lines, decision,
     )

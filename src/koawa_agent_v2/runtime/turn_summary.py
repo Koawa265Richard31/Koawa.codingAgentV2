@@ -13,6 +13,15 @@ from uuid import uuid4
 
 from typing import Any
 
+from ..disclosure import (
+    ContentClass,
+    DisclosureContent,
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    decide_disclosure,
+)
 from ..model.protocol import (
     AssistantTextItem,
     InstructionMessage,
@@ -45,12 +54,29 @@ def summarize_with_model(
     provider: str,
     model: str,
     text: str,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
+    content_class: ContentClass = ContentClass.DERIVED_CONTENT,
+    source: DisclosureSource = DisclosureSource.UNKNOWN,
+    produced_mode: DisclosureMode | None = None,
 ) -> tuple[str | None, bool]:
     """用指定模型生成一次收尾摘要（request-scoped，仅一次请求）。
 
     返回 (文本, ok)；任何失败返回 (None, False)，由调用方回落确定性摘要。
-    本函数不修改任何会话状态——作用域保证见 D22 §2.6。
+    本函数不修改任何会话状态——作用域保证见 D22 §2.6。摘要输入同样经披露
+    裁决复核；当前模式不允许时返回 (None, False)，由调用方回落固定摘要。
     """
+    decision = decide_disclosure(
+        disclosure_mode,
+        content=DisclosureContent(
+            content_class, source, authorized=True,
+        ),
+        purpose=DisclosurePurpose.SUMMARY_REUSE,
+        recipient=recipient,
+        produced_mode=produced_mode,
+    )
+    if not decision.allowed_body:
+        return None, False
     request = ModelRequest(
         model_turn_id=uuid4(),
         provider=provider,

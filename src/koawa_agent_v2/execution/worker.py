@@ -17,12 +17,29 @@ from .loop import (
     ModelEventSink,
 )
 from ..control.event_store import StreamId, WrongExpectedVersion
+from ..disclosure import (
+    ContentClass,
+    DisclosureContent,
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    decide_disclosure,
+)
 from ..model.protocol import (
+    AssistantMessage,
+    AssistantTextItem,
     InstructionMessage,
+    ModelCallRef,
     ModelContextItem,
     ModelError,
     ModelStreamFailure,
+    PublicReasoningSummaryItem,
+    ReasoningSummaryEcho,
     StreamFailureKind,
+    ToolCallEcho,
+    ToolCallItem,
+    ToolResultMessage,
     UserMessage,
 )
 from ..control.models import TurnState, TurnStatus
@@ -54,6 +71,142 @@ class ContextUnavailable(Exception):
     def __init__(self) -> None:
         self.code = "durable_context_unavailable"
         super().__init__(self.code)
+
+
+_HISTORY_WITHHELD = (
+    "[session-history-withheld] 该历史回合在当前披露模式下不可复用。"
+)
+_ASSISTANT_WITHHELD = (
+    "[assistant-output-withheld] 该历史回复在当前披露模式下不可复用。"
+)
+_REASONING_WITHHELD = (
+    "[reasoning-summary-withheld] 该历史推理摘要在当前披露模式下不可复用。"
+)
+_TOOL_RESULT_WITHHELD = (
+    "[tool-result-withheld] 该工具结果在当前披露模式下不可复用。"
+)
+
+
+def recheck_recovered_context(
+    context: Sequence[ModelContextItem],
+    *,
+    current_mode: DisclosureMode,
+    produced_mode: DisclosureMode | None,
+    recipient: DisclosureRecipient | None = None,
+    turn_id: UUID | None = None,
+) -> tuple[ModelContextItem, ...]:
+    """Recheck checkpoint-recovered context against the current disclosure mode.
+
+    Runtime-owned instructions and this Turn's direct user input are assembled
+    directly.  Every other recovered item is derived history/tool content and
+    is checked with the recorded producing mode intersected with the current
+    mode; when the body is not allowed the item keeps its identity (call refs,
+    ids, error flag) and carries a fixed withheld marker instead of the body.
+    """
+
+    if not isinstance(current_mode, DisclosureMode):
+        raise TypeError("current_mode must be DisclosureMode")
+    if produced_mode is not None and not isinstance(produced_mode, DisclosureMode):
+        raise TypeError("produced_mode must be DisclosureMode or None")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+
+    decision = decide_disclosure(
+        current_mode,
+        content=DisclosureContent(
+            ContentClass.DERIVED_CONTENT,
+            DisclosureSource.HISTORY,
+            authorized=True,
+        ),
+        purpose=DisclosurePurpose.HISTORY_REUSE,
+        recipient=recipient,
+        produced_mode=produced_mode,
+    )
+    if decision.allowed_body:
+        return tuple(context)
+
+    direct_ids: set[str] = set()
+    if turn_id is not None:
+        direct_ids.add(f"turn:{turn_id}:original")
+    # Runtime-authored fixed state assembled directly (never reduced to a
+    # generic history marker by a mode switch).
+    runtime_fixed_ids = frozenset({
+        "session:plan",
+        "session:journal-reminder",
+    })
+    checked: list[ModelContextItem] = []
+    for item in context:
+        if isinstance(item, InstructionMessage):
+            checked.append(item)
+        elif isinstance(item, UserMessage):
+            if item.input_id in runtime_fixed_ids:
+                checked.append(item)
+            elif item.input_id in direct_ids or (
+                turn_id is not None
+                and item.input_id.startswith(f"turn:{turn_id}:resume:")
+            ):
+                checked.append(item)
+            else:
+                checked.append(
+                    UserMessage(
+                        item.input_id,
+                        _HISTORY_WITHHELD,
+                        item.source_interrupt_id,
+                    )
+                )
+        elif isinstance(item, AssistantMessage):
+            checked.append(
+                AssistantMessage(
+                    item.source_provider,
+                    item.model_turn_id,
+                    AssistantTextItem(
+                        item.item.canonical_index,
+                        item.item.item_id,
+                        _ASSISTANT_WITHHELD,
+                    ),
+                )
+            )
+        elif isinstance(item, ReasoningSummaryEcho):
+            checked.append(
+                ReasoningSummaryEcho(
+                    item.source_provider,
+                    item.model_turn_id,
+                    PublicReasoningSummaryItem(
+                        item.item.canonical_index,
+                        item.item.item_id,
+                        _REASONING_WITHHELD,
+                    ),
+                )
+            )
+        elif isinstance(item, ToolCallEcho):
+            call = item.item
+            checked.append(
+                ToolCallEcho(
+                    item.source_provider,
+                    ModelCallRef(item.call_ref.model_turn_id, item.call_ref.call_id),
+                    ToolCallItem(
+                        call.canonical_index,
+                        call.item_id,
+                        call.call_id,
+                        call.name,
+                        "{}",
+                    ),
+                )
+            )
+        elif isinstance(item, ToolResultMessage):
+            checked.append(
+                ToolResultMessage(
+                    ModelCallRef(
+                        item.call_ref.model_turn_id,
+                        item.call_ref.call_id,
+                    ),
+                    _TOOL_RESULT_WITHHELD,
+                    item.is_error,
+                )
+            )
+        else:  # pragma: no cover - protocol type alias is exhaustive.
+            raise TypeError("unsupported context item")
+    return tuple(checked)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -88,11 +241,19 @@ class TurnWorker:
         owner_id: str | None = None,
         lease_seconds: int = 30,
         tool_definitions: Sequence[object] = (),  # noqa: F821
+        # Production assembly passes RuntimeConfig.disclosure_mode; the
+        # legacy default keeps direct callers/tests on full behaviour.
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         if not isinstance(runtime, ThreadRuntime):
             raise TypeError("runtime must be ThreadRuntime")
         if not isinstance(loop, AgentLoop):
             raise TypeError("loop must be AgentLoop")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("provider must be non-empty")
         if not isinstance(model, str) or not model.strip():
@@ -129,6 +290,8 @@ class TurnWorker:
         self._checkpoint_store = checkpoint_store
         self._owner_id = owner_id or f"turn-worker-{uuid4()}"
         self._lease_seconds = lease_seconds
+        self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
         copied_tools = tuple(tool_definitions)
         self._tool_definitions = copied_tools
 
@@ -255,6 +418,21 @@ class TurnWorker:
             resume_phase = RunPhase.READY_FOR_MODEL
             resume_calls = ()
 
+        # The durable projection stays the truth (the reducer verifies an
+        # unchanged subsequent seed); the model-facing request context is
+        # rechecked against the current disclosure mode and recipient.
+        request_context = recheck_recovered_context(
+            context,
+            current_mode=self._disclosure_mode,
+            produced_mode=(
+                getattr(queued, "disclosure_mode", None)
+                if resume is not None
+                else self._disclosure_mode
+            ),
+            recipient=self._recipient,
+            turn_id=queued.turn_id,
+        )
+
         # I4: the request semantics pinned by the latest seed win over any
         # later RuntimeConfig change (contract §6.4).
         pinned = resolve_seed_semantics(execution_facts) if execution_facts else {}
@@ -371,6 +549,7 @@ class TurnWorker:
             # Audit F12: release this run's compaction sink on every planned
             # exit path; the raise paths below clear it explicitly.
             if recorder is not None: self._loop.clear_compaction_sink()
+            self._loop.clear_context_recheck()
             # The recoverable/lease projection is cleaned by the terminal typed
             # event projector; there is no raw-SQL cleanup in recovery.
 
@@ -396,6 +575,23 @@ class TurnWorker:
         # are configured AND a sink is bound).
         if recorder is not None:
             self._loop.bind_compaction_sink(recorder)
+        if tuple(request_context) != tuple(context):
+            produced_mode = (
+                getattr(queued, "disclosure_mode", None)
+                if resume is not None
+                else self._disclosure_mode
+            )
+
+            def _recheck_after_sync(items):
+                return recheck_recovered_context(
+                    items,
+                    current_mode=self._disclosure_mode,
+                    produced_mode=produced_mode,
+                    recipient=self._recipient,
+                    turn_id=queued.turn_id,
+                )
+
+            self._loop.bind_context_recheck(_recheck_after_sync)
         try:
             if resume is not None and resume.phase.value == "ready_to_finalize" and resume.final_text:
                 loop_result = AgentLoopResult(resume.final_text, context, (), resume.model_round, resume.tool_count)
@@ -404,7 +600,7 @@ class TurnWorker:
                     run_id=running.current_run_id,
                     turn_id=running.turn_id,
                     turn_version=running.version,
-                    input_items=context,
+                    input_items=request_context,
                     provider=resolved_provider,
                     model=resolved_model,
                     max_output_tokens=resolved_max_output_tokens,
@@ -430,6 +626,7 @@ class TurnWorker:
                 keeper.stop()
             if recorder is not None:
                 self._loop.clear_compaction_sink()
+            self._loop.clear_context_recheck()
             raise
         except AgentLoopCancelled:
             cancelled = self._runtime.cancel_turn(
@@ -482,6 +679,7 @@ class TurnWorker:
         except BaseException:
             if keeper is not None: keeper.stop()
             if recorder is not None: self._loop.clear_compaction_sink()
+            self._loop.clear_context_recheck()
             try:
                 current = self._runtime.get_turn(running.turn_id)
                 # Terminal events already clean the projection through the
@@ -508,6 +706,7 @@ class TurnWorker:
         except BaseException:
             if keeper is not None: keeper.stop()
             if recorder is not None: self._loop.clear_compaction_sink()
+            self._loop.clear_context_recheck()
             raise
         finish_durable()
         return TurnWorkerResult(completed, loop_result)

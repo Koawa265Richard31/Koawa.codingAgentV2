@@ -4,7 +4,39 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..disclosure import (
+    ContentClass,
+    DisclosureContent,
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    decide_disclosure,
+)
 from ..errors import AgentError
+
+_SUMMARY_WITHHELD_NOTICE = (
+    "[model-summary-withheld] 该历史摘要在当前披露模式下不可复用。"
+)
+
+
+def _summary_text(
+    summary: str,
+    *,
+    disclosure_mode: DisclosureMode,
+    recipient: DisclosureRecipient | None,
+) -> str:
+    decision = decide_disclosure(
+        disclosure_mode,
+        content=DisclosureContent(
+            ContentClass.DERIVED_CONTENT,
+            DisclosureSource.SUMMARY,
+            authorized=True,
+        ),
+        purpose=DisclosurePurpose.SUMMARY_REUSE,
+        recipient=recipient,
+    )
+    return summary if decision.allowed_body else _SUMMARY_WITHHELD_NOTICE
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,9 +82,17 @@ class Compactor:
         *,
         system_instructions: str,
         developer_instructions: str,
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self.system_instructions = system_instructions
         self.developer_instructions = developer_instructions
+        self.disclosure_mode = disclosure_mode
+        self.recipient = recipient
 
     def compact(
         self,
@@ -67,6 +107,11 @@ class Compactor:
         summary = summary.strip()
         if not summary:
             raise AgentError("empty_compaction_summary")
+        summary = _summary_text(
+            summary,
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
+        )
         return "\n".join(
             (
                 "[system]",
@@ -89,9 +134,19 @@ def rebuild_after_restart(
     summary: str,
     projection: AuthoritativeProjection,
     tail_events: tuple[str, ...],
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> str:
     """Deterministic restart reconstruction: projection never derives from text."""
-
+    if not isinstance(disclosure_mode, DisclosureMode):
+        raise TypeError("disclosure_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    summary = _summary_text(
+        summary,
+        disclosure_mode=disclosure_mode,
+        recipient=recipient,
+    )
     return "\n".join(
         (
             "[restart-rebuild]",

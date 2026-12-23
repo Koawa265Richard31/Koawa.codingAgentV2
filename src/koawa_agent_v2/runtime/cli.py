@@ -785,6 +785,9 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             provider=config.provider.provider,
             model=config.provider.model,
             text=text,
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient,
+            produced_mode=config.disclosure_mode,
         )
     marker = Path(str(config.db) + ".session.json")
     thread_id: _UUID | None = None
@@ -1273,6 +1276,12 @@ def _print_turn_failure_summary(app, after_position: int, calls, config) -> None
         text = build_turn_summary(ok_tools, changed_files)
         summary_model = getattr(config, "fallback_summary_model", None)
         if summary_model:
+            from ..disclosure import (
+                ContentClass,
+                DisclosureRecipient,
+                DisclosureSource,
+            )
+
             trace_text = (
                 "已执行工具：" + ", ".join(sorted(set(ok_tools)))
                 + ("；改动文件：" + ", ".join(changed_files) if changed_files else "")
@@ -1283,6 +1292,15 @@ def _print_turn_failure_summary(app, after_position: int, calls, config) -> None
                     provider=config.provider.provider,
                     model=summary_model,
                     text=trace_text,
+                    disclosure_mode=config.disclosure_mode,
+                    recipient=DisclosureRecipient(
+                        provider=config.provider.provider,
+                        model=summary_model,
+                        endpoint=config.provider.base_url,
+                    ),
+                    content_class=ContentClass.FIXED_FIELDS,
+                    source=DisclosureSource.RUNTIME,
+                    produced_mode=config.disclosure_mode,
                 )
             except Exception:
                 fallback_text, ok = None, False

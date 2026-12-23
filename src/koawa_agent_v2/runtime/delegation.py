@@ -78,6 +78,7 @@ from ..disclosure import (
     DEFAULT_DISCLOSURE_MODE,
     DisclosureMode,
     DisclosureRecipient,
+    recipient_from_provider,
 )
 from ..editing.protocol import PatchLimits
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
@@ -284,6 +285,8 @@ def _child_worker(assembled, *, initial_context, factory, system_prompt):
         checkpoint_store=assembled.checkpoint_store,
         owner_id=assembled.config.owner_id,
         lease_seconds=assembled.config.lease_seconds,
+        disclosure_mode=assembled.config.disclosure_mode,
+        recipient=recipient_from_provider(assembled.config.provider),
     )
 
 
@@ -438,6 +441,8 @@ class CodingChildRunner:
                     assembled.config.policy.protected_paths
                 ),
                 test_recorder=recorder,
+                disclosure_mode=assembled.config.disclosure_mode,
+                recipient=recipient_from_provider(assembled.config.provider),
             )
             factory = assembled.loop_factory
             if factory is None:
