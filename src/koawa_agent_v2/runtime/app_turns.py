@@ -57,15 +57,14 @@ class TurnCommands:
             if facade is not None and facade.uses_task_worker:
                 # Mode-specific workspace facts are captured once before the
                 # first model round, including any settled delivery approval.
-                worker = execution.build_worker(
+                build_worker = lambda: execution.build_worker(
                     (*self._standing_context(), *facade.context()),
                     task_mode=True,
                     claim_gate=True,
                 )
-                result = worker.execute(
-                    queued.turn_id,
-                    queued.version,
-                    event_sink=event_sink,
+                result = self._run_worker(
+                    execution, build_worker, queued.turn_id, queued.version,
+                    event_sink,
                 )
                 return self._finalize_result(result)
             result = self._execute(
@@ -115,15 +114,14 @@ class TurnCommands:
                 *base_context,
                 *(() if facade is None else facade.context()),
             )
-            worker = execution.build_worker(
+            build_worker = lambda: execution.build_worker(
                 initial_context,
                 task_mode=False,
                 claim_gate=True,
             )
-            result = worker.execute(
-                queued.turn_id,
-                queued.version,
-                event_sink=event_sink,
+            result = self._run_worker(
+                execution, build_worker, queued.turn_id, queued.version,
+                event_sink,
             )
             return self._truth_outcome(result)
         except _ActivationPendingError as exc:
@@ -167,6 +165,9 @@ class TurnCommands:
             # parent.  Planes without delegation (read_only) return empty.
             execution = self._ensure_execution_plane()
             execution.recover_child_turns(current.thread_id)
+            # Recovery may have resumed a PAUSED waiting-for-child parent
+            # Turn; re-read it so the execute fence uses the current version.
+            current = self.assembled.runtime.get_turn(resolved)
             if current.status is TurnStatus.RUNNING:
                 claimed = self._claim_stale(resolved)
                 result = self._execute(
@@ -260,6 +261,44 @@ class TurnCommands:
         self._publish_result_projections(result.turn)
         return self._truth_outcome(result)
 
+    def _run_worker(
+        self,
+        execution,
+        build_worker,
+        turn_id: UUID,
+        version: int,
+        event_sink: EventSink | None,
+    ) -> TurnWorkerResult:
+        """Run a worker, driving waiting-child parents until they settle.
+
+        A parent Turn that dispatches asynchronously returns PAUSED with its
+        wait set already durable and its slot released.  Driving the queued
+        children re-queues the same Turn; a fresh worker then resumes it from
+        its durable execution facts.  Non-delegation pauses (operator/approval)
+        are returned unchanged.
+        """
+
+        current_id = turn_id
+        current_version = version
+        while True:
+            result = build_worker().execute(
+                current_id, current_version, event_sink=event_sink,
+            )
+            turn = result.turn
+            if turn.status is not TurnStatus.PAUSED:
+                return result
+            advance = getattr(execution, "advance_waiting_parent", None)
+            if not callable(advance):
+                return result
+            status = advance(turn.turn_id)
+            if status is not TurnStatus.QUEUED:
+                return result
+            queued = execution.runtime.get_turn(turn.turn_id)
+            if queued.status is not TurnStatus.QUEUED:
+                return result
+            current_id = queued.turn_id
+            current_version = queued.version
+
     def _execute(
         self,
         turn_id: UUID,
@@ -268,20 +307,21 @@ class TurnCommands:
     ) -> TurnWorkerResult:
         execution = self._ensure_execution_plane()
         standing = self._standing_context()
-        worker = (
-            # Audit F16: chat/resume turns must keep the D22 anti-hallucination
-            # claim gate the first chat turn already has (chat passes
-            # claim_gate=True); the resume path used the default False.
-            execution.build_worker(standing, task_mode=False, claim_gate=True)
-            if turn_id in self._chat_turn_ids
+        # Audit F16: chat/resume turns must keep the D22 anti-hallucination
+        # claim gate the first chat turn already has (chat passes
+        # claim_gate=True); the resume path used the default False.
+        if turn_id in self._chat_turn_ids:
+            build_worker = lambda: execution.build_worker(
+                standing, task_mode=False, claim_gate=True,
+            )
+        else:
             # A task turn gets the same factory and gates as the assembled
             # ``execution.worker`` plus the standing runtime facts.
-            else execution.build_worker(standing, task_mode=True)
-        )
-        result = worker.execute(
-            turn_id,
-            version,
-            event_sink=event_sink,
+            build_worker = lambda: execution.build_worker(
+                standing, task_mode=True,
+            )
+        result = self._run_worker(
+            execution, build_worker, turn_id, version, event_sink,
         )
         self._record_turn_conclusion(result.turn)
         self._publish_result_projections(result.turn)

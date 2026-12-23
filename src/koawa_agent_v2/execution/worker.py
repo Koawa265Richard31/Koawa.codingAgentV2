@@ -10,6 +10,7 @@ from .loop import (
     AgentLoop,
     AgentLoopCancelled,
     AgentLoopApprovalWaiting,
+    AgentLoopDelegationWaiting,
     AgentLoopError,
     AgentLoopRecoveryBlocked,
     AgentLoopResult,
@@ -269,6 +270,7 @@ class TurnWorker:
         # legacy default keeps direct callers/tests on full behaviour.
         disclosure_mode: DisclosureMode = DisclosureMode.FULL,
         recipient: DisclosureRecipient | None = None,
+        slot_gate=None,
     ) -> None:
         if not isinstance(runtime, ThreadRuntime):
             raise TypeError("runtime must be ThreadRuntime")
@@ -304,6 +306,12 @@ class TurnWorker:
             and not loop.durable_tool_execution
         ):
             raise ValueError("durable tool ledger required")
+        if slot_gate is not None and (
+            not callable(getattr(slot_gate, "acquire_turn_slot", None))
+            or not callable(getattr(slot_gate, "release_turn_slot", None))
+        ):
+            raise TypeError("slot_gate must implement acquire/release_turn_slot")
+        self._slot_gate = slot_gate
         self._runtime = runtime
         self._loop = loop
         self._provider = provider
@@ -330,8 +338,54 @@ class TurnWorker:
         """从 QUEUED 启动新 Run，并用同一 fence 提交最终状态。"""
         resolved_turn_id = _as_uuid(turn_id, "turn_id")
         expected_version = _expected_version(expected_version)
-        resolved_execution_id = uuid4()
+        queued = self._runtime.get_turn(resolved_turn_id)
+        if queued.version != expected_version:
+            raise WrongExpectedVersion(
+                StreamId("turn", resolved_turn_id),
+                expected_version,
+                queued.version,
+            )
         token = cancellation or CancellationToken()
+        if token.cancelled:
+            return self._execute_leased(
+                resolved_turn_id,
+                expected_version,
+                cancellation=token,
+                event_sink=event_sink,
+            )
+        if self._slot_gate is None:
+            return self._execute_leased(
+                resolved_turn_id,
+                expected_version,
+                cancellation=token,
+                event_sink=event_sink,
+            )
+        # Parent/session Turns draw from the same Runtime slot pool as child
+        # Turns.  A refused admission leaves the Turn QUEUED with no writes.
+        if not self._slot_gate.acquire_turn_slot(resolved_turn_id):
+            return TurnWorkerResult(queued, None)
+        try:
+            return self._execute_leased(
+                resolved_turn_id,
+                expected_version,
+                cancellation=token,
+                event_sink=event_sink,
+            )
+        finally:
+            # Waiting (persisted PAUSED) and terminal states both committed
+            # before this release; a crash in between fails closed.
+            self._slot_gate.release_turn_slot(resolved_turn_id)
+
+    def _execute_leased(
+        self,
+        resolved_turn_id: UUID,
+        expected_version: int,
+        *,
+        cancellation: CancellationToken,
+        event_sink: ModelEventSink | None,
+    ) -> TurnWorkerResult:
+        resolved_execution_id = uuid4()
+        token = cancellation
         queued = self._runtime.get_turn(resolved_turn_id)
         if queued.version != expected_version:
             raise WrongExpectedVersion(
@@ -637,6 +691,26 @@ class TurnWorker:
                     initial_output_chars=0 if resume is None else resume.output_chars,
                     resume_tool_calls=resume_calls,
                 )
+        except AgentLoopDelegationWaiting:
+            if keeper is not None:
+                keeper.stop()
+            current = self._runtime.get_turn(running.turn_id)
+            paused = self._runtime.pause_turn(
+                current.turn_id,
+                current.version,
+                "waiting_for_child",
+                run_id=running.current_run_id,
+                command_id=_command_id(
+                    resolved_execution_id, "pause-delegation"
+                ),
+            )
+            if paused.status is not TurnStatus.PAUSED:
+                raise RuntimeError("delegation wait did not persist the Turn state")
+            # The wait set was persisted by the dispatch handler before this
+            # exception; PAUSED is now durable too, and only now does the
+            # outer finally release the Turn slot.
+            finish_durable()
+            return TurnWorkerResult(paused, None)
         except AgentLoopApprovalWaiting:
             if keeper is not None:
                 keeper.stop()

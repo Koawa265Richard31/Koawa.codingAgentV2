@@ -15,10 +15,11 @@ available.  ``run_attempt`` keeps its exact D11 behaviour; ``run_turn`` /
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..telemetry.faults import FaultPoint, adapt_fault_callback
@@ -89,6 +90,7 @@ CHILD_OUTCOME_UNKNOWN_REASON = "child_outcome_unknown"
 #: the convention; identity is still confirmed through the bound message.
 CHILD_THREAD_WORKSPACE_PREFIX = "agent:"
 _MESSAGE_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,127}")
+_logger = logging.getLogger(__name__)
 
 
 def child_thread_id(message_id: UUID) -> UUID:
@@ -626,6 +628,7 @@ class AgentScheduler:
         verifier=None,
         disclosure_mode: DisclosureMode = DEFAULT_DISCLOSURE_MODE,
         recipient: DisclosureRecipient | None = None,
+        on_child_settled: Callable[[UUID], object] | None = None,
     ) -> None:
         if not isinstance(lease_seconds, int) or lease_seconds < 1:
             raise ValueError("lease_seconds must be a positive integer")
@@ -635,6 +638,8 @@ class AgentScheduler:
             raise TypeError("disclosure_mode must be DisclosureMode")
         if recipient is not None and not isinstance(recipient, DisclosureRecipient):
             raise TypeError("recipient must be DisclosureRecipient or None")
+        if on_child_settled is not None and not callable(on_child_settled):
+            raise TypeError("on_child_settled must be callable or None")
         self._control = control
         self._provider = provider
         self._tool_allowlist = tool_allowlist
@@ -667,6 +672,11 @@ class AgentScheduler:
         # idempotent release.  Keeper threads are retained across suspend so a
         # waiting Turn keeps its existing agent run alive without a new attempt.
         self._slot_ledger = SlotLedger(slots)
+        # #51 parent notification hook: invoked after a child Turn reaches a
+        # terminal result (and its slot has been released), never before the
+        # durable settlement.  Failures are best-effort: the wait set is
+        # durable, so the eventual recovery pass can still resume the parent.
+        self._on_child_settled = on_child_settled
         self._keepers: dict[UUID, AgentLeaseKeeper] = {}
         self._keeper_identity: dict[UUID, tuple[UUID, int]] = {}
 
@@ -769,7 +779,7 @@ class AgentScheduler:
     # ------------------------------------------------------------------
 
     def run_turn(self, agent_id: UUID) -> TurnRunResult:
-        """Process exactly one mailbox message under the child Turn contract.
+        """Process exactly one mailbox message, then notify a waiting parent.
 
         Ordering is deliberate and mirrors the D11 mailbox invariants:
 
@@ -778,8 +788,22 @@ class AgentScheduler:
         3. UNRESOLVED -> persist the wait, never re-execute blindly.
         4. QUEUED -> new TASK/CANCEL; only a new TASK takes a slot and only
            after the slot is granted are run/Turn/delivery side effects made.
+
+        A terminal child result notifies the durable parent watchers only after
+        the Turn's slot has been released, so a waiting parent can re-acquire
+        the same slot immediately.
         """
 
+        result = self._run_turn(agent_id)
+        if result.state in (
+            TURN_RUN_COMPLETED,
+            TURN_RUN_FAILED,
+            TURN_RUN_CANCELLED,
+        ):
+            self._notify_settled(agent_id)
+        return result
+
+    def _run_turn(self, agent_id: UUID) -> TurnRunResult:
         self._require_runtime()
         record = self._control.graph.load(agent_id)
         if record is None:
@@ -959,6 +983,15 @@ class AgentScheduler:
             self._release_slot(turn.turn_id)
             raise AgentError("child_turn_resume_not_queued")
         return state
+
+    def _notify_settled(self, agent_id: UUID) -> None:
+        notifier = self._on_child_settled
+        if notifier is None:
+            return
+        try:
+            notifier(agent_id)
+        except Exception as exc:  # noqa: BLE001 - settlement is already durable
+            _logger.warning("child-settled notification failed: %r", exc)
 
     def close(self) -> None:
         """Stop retained lease keepers and drop process-local slot leases."""
@@ -1610,6 +1643,14 @@ class AgentScheduler:
         self._keeper_identity.pop(agent_id, None)
         if keeper is not None:
             self._stop_keeper_safely(keeper)
+
+    def acquire_turn_slot(self, turn_id: UUID | str) -> bool:
+        """Shared slot entry point for a session/parent TurnWorker (#51)."""
+
+        return self._slot_ledger.acquire(turn_id)
+
+    def release_turn_slot(self, turn_id: UUID | str) -> None:
+        self._slot_ledger.release(turn_id)
 
     def _acquire_slot(self, turn_id: UUID) -> bool:
         return self._slot_ledger.acquire(turn_id)

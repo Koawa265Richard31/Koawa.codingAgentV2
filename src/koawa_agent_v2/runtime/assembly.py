@@ -248,6 +248,7 @@ class AssembledRuntime:
             lease_seconds=self.config.lease_seconds,
             disclosure_mode=self.config.disclosure_mode,
             recipient=recipient_from_provider(self.config.provider),
+            slot_gate=getattr(self.delegation, "slot_gate", None),
         )
 
     def recover_child_turns(self, thread_id) -> tuple:
@@ -257,6 +258,17 @@ class AssembledRuntime:
         if delegation is None:
             return ()
         return delegation.recover_thread(thread_id)
+
+    def advance_waiting_parent(self, turn_id):
+        """Drive queued children of a waiting parent Turn (#51)."""
+
+        delegation = self.delegation
+        if delegation is None:
+            return None
+        advance = getattr(delegation, "advance_waiting_parent", None)
+        if not callable(advance):
+            return None
+        return advance(turn_id)
 
     def delegation_descriptor(self) -> dict[str, object] | None:
         """Return the mode-owned delegation descriptor, when the mode has one.
