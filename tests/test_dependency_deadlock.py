@@ -16,33 +16,33 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.runtime.config import RuntimeConfigError, load_runtime_config
-from koawa_agent_v2.verification.dependency_preparation import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.runtime.config import RuntimeConfigError, load_runtime_config
+from seccode.verification.dependency_preparation import (
     PREP_READY,
     PREP_REQUIRES_AUTHORIZATION,
     DependencyScope,
     plan_preparation,
 )
-from koawa_agent_v2.verification.environment_signals import (
+from seccode.verification.environment_signals import (
     INDEX_UNREACHABLE,
     MISSING_DEPENDENCY,
     MISSING_EXECUTABLE,
     classify_environment_failure,
     parse_test_count,
 )
-from koawa_agent_v2.verification.finalization import TestEvidence
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.verification.finalization import TestEvidence
+from seccode.verification.release_contracts import (
     ProfileReleaseContract,
     ReleaseMode,
 )
-from koawa_agent_v2.verification.runner import (
+from seccode.verification.runner import (
     CommandOutcome,
     CommandResult,
     CommandRunnerError,
 )
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 def _result(
@@ -185,7 +185,7 @@ class EnvironmentSignalTest(unittest.TestCase):
 
 
 class _RepoCase(unittest.TestCase):
-    prefix = "koawa-dep-"
+    prefix = "seccode-dep-"
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix=self.prefix)
@@ -430,7 +430,7 @@ class EnvironmentReceiptTest(_RepoCase):
 
 
 class PreparationToolTest(_RepoCase):
-    prefix = "koawa-prep-"
+    prefix = "seccode-prep-"
 
     def _registry(self, *, allow_install: bool):
         contract = ProfileReleaseContract(
@@ -571,7 +571,7 @@ class DependencyScopeDecisionTest(unittest.TestCase):
 
 class ProtectedTestSurfaceConfigTest(unittest.TestCase):
     def _write(self, document: dict) -> Path:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-cfg-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-cfg-")
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
         (directory / "repo").mkdir()

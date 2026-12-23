@@ -7,8 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, ToolExecutionContext
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, ToolExecutionContext
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -25,7 +25,7 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.editing.tools import build_coding_tool_registry
+from seccode.editing.tools import build_coding_tool_registry
 
 
 def _call(name: str, arguments: dict[str, object], *, call_id: str = "call-1") -> ToolCallItem:
@@ -182,7 +182,7 @@ class _PatchModel:
 
 class PatchToolsTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = TemporaryDirectory(prefix="koawa-d4-tools-")
+        self.temporary = TemporaryDirectory(prefix="seccode-d4-tools-")
         self.root = Path(self.temporary.name)
         (self.root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
 

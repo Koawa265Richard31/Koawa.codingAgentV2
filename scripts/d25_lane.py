@@ -24,8 +24,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from koawa_agent_v2.mcp.docker_endpoint import launch_container_endpoint  # noqa: E402
-from koawa_agent_v2.sandbox.docker_primitives import ContainerSpec  # noqa: E402
+from seccode.mcp.docker_endpoint import launch_container_endpoint  # noqa: E402
+from seccode.sandbox.docker_primitives import ContainerSpec  # noqa: E402
 
 IMAGE_ID = "sha256:adcd84ab9f9dc91e5c3eebe9fa32329545f73ab0b891ecd6def4232740cc4300"
 NODE = "/usr/local/bin/node"
@@ -183,7 +183,7 @@ def main() -> int:
         memory_bytes=256 * 1024 * 1024,
         pids_limit=128,
         tmpfs_bytes=32 * 1024 * 1024,
-        container_name="koawa-d25-lane",
+        container_name="seccode-d25-lane",
         labels=(("koawa.managed", "d25-lane"),),
     )
     try:
@@ -223,7 +223,7 @@ def main() -> int:
     try:
         handshake = rpc({"method": "initialize", "params": {
             "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "koawa-d25-lane", "version": "0"},
+            "clientInfo": {"name": "seccode-d25-lane", "version": "0"},
         }}, 1)
         step("stdio_initialize", handshake.get("result", {}).get("serverInfo", {}).get("name") is not None)
         assert endpoint.stdin is not None

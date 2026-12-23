@@ -467,9 +467,9 @@ class I9ReleaseManifestE2ETest(unittest.TestCase):
             report_path = Path(raw) / "provider-direct.json"
             environment = os.environ.copy()
             for key in (
-                "KOAWA_I9_PROVIDER_BASE_URL", "KOAWA_I9_PROVIDER_MODEL",
-                "KOAWA_I9_PROVIDER_API_KEY_ENV", "KOAWA_I9_PROVIDER_NAME",
-                "KOAWA_I9_PROVIDER_EVIDENCE_FILE",
+                "SECCODE_I9_PROVIDER_BASE_URL", "SECCODE_I9_PROVIDER_MODEL",
+                "SECCODE_I9_PROVIDER_API_KEY_ENV", "SECCODE_I9_PROVIDER_NAME",
+                "SECCODE_I9_PROVIDER_EVIDENCE_FILE",
             ):
                 environment.pop(key, None)
             completed = subprocess.run(
@@ -485,7 +485,7 @@ class I9ReleaseManifestE2ETest(unittest.TestCase):
             self.assertEqual("provider_evidence_missing", report["provider_evidence_error"])
 
     def test_gate_merges_qualified_provider_facts_without_secret_into_manifest(self):
-        from koawa_agent_v2.model.protocol import (
+        from seccode.model.protocol import (
             AssistantTextItem,
             FinishReason,
             ItemCompleted,
@@ -506,7 +506,7 @@ class I9ReleaseManifestE2ETest(unittest.TestCase):
                 self.received_key = args[1]
 
             def stream(self, request):
-                from koawa_agent_v2.model.openai_client import OpenAICompatibleClientError
+                from seccode.model.openai_client import OpenAICompatibleClientError
 
                 prompt = " ".join(
                     item.content for item in request.input_items
@@ -547,9 +547,9 @@ class I9ReleaseManifestE2ETest(unittest.TestCase):
                     yield event
 
         environment = {
-            "KOAWA_I9_PROVIDER_BASE_URL": "https://provider.example/v1",
-            "KOAWA_I9_PROVIDER_MODEL": "fixture-model",
-            "KOAWA_I9_PROVIDER_API_KEY_ENV": "I9_TEST_PROVIDER_KEY",
+            "SECCODE_I9_PROVIDER_BASE_URL": "https://provider.example/v1",
+            "SECCODE_I9_PROVIDER_MODEL": "fixture-model",
+            "SECCODE_I9_PROVIDER_API_KEY_ENV": "I9_TEST_PROVIDER_KEY",
             "I9_TEST_PROVIDER_KEY": secret,
         }
         with tempfile.TemporaryDirectory() as user_output:

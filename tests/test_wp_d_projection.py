@@ -28,23 +28,23 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventStoreError,
     IdempotencyConflict,
     StreamId,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.retrieval.projection import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop
+from seccode.execution.worker import TurnWorker
+from seccode.recovery.store import CheckpointStore
+from seccode.retrieval.projection import (
     PROJECTION_UNAVAILABLE_EVENT,
     PROJECTION_PUBLISHED_EVENT,
     ResultProjectionStore,
     scan_test_results,
 )
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import ScriptedClient, _final_script, _tool_script
 from tests.test_output_policy_gate import _ScriptedRunner
 from tests.test_runtime_assembly import (
@@ -92,7 +92,7 @@ class ResultProjectionHeadAndIdempotencyTest(unittest.TestCase):
     """R1 store-level acceptance: five facts, idempotency, conflict, races."""
 
     def test_five_facts_idempotent_retry_and_content_conflict(self) -> None:
-        with TemporaryDirectory(prefix="koawa-wpd-r1-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-r1-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             projections = ResultProjectionStore(store)
             turn_id, thread_id, run_id = uuid4(), uuid4(), uuid4()
@@ -139,7 +139,7 @@ class ResultProjectionHeadAndIdempotencyTest(unittest.TestCase):
             self.assertEqual(5, len(stream))
 
     def test_concurrent_head_advance_is_retried(self) -> None:
-        with TemporaryDirectory(prefix="koawa-wpd-race-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-race-") as tmp:
             real = SqliteEventStore(Path(tmp, "store.db"))
             turn_id, thread_id, run_id = uuid4(), uuid4(), uuid4()
 
@@ -177,7 +177,7 @@ class ResultProjectionHeadAndIdempotencyTest(unittest.TestCase):
             )
 
     def test_failure_registration_is_durable_idempotent_and_recovers(self) -> None:
-        with TemporaryDirectory(prefix="koawa-wpd-fail-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-fail-") as tmp:
             path = Path(tmp, "store.db")
             store = SqliteEventStore(path)
             turn_id, thread_id, run_id = uuid4(), uuid4(), uuid4()
@@ -252,7 +252,7 @@ class WorkerTerminalScanTest(unittest.TestCase):
     def test_verified_registry_turn_completes_and_scan_finds_fact(self) -> None:
         if shutil.which("git") is None:
             raise unittest.SkipTest("git is not installed")
-        with TemporaryDirectory(prefix="koawa-wpd-worker-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-worker-") as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
             Path(repo, "a.py").write_text("y" * 200 + chr(10), encoding="utf-8")
@@ -262,12 +262,12 @@ class WorkerTerminalScanTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            from koawa_agent_v2.ledger import (
+            from seccode.ledger import (
                 LedgerExecutor,
                 READ_ONLY_PROFILE,
                 ToolLedgerStore,
             )
-            from koawa_agent_v2.verification.tools import (
+            from seccode.verification.tools import (
                 build_verified_coding_tool_registry,
             )
 
@@ -322,7 +322,7 @@ class WorkerTerminalScanTest(unittest.TestCase):
 
 
 def _assembly_config(base: Path, root: Path):
-    from koawa_agent_v2.runtime.config import (
+    from seccode.runtime.config import (
         PolicyConfig,
         ProviderConfig,
         RepositoryTrustMode,
@@ -403,9 +403,9 @@ class AppProjectionPublicationTest(unittest.TestCase):
     the publication status on the turn outcome."""
 
     def test_run_publishes_projections_and_reports_status(self) -> None:
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
-        with TemporaryDirectory(prefix="koawa-wpd-app-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-app-") as tmp:
             base = Path(tmp)
             root = _fixture_repo(base)
             app = AppRuntime(_assembly_config(base, root), model_client=_RepairModel())
@@ -441,9 +441,9 @@ class AppProjectionPublicationTest(unittest.TestCase):
                 self.assertEqual("run-execution", payload["body_ref"]["stream"])
 
     def test_publication_failure_is_observable_and_turn_still_completes(self) -> None:
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
-        with TemporaryDirectory(prefix="koawa-wpd-appfail-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-appfail-") as tmp:
             base = Path(tmp)
             root = _fixture_repo(base)
             app = AppRuntime(_assembly_config(base, root), model_client=_RepairModel())
@@ -530,17 +530,17 @@ class DurablePublicationStatusTest(unittest.TestCase):
     def test_unbound_fact_is_untrusted_not_pending(self) -> None:
         from datetime import datetime, timezone
 
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata,
             NewEvent,
             StreamWrite,
         )
-        from koawa_agent_v2.retrieval.projection import (
+        from seccode.retrieval.projection import (
             read_publication_status,
         )
-        from koawa_agent_v2.verification.output_policy import POLICY_VERSION
+        from seccode.verification.output_policy import POLICY_VERSION
 
-        with TemporaryDirectory(prefix="koawa-wpd-status-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-status-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -595,9 +595,9 @@ class RestartRecoveryEntryTest(unittest.TestCase):
     entry (no private-method calls)."""
 
     def test_restart_status_shows_pending_and_resume_republishes(self) -> None:
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
-        with TemporaryDirectory(prefix="koawa-wpd-restart-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-restart-") as tmp:
             base = Path(tmp)
             root = _fixture_repo(base)
 

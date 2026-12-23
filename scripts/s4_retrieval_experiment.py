@@ -16,8 +16,8 @@ import tempfile
 from pathlib import Path
 from uuid import UUID
 
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -26,7 +26,7 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.retrieval.projection import ResultProjectionStore
+from seccode.retrieval.projection import ResultProjectionStore
 def _init_repo(root: Path) -> None:
     import shutil
 
@@ -75,7 +75,7 @@ def _stage(base: Path) -> RuntimeConfig:
         db=base / "state" / "agent.sqlite3",
         provider=ProviderConfig(
             base_url="https://api.deepseek.com/v1",
-            api_key_env="KOAWA_DEEPSEEK_KEY",
+            api_key_env="SECCODE_DEEPSEEK_KEY",
             model="deepseek-chat",
             max_output_tokens=16384,
         ),
@@ -146,12 +146,12 @@ def main() -> None:
 
         # Revoke one delivered fact between turns.
         store = app.assembled.store
-        from koawa_agent_v2.control.event_store import StreamId
+        from seccode.control.event_store import StreamId
 
         run_events = store.read_stream(
             StreamId("run-execution", UUID(turn1_id)), after_version=-1, limit=300,
         )
-        from koawa_agent_v2.retrieval.projection import scan_test_results
+        from seccode.retrieval.projection import scan_test_results
 
         scan = scan_test_results(store, UUID(turn1_id))
         victim = scan.facts[0]

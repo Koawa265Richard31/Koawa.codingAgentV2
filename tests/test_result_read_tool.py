@@ -12,15 +12,15 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.retrieval.result_read_tool import register_result_read_tool
-from koawa_agent_v2.retrieval.projection import ResultProjectionStore
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.verification.dependency_preparation import DependencyScope
-from koawa_agent_v2.verification.release_contracts import ProfileReleaseContract, ReleaseMode
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.retrieval.result_read_tool import register_result_read_tool
+from seccode.retrieval.projection import ResultProjectionStore
+from seccode.tools.registry import ToolRegistry
+from seccode.verification.dependency_preparation import DependencyScope
+from seccode.verification.release_contracts import ProfileReleaseContract, ReleaseMode
 from tests.test_wp_d_r2 import _publish_projection_fixture
 
 
@@ -48,7 +48,7 @@ class ResultReadToolTest(unittest.TestCase):
         return registry.execute(call, context=exec_context)
 
     def test_published_projection_is_readable_by_reference(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-hit-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-hit-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -78,7 +78,7 @@ class ResultReadToolTest(unittest.TestCase):
             self.assertNotIn("stderr", json.dumps(payload))
 
     def test_read_and_search_check_current_dependency_name_release(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-name-release-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-name-release-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -141,7 +141,7 @@ class ResultReadToolTest(unittest.TestCase):
             )
 
     def test_unavailable_projection_reports_durable_marker(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-unavail-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-unavail-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -165,7 +165,7 @@ class ResultReadToolTest(unittest.TestCase):
             self.assertIsNone(document["projection"])
 
     def test_unknown_reference_is_explicit_not_found(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-miss-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-miss-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -185,7 +185,7 @@ class ResultReadToolTest(unittest.TestCase):
             self.assertIsNone(document["projection"])
 
     def test_cross_thread_reference_is_denied(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-cross-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-cross-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -214,7 +214,7 @@ class ResultReadToolTest(unittest.TestCase):
         published result as the current one; it returns
         ambiguous_reference with both candidates, and full references
         resolve each correctly."""
-        with tempfile.TemporaryDirectory(prefix="koawa-rr-ambig-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-rr-ambig-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -280,7 +280,7 @@ class ReadChainSemanticsTest(unittest.TestCase):
         import tempfile as _tempfile
         from unittest import mock
 
-        from koawa_agent_v2.retrieval import projection as projection_mod
+        from seccode.retrieval import projection as projection_mod
         from tests.test_wp_d_r2 import _publish_projection_fixture
 
         with _tempfile.TemporaryDirectory(prefix="wp-e-quota-") as tmp:
@@ -342,7 +342,7 @@ class ReadChainSemanticsTest(unittest.TestCase):
     def test_revocation_verdict_rides_tool_response(self) -> None:
         import tempfile as _tempfile
 
-        from koawa_agent_v2.retrieval.projection import ResultProjectionStore
+        from seccode.retrieval.projection import ResultProjectionStore
         from tests.test_wp_d_r2 import _publish_projection_fixture
 
         with _tempfile.TemporaryDirectory(prefix="wp-e-revoke-") as tmp:

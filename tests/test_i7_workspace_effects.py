@@ -6,14 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.effects import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.effects import (
     WorkspaceEffectConflict,
     WorkspaceEffectError,
     WorkspaceEffectKind,

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from koawa_agent_v2.verification.dependency_preparation import (
+from seccode.verification.dependency_preparation import (
     PREP_READY,
     PREP_REFUSED,
     PREP_REQUIRES_AUTHORIZATION,

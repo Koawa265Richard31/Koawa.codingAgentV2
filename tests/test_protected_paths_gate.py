@@ -16,10 +16,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.editing.protocol import PatchLimits
-from koawa_agent_v2.editing.tools import build_coding_tool_registry
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
+from seccode.editing.protocol import PatchLimits
+from seccode.editing.tools import build_coding_tool_registry
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
 
 
 def _patch(path: str, before: bytes, after_lines: list[str]) -> str:
@@ -149,7 +149,7 @@ class ProtectedPathPolicyTest(unittest.TestCase):
 
 class PolicyConfigParsingTest(unittest.TestCase):
     def test_protected_paths_parse_and_validate(self) -> None:
-        from koawa_agent_v2.runtime.config import PolicyConfig
+        from seccode.runtime.config import PolicyConfig
 
         policy = PolicyConfig(protected_paths=("tests/", "test_"))
         self.assertEqual(("tests/", "test_"), policy.protected_paths)

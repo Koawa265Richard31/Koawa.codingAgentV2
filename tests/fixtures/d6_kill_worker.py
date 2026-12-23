@@ -7,12 +7,12 @@ import sys
 from pathlib import Path
 from threading import Event
 
-from koawa_agent_v2.execution.loop import AgentLoop, ToolExecutionResult
-from koawa_agent_v2.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
-from koawa_agent_v2.recovery import CheckpointStore, RunPhase
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.execution.loop import AgentLoop, ToolExecutionResult
+from seccode.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
+from seccode.recovery import CheckpointStore, RunPhase
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.worker import TurnWorker
 from tests.test_agent_loop import (
     READ_FILE,
     RecordingToolExecutor,

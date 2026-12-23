@@ -8,24 +8,24 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.mcp.activation import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.mcp.activation import (
     ActivationService,
     process_start_scope,
     resolve_launch_identity,
 )
-from koawa_agent_v2.mcp.sandbox_reconcile import (
+from seccode.mcp.sandbox_reconcile import (
     DualLedgerReconciler,
     ReconcileFacts,
     ensure_sandbox_intent,
     zero_mount_digest,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
 )
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.sandbox.runtime import (
     AllocationState,
     SandboxAllocationStore,
     SandboxError,

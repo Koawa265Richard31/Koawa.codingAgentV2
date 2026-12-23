@@ -11,8 +11,8 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError, AgentLoopLimits
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError, AgentLoopLimits
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ModelCallRef,
@@ -26,7 +26,7 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     UserMessage,
 )
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import RecordingToolExecutor, ScriptedClient
 
 
@@ -61,7 +61,7 @@ class RecordingCompactionSink:
 
     def source_versions_for(self, first: int, last: int):
         if last >= len(self._source_versions):
-            from koawa_agent_v2.execution.loop import AgentLoopError
+            from seccode.execution.loop import AgentLoopError
             raise AgentLoopError("compaction_source_versions_unavailable")
         return self._source_versions[first], self._source_versions[last]
 

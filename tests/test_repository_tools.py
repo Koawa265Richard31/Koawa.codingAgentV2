@@ -7,17 +7,17 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.tools.repository import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.tools.repository import (
     RepositoryToolLimits,
     _iter_text_lines,
     _literal_columns,
     build_repository_tool_registry,
     repository_tool_specs,
 )
-from koawa_agent_v2.tools.errors import ToolConfigurationError
-from koawa_agent_v2.tools.registry import ToolRegistry
+from seccode.tools.errors import ToolConfigurationError
+from seccode.tools.registry import ToolRegistry
 
 
 def _context(call_id: str = "call-1") -> ToolExecutionContext:

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     DuplicateEventId,
     EventMetadata,
     EventStoreError,
@@ -22,7 +22,7 @@ from koawa_agent_v2.control.event_store import (
     StreamWrite,
     WrongExpectedVersion,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 class SqliteEventStoreTest(unittest.TestCase):
@@ -504,7 +504,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
         )
 
     def ingress(self, **overrides: int) -> dict[str, int]:
-        from koawa_agent_v2.control.durable_json import INGRESS_DEFAULTS
+        from seccode.control.durable_json import INGRESS_DEFAULTS
 
         values = dict(INGRESS_DEFAULTS)
         values.update(overrides)
@@ -512,7 +512,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_payload_depth_plus_one_rejected_at_construction(self) -> None:
         """root depth=1; nesting to the limit is accepted, limit+1 is not."""
-        from koawa_agent_v2.control.durable_json import (
+        from seccode.control.durable_json import (
             DurableJsonLimitExceeded,
             EVENT_PAYLOAD_READ_V1,
         )
@@ -537,8 +537,8 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_cycle_nan_surrogate_and_non_string_key_never_escape_bare(self) -> None:
         """Malformed payloads fail closed with domain errors, not RecursionError."""
-        from koawa_agent_v2.control.durable_json import DurableJsonError
-        from koawa_agent_v2.control.event_store import InvalidEvent
+        from seccode.control.durable_json import DurableJsonError
+        from seccode.control.event_store import InvalidEvent
 
         cyclic: dict[str, object] = {}
         cyclic["self"] = cyclic
@@ -553,7 +553,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_ingress_node_boundary_accepted_and_plus_one_atomic_rejection(self) -> None:
         """limit succeeds; limit+1 rejects before any stream/head/receipt writes."""
-        from koawa_agent_v2.control.durable_json import DurableJsonLimitExceeded
+        from seccode.control.durable_json import DurableJsonLimitExceeded
 
         store = SqliteEventStore(
             self.database_path,
@@ -583,7 +583,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_multi_stream_batch_with_any_over_limit_payload_is_atomic(self) -> None:
         """One over-limit payload rolls back the whole batch: 0 events/heads."""
-        from koawa_agent_v2.control.durable_json import DurableJsonLimitExceeded
+        from seccode.control.durable_json import DurableJsonLimitExceeded
 
         store = SqliteEventStore(
             self.database_path,
@@ -610,7 +610,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_member_item_and_key_limits_boundary_and_plus_one(self) -> None:
         """Object members, array items, key bytes and string bytes caps."""
-        from koawa_agent_v2.control.durable_json import DurableJsonLimitExceeded
+        from seccode.control.durable_json import DurableJsonLimitExceeded
 
         store = SqliteEventStore(
             self.database_path,
@@ -773,7 +773,7 @@ class DurableJsonLimitsTest(unittest.TestCase):
 
     def test_ingress_shrink_old_events_replay_new_writes_rejected(self) -> None:
         """Smaller runtime ingress keeps reading old events, rejects new ones."""
-        from koawa_agent_v2.control.durable_json import DurableJsonLimitExceeded
+        from seccode.control.durable_json import DurableJsonLimitExceeded
 
         stream = StreamId("turn", uuid4())
         key = uuid4()

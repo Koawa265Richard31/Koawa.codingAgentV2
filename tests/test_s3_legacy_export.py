@@ -14,9 +14,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.control.schema import DatabaseSchemaError
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.store_migration import (
+from seccode.control.schema import DatabaseSchemaError
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.store_migration import (
     LEGACY_EXPORT_DESTINATION_EXISTS,
     LEGACY_EXPORT_SOURCE_INVALID,
     LEGACY_EXPORT_VERIFICATION_FAILED,
@@ -58,7 +58,7 @@ class LegacyExportTest(unittest.TestCase):
         before = media_snapshot(source)
         destination = self.directory / "fresh-count.db"
         with patch(
-            "koawa_agent_v2.runtime.store_migration.MAX_LEGACY_EVENTS", 1,
+            "seccode.runtime.store_migration.MAX_LEGACY_EVENTS", 1,
         ), self.assertRaises(LegacyExportError) as caught:
             export_legacy_store(source, destination)
         self.assertEqual(LEGACY_EXPORT_SOURCE_INVALID, caught.exception.code)
@@ -71,7 +71,7 @@ class LegacyExportTest(unittest.TestCase):
         before = media_snapshot(source)
         destination = self.directory / "fresh-payload.db"
         with patch(
-            "koawa_agent_v2.runtime.store_migration.MAX_LEGACY_PAYLOAD_BYTES", 1,
+            "seccode.runtime.store_migration.MAX_LEGACY_PAYLOAD_BYTES", 1,
         ), self.assertRaises(LegacyExportError) as caught:
             export_legacy_store(source, destination)
         self.assertEqual(LEGACY_EXPORT_SOURCE_INVALID, caught.exception.code)
@@ -202,7 +202,7 @@ class LegacyExportTest(unittest.TestCase):
         self.assertFalse(destination.exists())
 
     def test_mid_export_failure_leaves_no_final_destination(self):
-        from koawa_agent_v2.control.schema import register_fault_hook
+        from seccode.control.schema import register_fault_hook
 
         source = self.directory / "legacy.db"
         build_legacy_database(source, canary=CANARY)

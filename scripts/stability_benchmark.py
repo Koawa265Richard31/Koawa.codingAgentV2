@@ -265,7 +265,7 @@ def run(
         .2 if quick else 60, reference_attestation=reference_attestation,
     )
     results, datasets, errors = {}, {}, []
-    with tempfile.TemporaryDirectory(prefix="koawa-stability-benchmark-") as directory:
+    with tempfile.TemporaryDirectory(prefix="seccode-stability-benchmark-") as directory:
         root = Path(directory)
         resource_started = time.perf_counter()
         resource_samples = [resources.snapshot(0)]

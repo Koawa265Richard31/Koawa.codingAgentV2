@@ -4,7 +4,7 @@
 本文件钉死的契约(供实现对齐;实现落地前这些用例即规格):
 
 - ``AgentControlPlane.authorize_merge(request, *, parent_agent_id,
-  parent_run_id)``:``request`` 是 ``koawa_agent_v2.workspace.merge`` 的
+  parent_run_id)``:``request`` 是 ``seccode.workspace.merge`` 的
   :class:`MergeRequest`。授权方必须落在 ``request.source_agent_id`` 的祖先链
   上(沿 parent_agent_id 上溯,同 ``root_for`` 的走法),否则抛
   ``AgentError("merge_parent_not_in_chain")``;实现先围栏后链查——两种顺序
@@ -33,14 +33,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, ContextMode
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.editing.protocol import PatchLimits, parse_patch_document
-from koawa_agent_v2.editing.transaction import AtomicPatchWorkspace
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.workspace.effects import WorkspaceEffectStore
-from koawa_agent_v2.workspace.merge import export_worktree_patch, validate_merge_request
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, ContextMode
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.editing.protocol import PatchLimits, parse_patch_document
+from seccode.editing.transaction import AtomicPatchWorkspace
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.workspace.effects import WorkspaceEffectStore
+from seccode.workspace.merge import export_worktree_patch, validate_merge_request
 
 BASE_TRACKED = b"line-one\nline-two\n"
 CHILD_TRACKED = b"line-one\nline-two changed\n"

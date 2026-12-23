@@ -11,11 +11,11 @@ import json
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.model.openai_client import (
+from seccode.model.openai_client import (
     OpenAICompatibleChatClient,
     OpenAICompatibleClientError,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ModelRequest,

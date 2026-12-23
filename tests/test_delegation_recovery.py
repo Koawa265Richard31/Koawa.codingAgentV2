@@ -20,12 +20,12 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.turn_recovery import RECOVERY_ACTION_ACK_RECORDED
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.delegation import ThreadDelegationRuntime
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.turn_recovery import RECOVERY_ACTION_ACK_RECORDED
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.delegation import ThreadDelegationRuntime
 
 REPO = Path(__file__).resolve().parents[1]
 OWNER = "operator-7"
@@ -141,7 +141,7 @@ def _event_count(store: SqliteEventStore) -> int:
 
 class DurableThreadRootTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-delegation-recovery-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-delegation-recovery-")
         self.addCleanup(temporary.cleanup)
         self.database = Path(temporary.name) / "delegation.sqlite3"
 

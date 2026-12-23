@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.event_store import WrongExpectedVersion
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import WrongExpectedVersion
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     FinishReason,
@@ -28,9 +28,9 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.authorization.policy import Decision
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -39,7 +39,7 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.runtime.session import (
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryError,
     SessionHistoryLimits,
@@ -236,7 +236,7 @@ def _runtime_config(
                 timeout_seconds=30, profile_version="v1"),
         ),
         policy=PolicyConfig(patch_decision=patch_decision),
-        system_prompt="You are KoawaAgent V2 in an interactive session.",
+        system_prompt="You are Seccode in an interactive session.",
     )
 
 
@@ -352,10 +352,10 @@ class SessionHistoryTest(unittest.TestCase):
         self.assertNotIn("[untrusted-session-summary]", items[0].content)
 
     def test_from_thread_unknown_thread_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-d16-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="seccode-d16-") as temporary:
             store_path = Path(temporary) / "agent.sqlite3"
-            from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-            from koawa_agent_v2.control.runtime import ThreadRuntime
+            from seccode.control.sqlite_store import SqliteEventStore
+            from seccode.control.runtime import ThreadRuntime
 
             store = SqliteEventStore(store_path)
             runtime = ThreadRuntime(store, actor="d16-test")
@@ -371,7 +371,7 @@ class SessionHistoryTest(unittest.TestCase):
 
 class InteractiveSessionTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-d16-chat-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-d16-chat-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.repo = self.root / "repo"
@@ -383,7 +383,7 @@ class InteractiveSessionTest(unittest.TestCase):
         from io import StringIO
         from unittest.mock import patch
 
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
 
         with AppRuntime(_runtime_config(self.repo), model_client=_ChatModel()) as app:
             runtime = app.assembled.runtime
@@ -455,7 +455,7 @@ class InteractiveSessionTest(unittest.TestCase):
         import contextlib
         import io
 
-        from koawa_agent_v2.runtime.cli import _print_tool_trace, _store_position
+        from seccode.runtime.cli import _print_tool_trace, _store_position
 
         model = _TraceModel()
         app = AppRuntime(_runtime_config(self.repo), model_client=model)
@@ -509,7 +509,7 @@ class InteractiveSessionTest(unittest.TestCase):
 
     def test_in_process_history_matches_restart_from_thread(self) -> None:
         """Same-process second-turn history equals a restart from_thread (I4)."""
-        from koawa_agent_v2.runtime.session import SessionTurn
+        from seccode.runtime.session import SessionTurn
 
         canary = "sk-abc1234567890xyz"
         model = _ChatModel()

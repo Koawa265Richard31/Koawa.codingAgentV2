@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 import unittest
 
-from koawa_agent_v2.editing.protocol import PatchError, parse_patch_document
-from koawa_agent_v2.editing.tools import apply_patch_tool_spec
+from seccode.editing.protocol import PatchError, parse_patch_document
+from seccode.editing.tools import apply_patch_tool_spec
 
 
 class PatchSelfDescribeTest(unittest.TestCase):

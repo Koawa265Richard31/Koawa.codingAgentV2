@@ -21,24 +21,24 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.approval_decision import (
+from seccode.approval_decision import (
     ApprovalDecision,
     ApprovalSubjectKind,
 )
 
 try:  # 跨 lane 集成守卫：交付门落地前，本组契约无法执行。
-    from koawa_agent_v2.runtime.modes import sandbox_write as sandbox_write_module
-    from koawa_agent_v2.runtime.modes.sandbox_write import (
+    from seccode.runtime.modes import sandbox_write as sandbox_write_module
+    from seccode.runtime.modes.sandbox_write import (
         SandboxWriteMode,
         SandboxWriteModeError,
         WorkspaceBinding,
     )
-    from koawa_agent_v2.workspace import sandbox_delivery as sandbox_delivery_module
-    from koawa_agent_v2.workspace.scope import ReadScope
+    from seccode.workspace import sandbox_delivery as sandbox_delivery_module
+    from seccode.workspace.scope import ReadScope
 
     _INTEGRATED = True
 except ModuleNotFoundError as error:  # pragma: no cover - 仅在兄弟 lane 未合并时触发
-    if error.name != "koawa_agent_v2.workspace.sandbox_delivery":
+    if error.name != "seccode.workspace.sandbox_delivery":
         raise
     _INTEGRATED = False
 
@@ -381,13 +381,13 @@ class DurableApprovalIntegrationTest(SandboxCase):
     """审批单点：交付只消费 ApprovalService 持久化的 typed decision。"""
 
     def test_delivery_requires_a_durable_approval_record(self) -> None:
-        from koawa_agent_v2.authorization.approval_service import (
+        from seccode.authorization.approval_service import (
             ApprovalError,
             ApprovalService,
             SubjectApprovalStatus,
         )
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-        from koawa_agent_v2.ledger.store import ToolLedgerStore
+        from seccode.control.sqlite_store import SqliteEventStore
+        from seccode.ledger.store import ToolLedgerStore
 
         store = SqliteEventStore(Path(self._temp.name) / "approval.sqlite3")
         approvals = ApprovalService(
@@ -844,12 +844,12 @@ class DeliveryChangePathTest(unittest.TestCase):
     """交付请求里的变更路径必须是规范的相对 POSIX 路径（不含 ``.git``）。"""
 
     def _change(self, path: str):
-        from koawa_agent_v2.workspace.delivery_models import DeliveryChange
+        from seccode.workspace.delivery_models import DeliveryChange
 
         return DeliveryChange(path, "modified", "0" * 64, "1" * 64, 0o644)
 
     def test_non_canonical_paths_are_refused_with_one_stable_code(self) -> None:
-        from koawa_agent_v2.workspace.delivery_models import WorkspaceDeliveryError
+        from seccode.workspace.delivery_models import WorkspaceDeliveryError
 
         for path in (
             "/etc/passwd", "../escape.py", "src\\app.py",

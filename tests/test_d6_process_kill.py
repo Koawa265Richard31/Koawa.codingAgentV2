@@ -11,14 +11,14 @@ import time
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.recovery import (
+from seccode.recovery import (
     AutomaticRecoveryBlocked,
     CheckpointStore,
     RecoveryCoordinator,
     RunPhase,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
 
 
 ROOT = Path(__file__).resolve().parents[1]

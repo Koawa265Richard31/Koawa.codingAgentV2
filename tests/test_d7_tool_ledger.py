@@ -7,16 +7,16 @@ from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.event_store import WrongExpectedVersion
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import (
+from seccode.control.event_store import WrongExpectedVersion
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import (
     AgentLoop,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.ledger import (
+from seccode.execution.worker import TurnWorker
+from seccode.ledger import (
     DurableToolResult,
     IDEMPOTENT_WRITE_PROFILE,
     LedgerExecutor,
@@ -32,8 +32,8 @@ from koawa_agent_v2.ledger import (
     ToolRecoveryManager,
     logical_execution_id,
 )
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem, ToolDefinition
-from koawa_agent_v2.recovery import CheckpointStore
+from seccode.model.protocol import ModelCallRef, ToolCallItem, ToolDefinition
+from seccode.recovery import CheckpointStore
 
 
 PROBE = ToolDefinition(

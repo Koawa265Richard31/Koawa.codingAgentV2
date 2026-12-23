@@ -11,9 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError, ToolExecutionContext
-from koawa_agent_v2.verification.finalization import VerificationLimits
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError, ToolExecutionContext
+from seccode.verification.finalization import VerificationLimits
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -30,14 +30,14 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.verification.runner import (
+from seccode.verification.runner import (
     CommandOutcome,
     CommandProfile,
     CommandRunnerError,
     RepositoryTrust,
     TrustedCommandRunner,
 )
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -308,7 +308,7 @@ class _VerticalModel:
 
 class D5VerticalSliceTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = TemporaryDirectory(prefix="koawa-d5-")
+        self.temporary = TemporaryDirectory(prefix="seccode-d5-")
         self.root = Path(self.temporary.name)
 
     def tearDown(self) -> None:

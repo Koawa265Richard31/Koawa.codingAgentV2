@@ -11,7 +11,7 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.runtime.session import (
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionTurn,
@@ -49,7 +49,7 @@ class FailedTurnEntersHistoryTest(unittest.TestCase):
 
 class ConclusionEvidenceRefsTest(unittest.TestCase):
     def test_conclusion_text_lists_evidence_digest_prefix(self) -> None:
-        from koawa_agent_v2.runtime.session import _conclusion_text
+        from seccode.runtime.session import _conclusion_text
 
         class _Ref(dict):
             pass

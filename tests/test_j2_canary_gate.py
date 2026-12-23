@@ -15,24 +15,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.authorization.approval_service import (
+from seccode.authorization.approval_service import (
     ApprovalDenied,
     ApprovalService,
     ApprovalStatus,
     ApprovalWaiting,
 )
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.ledger import (
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolExecutionState,
     ToolLedgerStore,
 )
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.authorization.policy import (
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -42,9 +42,9 @@ from koawa_agent_v2.authorization.policy import (
     SideEffectClass,
     canonical_arguments,
 )
-from koawa_agent_v2.security import SecurityGate, derive_canary_token
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.security import SecurityGate, derive_canary_token
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
 
 KEY = b"j2-test-canary-key"
 
@@ -226,7 +226,7 @@ class J2GateFlowTest(unittest.TestCase):
                 raise RuntimeError("detector down")
 
         executor = self._executor(with_gate=False)
-        from koawa_agent_v2.security import SecurityGate as SG
+        from seccode.security import SecurityGate as SG
 
         object.__setattr__(executor, "_security_gate", BrokenGate())
         ticket, _ctx3, _mtid3 = self._authorize(executor, running, "plain", "c1")
@@ -256,7 +256,7 @@ def _j2_approval_ids(store):
 def _request_id_from_waiting(store, turn_id):
     """Recover the J2 approval request id from the paused turn's stream."""
     turn_events = store.read_stream(
-        __import__("koawa_agent_v2.control.event_store", fromlist=["StreamId"]).StreamId(
+        __import__("seccode.control.event_store", fromlist=["StreamId"]).StreamId(
             "turn", turn_id),
         after_version=-1, limit=500,
     )

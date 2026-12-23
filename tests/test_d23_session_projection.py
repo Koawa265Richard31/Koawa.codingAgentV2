@@ -13,17 +13,17 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import AssistantMessage, UserMessage
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.runtime.memory import MemoryConfig
-from koawa_agent_v2.runtime.session import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import AssistantMessage, UserMessage
+from seccode.recovery.store import CheckpointStore
+from seccode.runtime.memory import MemoryConfig
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionTurn,
 )
-from koawa_agent_v2.runtime.turn_conclusion import TurnConclusionStore
+from seccode.runtime.turn_conclusion import TurnConclusionStore
 
 
 def _conclusion_turn(turn_id, status="failed", error="max_model_rounds_exceeded"):

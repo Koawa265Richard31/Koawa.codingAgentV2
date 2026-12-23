@@ -7,14 +7,14 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.telemetry.faults import (
+from seccode.agents.graph import AgentError
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.telemetry.faults import (
     FAILURE_POINTS,
     FaultInjector,
     classify_failure,
 )
-from koawa_agent_v2.telemetry.trace import ALLOWED_FIELDS, TraceStore
+from seccode.telemetry.trace import ALLOWED_FIELDS, TraceStore
 
 # ``evals/`` 在 .gitignore 里,只存在于维护者本机:干净检出(CI、新 clone)没有
 # 它。下面的用例因此在本机真跑,在别处过去是直接 error(ModuleNotFoundError)。
@@ -97,9 +97,9 @@ class D14TraceTest(unittest.TestCase):
         self.assertTrue(report_path.exists())
 
     def test_model_round_trace_through_agent_loop(self) -> None:
-        from koawa_agent_v2.runtime.cli import _completed_stream
-        from koawa_agent_v2.execution.loop import AgentLoop
-        from koawa_agent_v2.model.protocol import AssistantTextItem, FinishReason
+        from seccode.runtime.cli import _completed_stream
+        from seccode.execution.loop import AgentLoop
+        from seccode.model.protocol import AssistantTextItem, FinishReason
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

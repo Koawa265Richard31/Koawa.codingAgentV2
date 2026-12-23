@@ -27,22 +27,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     _fingerprint,
     _limits_document,
     _spawn_command_id,
 )
-from koawa_agent_v2.agents.graph import AgentError, AgentGraph, ContextMode
-from koawa_agent_v2.agents.turn_dispatch import TaskDispatcher
-from koawa_agent_v2.control.event_store import (
+from seccode.agents.graph import AgentError, AgentGraph, ContextMode
+from seccode.agents.turn_dispatch import TaskDispatcher
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.sqlite_store import SqliteEventStore
 
 _LEASE_SECONDS = 600
 _OCCURRED_AT = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)

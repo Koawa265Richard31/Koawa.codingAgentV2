@@ -5,8 +5,8 @@ import unittest
 from collections.abc import Callable, Iterable
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -24,7 +24,7 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import assemble_model_stream
+from seccode.model.stream import assemble_model_stream
 
 
 SECRET = "Authorization: Bearer sk-live-DO-NOT-LOG"

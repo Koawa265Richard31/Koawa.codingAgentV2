@@ -15,10 +15,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ModelCallRef,
@@ -28,18 +28,18 @@ from koawa_agent_v2.model.protocol import (
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.recovery.context import (
+from seccode.recovery.context import (
     ReconstructionError,
     _context_digest,
     _selected_event_ids_digest,
     reduce_execution,
 )
-from koawa_agent_v2.recovery.execution import (
+from seccode.recovery.execution import (
     COMPACTION_COMPACTED_EVENT,
     COMPACTION_INTENDED_EVENT,
     DurableExecutionRecorder,
 )
-from koawa_agent_v2.recovery.store import CheckpointStore
+from seccode.recovery.store import CheckpointStore
 
 
 def _model_turn(tool_calls: tuple[tuple[str, str], ...] = ()):
@@ -157,7 +157,7 @@ class CompactionReducerTest(unittest.TestCase):
     def test_compacted_without_intent_fails_closed(self):
         self._record_one_group()
         events = list(self._facts())
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata, NewEvent, StreamWrite,
         )
         from datetime import datetime, timezone
@@ -192,7 +192,7 @@ class CompactionReducerTest(unittest.TestCase):
         )
         # Second intent with epoch 3 (skipping 2) must fail.
         facts = list(self._facts())
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata, NewEvent, StreamWrite,
         )
         from datetime import datetime, timezone
@@ -224,7 +224,7 @@ class CompactionReducerTest(unittest.TestCase):
     def test_prior_context_digest_mismatch_fails_closed(self):
         self._record_one_group()
         facts = list(self._facts())
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata, NewEvent, StreamWrite,
         )
         from datetime import datetime, timezone
@@ -267,7 +267,7 @@ class CompactionReducerTest(unittest.TestCase):
         )
         self._record_one_group()  # second group lives at later versions
         facts = list(self._facts())
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata, NewEvent, StreamWrite,
         )
         from datetime import datetime, timezone

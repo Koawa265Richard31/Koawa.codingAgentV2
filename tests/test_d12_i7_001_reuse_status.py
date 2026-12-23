@@ -8,9 +8,9 @@ from __future__ import annotations
 import sys
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.workspace.container import InjectedContainerRunner
-from koawa_agent_v2.workspace.integration import DurableArtifactIntegrator
+from seccode.agents.graph import AgentError
+from seccode.workspace.container import InjectedContainerRunner
+from seccode.workspace.integration import DurableArtifactIntegrator
 from tests.test_i7_durable_integration import I7DurableIntegrationTest
 
 
@@ -46,7 +46,7 @@ class ReceiptReuseReportsRecordedResultTest(I7DurableIntegrationTest):
         # No re-execution: still exactly one persisted receipt.
         page = self.events.read_stream(
             __import__(
-                "koawa_agent_v2.control.event_store", fromlist=["StreamId"]
+                "seccode.control.event_store", fromlist=["StreamId"]
             ).StreamId("workspace-integration", first.receipt.receipt_id),
         )
         self.assertEqual(1, len(page))

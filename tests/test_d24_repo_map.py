@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ModelCallRef, ToolExecutionContext
-from koawa_agent_v2.model.protocol import ToolCallItem
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.repo_map import register_repo_map_tool
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
+from seccode.execution.loop import ModelCallRef, ToolExecutionContext
+from seccode.model.protocol import ToolCallItem
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.repo_map import register_repo_map_tool
+from seccode.tools.workspace import WorkspacePathResolver
 
 
 def _context() -> ToolExecutionContext:
@@ -94,7 +94,7 @@ class RepoMapToolTest(unittest.TestCase):
         self.assertTrue(control.is_error)
 
     def test_entry_limit_truncates_deterministically(self) -> None:
-        from koawa_agent_v2.tools.repo_map import RepoMapLimits, register_repo_map_tool as reg
+        from seccode.tools.repo_map import RepoMapLimits, register_repo_map_tool as reg
 
         registry = ToolRegistry()
         reg(
@@ -115,14 +115,14 @@ class RepoMapToolTest(unittest.TestCase):
     def test_joins_verified_coding_registry(self) -> None:
         import subprocess
 
-        from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+        from seccode.verification.tools import build_verified_coding_tool_registry
 
         with tempfile.TemporaryDirectory() as raw:
             subprocess.run(
                 ["git", "init", "-q"], cwd=raw, check=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            from koawa_agent_v2.verification.runner import CommandProfile
+            from seccode.verification.runner import CommandProfile
             import sys as _sys
 
             registry = build_verified_coding_tool_registry(

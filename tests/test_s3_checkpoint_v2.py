@@ -18,12 +18,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.model.protocol import UserMessage
-from koawa_agent_v2.recovery import (
+from seccode.control.durable_json import canonical_json_bytes_v1
+from seccode.control.event_store import StreamId
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.model.protocol import UserMessage
+from seccode.recovery import (
     Checkpoint,
     CheckpointError,
     CheckpointStore,
@@ -37,7 +37,7 @@ from koawa_agent_v2.recovery import (
     stored_event_hash_v2,
     stored_event_hash_v2_from_document,
 )
-from koawa_agent_v2.recovery import protocol as proto
+from seccode.recovery import protocol as proto
 
 EMPTY_PROJECTION = {
     "context": [],
@@ -131,14 +131,14 @@ class CheckpointV2Test(unittest.TestCase):
             checkpoint_id_for_identity(identity), UUID(GOLDEN_CHECKPOINT_ID),
         )
         self.assertEqual(
-            proto.KOAWA_WIRE_NAMESPACE, UUID("4fd0eee5-8c22-586c-bf58-1df6a65b322f"),
+            proto.SECCODE_WIRE_NAMESPACE, UUID("4fd0eee5-8c22-586c-bf58-1df6a65b322f"),
         )
         self.assertEqual(
             proto.CHECKPOINT_ID_NAMESPACE, UUID("54eb737c-4f72-56d8-8f76-0174550723d0"),
         )
 
     def _inject_cache(self, checkpoint: Checkpoint, cache_version: int) -> None:
-        from koawa_agent_v2.recovery.store import CheckpointCacheRecord
+        from seccode.recovery.store import CheckpointCacheRecord
 
         record = CheckpointCacheRecord(
             turn_id=self.turn_id,
@@ -337,7 +337,7 @@ class CheckpointV2Test(unittest.TestCase):
             False,
         )
         checkpoint = self._published_checkpoint()
-        from koawa_agent_v2.recovery.store import CheckpointCacheRecord
+        from seccode.recovery.store import CheckpointCacheRecord
 
         stale_record = CheckpointCacheRecord(
             turn_id=self.turn_id,
@@ -431,7 +431,7 @@ class CheckpointV2Test(unittest.TestCase):
 
 
 def _model_turn(final_text: str):
-    from koawa_agent_v2.model.protocol import (
+    from seccode.model.protocol import (
         AssistantTextItem,
         FinishReason,
         ModelTurn,
@@ -444,7 +444,7 @@ def _model_turn(final_text: str):
 
 
 def _user_message(content: str):
-    from koawa_agent_v2.model.protocol import UserMessage
+    from seccode.model.protocol import UserMessage
 
     return UserMessage("u-" + uuid4().hex[:8], content)
 

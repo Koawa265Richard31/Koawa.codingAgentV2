@@ -16,43 +16,43 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.authorization.approval_service import ApprovalService
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.loop import (
+from seccode.authorization.approval_service import ApprovalService
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.loop import (
     ModelCallRef,
     ToolCallItem,
     ToolExecutionContext,
 )
-from koawa_agent_v2.ledger import (
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolExecutionState,
     ToolLedgerStore,
 )
-from koawa_agent_v2.mcp import McpSession, StdioTransport, build_mcp_registry
-from koawa_agent_v2.mcp.activation import (
+from seccode.mcp import McpSession, StdioTransport, build_mcp_registry
+from seccode.mcp.activation import (
     ActivationService,
     process_start_scope,
     resolve_launch_identity,
 )
-from koawa_agent_v2.mcp.launcher import SandboxedLauncher
-from koawa_agent_v2.authorization.policy import ActionKind, Decision, PolicyEngine, PolicyRule
-from koawa_agent_v2.runtime.config import (
+from seccode.mcp.launcher import SandboxedLauncher
+from seccode.authorization.policy import ActionKind, Decision, PolicyEngine, PolicyRule
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
 )
-from koawa_agent_v2.runtime.mcp_sandbox_labels import MCP_SANDBOX_LABELS
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.runtime.mcp_sandbox_labels import MCP_SANDBOX_LABELS
+from seccode.sandbox.runtime import (
     AllocationState,
     SandboxAllocationStore,
 )
-from koawa_agent_v2.telemetry.trace import TraceStore
+from seccode.telemetry.trace import TraceStore
 
 import os as _os
-REFERENCE = _os.environ.get("KOAWA_D25_FS_IMAGE", "sha256:adcd84ab9f9dc91e5c3eebe9fa32329545f73ab0b891ecd6def4232740cc4300")
-EVIL = _os.environ.get("KOAWA_D25_EVIL_IMAGE", "sha256:f8767f46249a2820c7933e368bae7f6b16850cbca4a08fdb256ff92bf6c97efe")
+REFERENCE = _os.environ.get("SECCODE_D25_FS_IMAGE", "sha256:adcd84ab9f9dc91e5c3eebe9fa32329545f73ab0b891ecd6def4232740cc4300")
+EVIL = _os.environ.get("SECCODE_D25_EVIL_IMAGE", "sha256:f8767f46249a2820c7933e368bae7f6b16850cbca4a08fdb256ff92bf6c97efe")
 
 
 def _docker_ready() -> bool:
@@ -145,7 +145,7 @@ class SandboxE2ETest(unittest.TestCase):
         return ticket, launcher
 
     def _executor(self, session: McpSession, catalog):
-        from koawa_agent_v2.authorization.policy import (
+        from seccode.authorization.policy import (
             Principal,
             ResolvedAction,
             SideEffectClass as PolicySideEffectClass,
@@ -199,14 +199,14 @@ class SandboxE2ETest(unittest.TestCase):
         )
 
 
-from koawa_agent_v2.mcp.sandbox_reconcile import (  # noqa: E402
+from seccode.mcp.sandbox_reconcile import (  # noqa: E402
     DualLedgerReconciler,
     ReconcileFacts,
 )
 
 
 def _staged(config: McpServerConfig, identity, base: Path):
-    from koawa_agent_v2.mcp.activation import StagedLaunchPlan
+    from seccode.mcp.activation import StagedLaunchPlan
 
     return StagedLaunchPlan(
         config=config,
@@ -271,18 +271,18 @@ class SandboxEndToEndTest(SandboxE2ETest):
         self.assertEqual("metadata_only", envelope["result_visibility"])
         self.assertGreater(envelope["body_bytes"], 0)
         record = self.ledger.load(authorized.record.execution_id)
-        from koawa_agent_v2.ledger import ToolExecutionState
+        from seccode.ledger import ToolExecutionState
 
         self.assertEqual(ToolExecutionState.SUCCEEDED, record.state)
 
         # shutdown + dual-ledger release
         session.close()
-        from koawa_agent_v2.mcp.sandbox_reconcile import (
+        from seccode.mcp.sandbox_reconcile import (
             DualLedgerReconciler,
             ReconcileFacts,
         )
 
-        from koawa_agent_v2.mcp.docker_endpoint import DockerAdapter
+        from seccode.mcp.docker_endpoint import DockerAdapter
 
         reconciler = DualLedgerReconciler(
             activation=self.activation,

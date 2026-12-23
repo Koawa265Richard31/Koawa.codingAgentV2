@@ -11,21 +11,21 @@ from threading import Barrier
 from typing import TypeAlias
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.authorization.approval_service import (
+from seccode.authorization.approval_service import (
     ApprovalService,
     ApprovalStatus,
 )
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import (
+from seccode.control.event_store import StreamId
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import (
     AgentLoop,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.ledger import (
+from seccode.execution.worker import TurnWorker
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolLedgerError,
@@ -35,7 +35,7 @@ from koawa_agent_v2.ledger import (
     ToolOutcomeBlocked,
     logical_execution_id,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -52,7 +52,7 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.authorization.policy import (
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -63,10 +63,10 @@ from koawa_agent_v2.authorization.policy import (
     SideEffectClass as PolicySideEffectClass,
     canonical_arguments,
 )
-from koawa_agent_v2.recovery import CheckpointStore
-from koawa_agent_v2.tools.errors import ToolRegistryError
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.recovery import CheckpointStore
+from seccode.tools.errors import ToolRegistryError
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
 
 
 StreamScript: TypeAlias = Callable[[ModelRequest], Iterable[ModelStreamEvent]]

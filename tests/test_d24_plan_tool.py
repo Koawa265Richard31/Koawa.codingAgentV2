@@ -6,9 +6,9 @@ import json
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ModelCallRef, ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.model.protocol import ToolCallItem
-from koawa_agent_v2.plan import (
+from seccode.execution.loop import ModelCallRef, ToolExecutionContext, ToolExecutionResult
+from seccode.model.protocol import ToolCallItem
+from seccode.plan import (
     PlanBoard,
     PlanError,
     PlanItem,

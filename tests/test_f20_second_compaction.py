@@ -10,14 +10,14 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.editing.tools import build_coding_tool_registry
-from koawa_agent_v2.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop
+from seccode.execution.worker import TurnWorker
+from seccode.editing.tools import build_coding_tool_registry
+from seccode.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     ModelStreamEvent,
@@ -25,8 +25,8 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     UserMessage,
 )
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.recovery.store import CheckpointStore
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import (
     RecordingToolExecutor,
     ScriptedClient,
@@ -62,7 +62,7 @@ def _turn_facts(store, turn_id):
 
 class RepeatedCompactionMappingTest(unittest.TestCase):
     def test_repeated_compactions_keep_mapping_versions(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-wpa-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-wpa-") as directory:
             store = SqliteEventStore(Path(directory) / "state.sqlite3")
             checkpoints = CheckpointStore(store)
             runtime = ThreadRuntime(store)

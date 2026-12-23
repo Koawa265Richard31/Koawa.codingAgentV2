@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.runtime import release_audit
+from seccode.runtime import release_audit
 from scripts import release_manifest, stability_gate
 
 
@@ -147,7 +147,7 @@ class I9AuditTest(unittest.TestCase):
             self.assertEqual(1, report["active_run_turn_agent"]["recoverable_turns"] if "recoverable_turns" in report["active_run_turn_agent"] else 0)
 
     def test_release_audit_cli_returns_stable_error_without_path(self):
-        from koawa_agent_v2.runtime.cli import main
+        from seccode.runtime.cli import main
 
         with tempfile.TemporaryDirectory() as raw:
             config = Path(raw) / "missing-config.json"
@@ -155,7 +155,7 @@ class I9AuditTest(unittest.TestCase):
             output = io.StringIO()
             with redirect_stdout(output):
                 code = main([
-                    "koawa-agent-v2", "release-audit",
+                    "seccode", "release-audit",
                     "--config", str(config), "--report", str(report),
                 ])
             self.assertEqual(1, code)
@@ -170,14 +170,14 @@ class I9AuditTest(unittest.TestCase):
         import shutil
         import subprocess
 
-        if shutil.which("koawa-agent-v2") is None:
+        if shutil.which("seccode") is None:
             self.skipTest("console_script_not_on_path")
         with tempfile.TemporaryDirectory() as raw:
             config = Path(raw) / "missing-config.json"
             report = Path(raw) / "report.json"
             completed = subprocess.run(
                 [
-                    "koawa-agent-v2", "release-audit",
+                    "seccode", "release-audit",
                     "--config", str(config), "--report", str(report),
                 ],
                 cwd=raw,

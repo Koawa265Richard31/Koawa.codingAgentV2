@@ -13,23 +13,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.messages import MessageKind
-from koawa_agent_v2.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
-from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import UserMessage
-from koawa_agent_v2.recovery import CheckpointStore, RecoveryCoordinator, execution_seed
-from koawa_agent_v2.recovery.context import projection_digest, reduce_execution
-from koawa_agent_v2.recovery.store import RecoverableTurn
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.messages import MessageKind
+from seccode.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from seccode.control.durable_json import canonical_json_bytes_v1
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import UserMessage
+from seccode.recovery import CheckpointStore, RecoveryCoordinator, execution_seed
+from seccode.recovery.context import projection_digest, reduce_execution
+from seccode.recovery.store import RecoverableTurn
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def identity(name: str) -> UUID:
-    return uuid5(NAMESPACE_URL, f"koawa-stability-benchmark-v1:{name}")
+    return uuid5(NAMESPACE_URL, f"seccode-stability-benchmark-v1:{name}")
 
 
 def store_at(path: Path) -> SqliteEventStore:

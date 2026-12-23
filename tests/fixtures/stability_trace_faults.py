@@ -14,14 +14,14 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID
 
-from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.ledger import LedgerExecutor, MANUAL_WRITE_PROFILE, ToolLedgerStore
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem, ToolDefinition
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
-from koawa_agent_v2.telemetry.trace import BestEffortTraceSink, TraceStore
+from seccode.control.durable_json import canonical_json_bytes_v1
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.ledger import LedgerExecutor, MANUAL_WRITE_PROFILE, ToolLedgerStore
+from seccode.model.protocol import ModelCallRef, ToolCallItem, ToolDefinition
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.telemetry.trace import BestEffortTraceSink, TraceStore
 from scripts.stability_benchmark import atomic_json
 from scripts.stability_scenarios import identity, store_at
 

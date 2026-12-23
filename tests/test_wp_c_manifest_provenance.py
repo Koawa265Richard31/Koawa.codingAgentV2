@@ -15,21 +15,21 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.sandbox.test_workspace import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.sandbox.test_workspace import (
     WorkspaceError,
     inputs_unchanged,
     manifest_snapshot,
     prepare_test_workspace,
     validate_manifest,
 )
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.verification.release_contracts import (
     ProfileReleaseContract,
     ReleaseMode,
 )
-from koawa_agent_v2.verification.runner import CommandOutcome, CommandResult
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.runner import CommandOutcome, CommandResult
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 class SnapshotTest(unittest.TestCase):
@@ -114,10 +114,10 @@ class UnstableEvidenceTest(unittest.TestCase):
             return None
 
         def run(self, profile_id, *, progress_guard=None, execution_id=None):
-            from koawa_agent_v2.sandbox.test_workspace import inputs_unchanged
+            from seccode.sandbox.test_workspace import inputs_unchanged
             import hashlib
 
-            base = Path(os.environ["KOAWA_TEST_SCRATCH"]).parent / "candidate"
+            base = Path(os.environ["SECCODE_TEST_SCRATCH"]).parent / "candidate"
             changed = self.mutate(base)
             return CommandResult(
                 profile_id="iso",
@@ -178,8 +178,8 @@ class UnstableEvidenceTest(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
 
-            from koawa_agent_v2.verification.runner import TrustedCommandRunner
-            from koawa_agent_v2.verification.runner import (
+            from seccode.verification.runner import TrustedCommandRunner
+            from seccode.verification.runner import (
                 CommandProfile,
                 RepositoryTrust,
             )

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from koawa_agent_v2.verification.output_policy import (
+from seccode.verification.output_policy import (
     RESULT_WITHHELD,
     HUMAN_REQUIRED,
     ReleaseRule,

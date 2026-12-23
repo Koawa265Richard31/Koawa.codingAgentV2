@@ -6,7 +6,7 @@ closed-vs-open distinction, recent-group anchors, and the corruption detection
 that raises ``CompactionError``.
 
 The two spec-deferred choices are pinned here (see the module docstring of
-``koawa_agent_v2.execution.compaction``):
+``seccode.execution.compaction``):
 
 * a duplicate result for the same ``call_ref`` raises
   ``CompactionError("duplicate_tool_result")`` (contradictory data, fail closed);
@@ -19,14 +19,14 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.compaction import (
+from seccode.execution.compaction import (
     ClosedExecutionGroup,
     CompactionError,
     anchors_are_preserved,
     parse_closed_groups,
     select_compressible,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     InstructionMessage,

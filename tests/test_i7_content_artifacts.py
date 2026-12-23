@@ -8,15 +8,15 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.artifacts import (
+from seccode.agents.graph import AgentError
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.artifacts import (
     ArtifactPackageEntry,
     ArtifactPackageRef,
     ArtifactPackageStore,
     package_from_snapshot,
 )
-from koawa_agent_v2.workspace.content import capture_repository, repository_identity
+from seccode.workspace.content import capture_repository, repository_identity
 
 
 def _git(root: Path, *arguments: str) -> str:
@@ -113,7 +113,7 @@ class I7ArtifactPackageTest(unittest.TestCase):
         artifact_id = uuid4()
         self.store.pin(artifact_id=artifact_id, package=reference, command_id=uuid4())
         events = self.events.read_stream(
-            __import__("koawa_agent_v2.control.event_store", fromlist=["StreamId"]).StreamId(
+            __import__("seccode.control.event_store", fromlist=["StreamId"]).StreamId(
                 "workspace-artifact", artifact_id
             ), after_version=-1, limit=10,
         )

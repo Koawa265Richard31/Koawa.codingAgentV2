@@ -15,11 +15,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.plan.tools import plan_tool_spec
-from koawa_agent_v2.tools.repo_map import repo_map_tool_spec
-from koawa_agent_v2.tools.repository import build_repository_tool_registry
+from seccode.plan.tools import plan_tool_spec
+from seccode.tools.repo_map import repo_map_tool_spec
+from seccode.tools.repository import build_repository_tool_registry
 
-import koawa_agent_v2.runtime.assembly as assembly_module
+import seccode.runtime.assembly as assembly_module
 from tests.test_wiring_memory_plane import _AppFixture
 
 
@@ -57,7 +57,7 @@ class ToolDescriptionSemanticsTest(unittest.TestCase):
     def test_repository_tools_document_repository_root_relative_paths(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-s7-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-s7-") as directory:
             registry = build_repository_tool_registry(Path(directory))
             self.addCleanup(registry.close)
             schemas = {

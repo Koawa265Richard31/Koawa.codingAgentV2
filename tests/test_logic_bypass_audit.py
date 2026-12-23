@@ -12,10 +12,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.mcp.release_rules import build_envelope
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.tools.repository import build_repository_tool_registry
+from seccode.execution.loop import ToolExecutionContext
+from seccode.mcp.release_rules import build_envelope
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.tools.repository import build_repository_tool_registry
 
 
 def _dispatch(registry, call, context):
@@ -26,7 +26,7 @@ class SearchTextIsLiteralTest(unittest.TestCase):
     """Row 5: the query is matched literally, so it cannot be a ReDoS vector."""
 
     def test_search_text_is_literal(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-bypass-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-bypass-") as tmp:
             root = Path(tmp)
             (root / "data.txt").write_text("axxb\nabc\n", encoding="utf-8")
             registry = build_repository_tool_registry(root)
@@ -89,7 +89,7 @@ class PathEscapeRefusedTest(unittest.TestCase):
     """
 
     def test_parent_escape_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-bypass-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-bypass-") as tmp:
             root = Path(tmp, "repo")
             root.mkdir()
             (root / "app.py").write_text("value = 1\n", encoding="utf-8")

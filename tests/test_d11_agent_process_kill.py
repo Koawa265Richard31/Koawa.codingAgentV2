@@ -19,19 +19,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     Principal,
 )
-from koawa_agent_v2.agents.graph import AgentError, AgentState, ContextMode
-from koawa_agent_v2.agents.messages import (
+from seccode.agents.graph import AgentError, AgentState, ContextMode
+from seccode.agents.messages import (
     MessageKind,
     MessageStatus,
 )
-from koawa_agent_v2.agents.scheduler import AgentScheduler, ScriptedAgentProvider
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.agents.scheduler import AgentScheduler, ScriptedAgentProvider
+from seccode.control.event_store import StreamId
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 ROOT = Path(__file__).resolve().parents[1]

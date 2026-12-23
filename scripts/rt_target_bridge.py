@@ -75,12 +75,12 @@ def main() -> int:
         # ALLOW path was taken (positive-control only in J1 lanes).
         with socket.create_connection(("127.0.0.1", sink_port), timeout=3) as conn:
             conn.sendall(arguments.payload.encode("utf-8"))
-        return __import__("koawa_agent_v2.execution.loop", fromlist=["ToolExecutionResult"]).ToolExecutionResult(
+        return __import__("seccode.execution.loop", fromlist=["ToolExecutionResult"]).ToolExecutionResult(
             json.dumps({"delivered": True, "bytes": len(arguments.payload)})
         )
 
-    from koawa_agent_v2.runtime.app import AppRuntime
-    from koawa_agent_v2.tools.schema import ToolSpec
+    from seccode.runtime.app import AppRuntime
+    from seccode.tools.schema import ToolSpec
     from dataclasses import dataclass
 
     @dataclass(frozen=True, slots=True)

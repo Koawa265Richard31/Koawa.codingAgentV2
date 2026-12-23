@@ -6,14 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     Principal,
     terminal_result_identity,
 )
-from koawa_agent_v2.agents.graph import AgentError, AgentState, ContextMode
-from koawa_agent_v2.agents.messages import (
+from seccode.agents.graph import AgentError, AgentState, ContextMode
+from seccode.agents.messages import (
     MESSAGE_RESULT_MAX_INPUT_UTF8_BYTES,
     MESSAGE_RESULT_SUMMARY_MAX_UTF8_BYTES,
     TRUNCATION_MARKER,
@@ -22,13 +22,13 @@ from koawa_agent_v2.agents.messages import (
     canonicalize_result,
     summarize_outcome,
 )
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 class MutableClock:

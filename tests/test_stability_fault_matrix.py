@@ -12,11 +12,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.telemetry.faults import (
+from seccode.agents.graph import AgentError
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.telemetry.faults import (
     FAULT_REGISTRY,
     FAULT_SPECS,
     FaultPointClass,
@@ -24,7 +24,7 @@ from koawa_agent_v2.telemetry.faults import (
     NoOpFaultPort,
     RecordingFaultPort,
 )
-from koawa_agent_v2.workspace.effects import (
+from seccode.workspace.effects import (
     WorkspaceEffectKind,
     WorkspaceEffectResultKind,
     WorkspaceEffectStore,
@@ -73,7 +73,7 @@ class I8FaultRegistryTest(unittest.TestCase):
         catalog = FAULT_SPECS["s4.mcp.list.after_catalog_commit"].expected_event_delta
         self.assertEqual(0, catalog.counters["durable_events"])
         self.assertEqual(1, catalog.counters["catalog_snapshots"])
-        root = Path(__file__).parents[1] / "src" / "koawa_agent_v2"
+        root = Path(__file__).parents[1] / "src" / "seccode"
         from scripts.stability_fault_audit import audit_sites
         audit = audit_sites(root)
         self.assertEqual([], audit["missing"])

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     InstructionMessage,
@@ -28,8 +28,8 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -39,8 +39,8 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
     WorkspaceMode,
 )
-from koawa_agent_v2.runtime.modes.model_context import model_instructions
-from koawa_agent_v2.verification.runner import CommandProfile, RepositoryTrust, TrustedCommandRunner
+from seccode.runtime.modes.model_context import model_instructions
+from seccode.verification.runner import CommandProfile, RepositoryTrust, TrustedCommandRunner
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -282,7 +282,7 @@ class _RepairModel:
 
 class RuntimeAssemblyTest(unittest.TestCase):
     def test_real_assembly_runs_verified_registry_through_policy_and_ledger(self) -> None:
-        with TemporaryDirectory(prefix="koawa-p0-assembly-") as temporary:
+        with TemporaryDirectory(prefix="seccode-p0-assembly-") as temporary:
             base = Path(temporary)
             root = base / "repo"
             root.mkdir()
@@ -380,7 +380,7 @@ class RuntimeAssemblyTest(unittest.TestCase):
                     f"delivery-{len(self.requests)}",
                 )
 
-        with TemporaryDirectory(prefix="koawa-mode-context-") as temporary:
+        with TemporaryDirectory(prefix="seccode-mode-context-") as temporary:
             base = Path(temporary)
             root = base / "repo"
             root.mkdir()
@@ -421,7 +421,7 @@ class RuntimeAssemblyTest(unittest.TestCase):
             operations = []
 
             def run_workspace_fixture(workspace, request, **_kwargs):
-                from koawa_agent_v2.sandbox.workspace_worker import run_request
+                from seccode.sandbox.workspace_worker import run_request
 
                 operations.append((request["operation"], request.get("name")))
                 return run_request(workspace._root, request)
@@ -441,9 +441,9 @@ class RuntimeAssemblyTest(unittest.TestCase):
                 )
 
             with (
-                patch("koawa_agent_v2.runtime.assembly.DockerCommandRunner", run_fixture_tests),
+                patch("seccode.runtime.assembly.DockerCommandRunner", run_fixture_tests),
                 patch(
-                    "koawa_agent_v2.sandbox.workspace_tools.SandboxWorkspaceTools.request",
+                    "seccode.sandbox.workspace_tools.SandboxWorkspaceTools.request",
                     run_workspace_fixture,
                 ),
                 AppRuntime(config, model_client=model) as app,
@@ -532,10 +532,10 @@ class RuntimeAssemblyTest(unittest.TestCase):
 
     def test_non_git_repo_fails_with_clear_code(self) -> None:
         """非 git 目录装配时报 not_a_git_repository，而不是模糊的 runtime_assembly_failed。"""
-        from koawa_agent_v2.runtime.assembly import RuntimeAssemblyError
-        from koawa_agent_v2.runtime.config import RuntimeConfig, PolicyConfig
+        from seccode.runtime.assembly import RuntimeAssemblyError
+        from seccode.runtime.config import RuntimeConfig, PolicyConfig
 
-        with TemporaryDirectory(prefix="koawa-p0-nongit-") as temporary:
+        with TemporaryDirectory(prefix="seccode-p0-nongit-") as temporary:
             base = Path(temporary)
             root = base / "nongit"
             root.mkdir()

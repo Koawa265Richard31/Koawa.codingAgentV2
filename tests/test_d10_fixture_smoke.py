@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.mcp.protocol import (
+from seccode.mcp.protocol import (
     INITIALIZE,
     INITIALIZED_NOTIFICATION,
     MCP_PROTOCOL_VERSION,
@@ -17,7 +17,7 @@ from koawa_agent_v2.mcp.protocol import (
     parse_message,
     request_payload,
 )
-from koawa_agent_v2.mcp.transport import (
+from seccode.mcp.transport import (
     StdioTransport,
     TransportMalformedFrame,
 )
@@ -25,14 +25,14 @@ from koawa_agent_v2.mcp.transport import (
 
 def _fixture_command():
     # I1: absolute interpreter + absolute script; no -m / PATH / PYTHONPATH.
-    from koawa_agent_v2.mcp.transport import spawn_fixture_command
+    from seccode.mcp.transport import spawn_fixture_command
 
     return spawn_fixture_command()
 
 
 def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {
-        "KOAWA_MCP_FIXTURE_PAGE_SIZE": "2",
+        "SECCODE_MCP_FIXTURE_PAGE_SIZE": "2",
     }
     if extra:
         env.update(extra)
@@ -78,10 +78,10 @@ class FixtureSmokeTest(unittest.TestCase):
                 "type": "object", "properties": {}, "required": [],
                 "additionalProperties": False}},
         ]
-        transport = self._open({"KOAWA_MCP_FIXTURE_TOOLS_JSON": json_dumps(tools_json)})
+        transport = self._open({"SECCODE_MCP_FIXTURE_TOOLS_JSON": json_dumps(tools_json)})
         result = self._initialize(transport)
         self.assertEqual(MCP_PROTOCOL_VERSION, result["protocolVersion"])
-        self.assertEqual("koawa-fixture", result["serverInfo"]["name"])
+        self.assertEqual("seccode-fixture", result["serverInfo"]["name"])
 
         transport.send(request_payload(2, TOOLS_LIST, {}))
         first = transport.read(timeout=5)
@@ -117,7 +117,7 @@ class FixtureSmokeTest(unittest.TestCase):
         self.assertIn("beta", seen[11])
 
     def test_throw_on_tool_returns_error(self) -> None:
-        transport = self._open({"KOAWA_MCP_FIXTURE_THROW_ON_TOOL": "fail"})
+        transport = self._open({"SECCODE_MCP_FIXTURE_THROW_ON_TOOL": "fail"})
         self._initialize(transport)
         transport.send(
             request_payload(20, TOOLS_CALL, {"name": "fail", "arguments": {}})
@@ -128,12 +128,12 @@ class FixtureSmokeTest(unittest.TestCase):
         self.assertEqual(-32602, response.error.code)
 
     def test_version_override(self) -> None:
-        transport = self._open({"KOAWA_MCP_FIXTURE_PROTOCOL_VERSION": "2025-03-26"})
+        transport = self._open({"SECCODE_MCP_FIXTURE_PROTOCOL_VERSION": "2025-03-26"})
         result = self._initialize(transport)
         self.assertEqual("2025-03-26", result["protocolVersion"])
 
     def test_malformed_first_frame_is_observable(self) -> None:
-        transport = self._open({"KOAWA_MCP_FIXTURE_MALFORMED_FIRST_FRAME": "garbage"})
+        transport = self._open({"SECCODE_MCP_FIXTURE_MALFORMED_FIRST_FRAME": "garbage"})
         with self.assertRaises(TransportMalformedFrame):
             transport.read(timeout=5)
 

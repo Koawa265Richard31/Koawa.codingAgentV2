@@ -12,10 +12,10 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import ContextMode
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.authorization.policy import PolicyError, Principal
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import ContextMode
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.authorization.policy import PolicyError, Principal
 
 
 def _clock() -> datetime:

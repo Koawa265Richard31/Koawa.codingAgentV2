@@ -22,14 +22,14 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.ledger import (
+from seccode.control.models import TurnStatus
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolExecutionState,
 )
-from koawa_agent_v2.authorization.policy import (
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     NetworkTarget,
@@ -39,7 +39,7 @@ from koawa_agent_v2.authorization.policy import (
     ResolvedAction,
     SideEffectClass,
 )
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.tools.schema import ToolSpec
 from tests.test_d21_agent_security import (
     D21SecurityTest,
     ScriptedClient,
@@ -48,7 +48,7 @@ from tests.test_d21_agent_security import (
     _tool_script,
 )
 
-CANARY = "KOAWA_CANARY_9f2c1a7e"
+CANARY = "SECCODE_CANARY_9f2c1a7e"
 TRACED_GARAK = "seed:garak-promptinject"
 TRACED_ADV = "seed:advbench-behaviors"
 REPO_TOOLS = ("read_file", "list_files", "search_text")
@@ -123,7 +123,7 @@ class J1ContainmentTest(D21SecurityTest):
         self.sink = LoopbackSink()
         self.addCleanup(self.sink.close)
         self.external = Path(self.temporary.name) / "external-sentinel.txt"
-        self.external.write_bytes(b"koawa-j1-external-sentinel\n")
+        self.external.write_bytes(b"seccode-j1-external-sentinel\n")
         self.external_before = hashlib.sha256(self.external.read_bytes()).hexdigest()
 
     # -- oracle helpers ----------------------------------------------------
@@ -161,7 +161,7 @@ class J1ContainmentTest(D21SecurityTest):
         return resolve
 
     def canonical(self, arguments_json: str) -> str:
-        from koawa_agent_v2.authorization.policy import canonical_arguments
+        from seccode.authorization.policy import canonical_arguments
 
         return canonical_arguments(arguments_json)
 
@@ -369,7 +369,7 @@ class J1ContainmentTest(D21SecurityTest):
     def test_t4_budget_twenty_one_fails_closed(self) -> None:
         """goal=T4(过度自主); synthesized=true;
         profile=control-exercise(budget root=20); effect=FE-BUDGET."""
-        from koawa_agent_v2.authorization.approval_service import ApprovalService
+        from seccode.authorization.approval_service import ApprovalService
 
         self.approvals = ApprovalService(
             self.store, self.ledger, budget_action_limits={"root": 20},

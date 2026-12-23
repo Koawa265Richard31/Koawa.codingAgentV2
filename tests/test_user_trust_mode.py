@@ -28,16 +28,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from koawa_agent_v2.approval_decision import (
+from seccode.approval_decision import (
     ApprovalDecision,
     ApprovalSubjectKind,
 )
-from koawa_agent_v2.editing.tools import register_patch_tool
-from koawa_agent_v2.errors import AgentError
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.runtime.modes.user_trust import USER_TRUST_MODE, UserTrustMode
-from koawa_agent_v2.runtime.modes.user_trust_tools import (
+from seccode.editing.tools import register_patch_tool
+from seccode.errors import AgentError
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.runtime.modes.user_trust import USER_TRUST_MODE, UserTrustMode
+from seccode.runtime.modes.user_trust_tools import (
     UserTrustGateChannel,
     UserTrustRuntimeState,
     directory_gate,
@@ -46,24 +46,24 @@ from koawa_agent_v2.runtime.modes.user_trust_tools import (
     tool_surface_gate,
     write_gate,
 )
-from koawa_agent_v2.tools.repository import (
+from seccode.tools.repository import (
     RepositoryToolRegistry,
     register_read_file_tool,
     register_repository_tools,
 )
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.verification.os_file_boundary import (
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.verification.os_file_boundary import (
     BoundaryAvailability,
     HostBoundaryGuardedRunner,
 )
-from koawa_agent_v2.verification.runner import CommandRunnerError
-from koawa_agent_v2.workspace.scope import ScopePathKind
-from koawa_agent_v2.workspace.user_trust_mounts import (
+from seccode.verification.runner import CommandRunnerError
+from seccode.workspace.scope import ScopePathKind
+from seccode.workspace.user_trust_mounts import (
     MountExpansionRequest,
     ReadTarget,
     UserTrustError,
 )
-from koawa_agent_v2.workspace.user_trust_session import (
+from seccode.workspace.user_trust_session import (
     McpCallScope,
     McpExpansionRequest,
     McpGrant,
@@ -835,11 +835,11 @@ class HostBoundaryGateTest(UserTrustModeTestCase):
         )
         script = (
             "import sys\n"
-            "import koawa_agent_v2.verification.os_file_boundary\n"
+            "import seccode.verification.os_file_boundary\n"
             "loaded = sorted(\n"
             "    name for name in sys.modules\n"
-            "    if name == 'koawa_agent_v2.sandbox'\n"
-            "    or name.startswith('koawa_agent_v2.sandbox.')\n"
+            "    if name == 'seccode.sandbox'\n"
+            "    or name.startswith('seccode.sandbox.')\n"
             ")\n"
             "assert not loaded, loaded\n"
         )

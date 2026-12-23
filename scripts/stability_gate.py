@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[1]
 for directory in (REPO, REPO / "src"):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
-from koawa_agent_v2.recovery.redaction import redact_text
+from seccode.recovery.redaction import redact_text
 
 LANES = {
     "pr-fast": ("tests",),
@@ -37,7 +37,7 @@ LANES = {
     "provider-opt-in": ("tests.test_i9_provider_evidence",),
 }
 MANDATORY_LANES = frozenset({"docker", "golden", "mcp", "integration", "soak", "provider-opt-in"})
-PROVIDER_EVIDENCE_ENV = "KOAWA_I9_PROVIDER_EVIDENCE_FILE"
+PROVIDER_EVIDENCE_ENV = "SECCODE_I9_PROVIDER_EVIDENCE_FILE"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DETAIL_LIMIT = 512
 _DETAIL_TRUNCATION_MARKER = "\n...[truncated]...\n"
@@ -267,10 +267,10 @@ def run_lane(
     with warnings.catch_warnings():
         warnings.simplefilter("error", ResourceWarning)
         if lane == "provider-opt-in":
-            with tempfile.TemporaryDirectory(prefix="koawa-i9-provider-") as raw:
+            with tempfile.TemporaryDirectory(prefix="seccode-i9-provider-") as raw:
                 evidence_path = Path(raw) / "evidence.json"
                 previous = os.environ.get(PROVIDER_EVIDENCE_ENV)
-                build_env = "KOAWA_I9_PROVIDER_BUILD_ARTIFACT_DIGEST"
+                build_env = "SECCODE_I9_PROVIDER_BUILD_ARTIFACT_DIGEST"
                 previous_build = os.environ.get(build_env)
                 os.environ[PROVIDER_EVIDENCE_ENV] = str(evidence_path)
                 if build_artifact_digest is None:

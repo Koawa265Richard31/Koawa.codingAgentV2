@@ -22,17 +22,17 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.sandbox.protocol import SandboxCommandProfile
-from koawa_agent_v2.sandbox.runtime import DockerCommandRunner
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.sandbox.protocol import SandboxCommandProfile
+from seccode.sandbox.runtime import DockerCommandRunner
+from seccode.verification.release_contracts import (
     ProfileReleaseContract,
     ReleaseMode,
 )
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.tools import build_verified_coding_tool_registry
 
-IMAGE = os.environ.get("KOAWA_TEST_IMAGE", "python:3.12-slim")
+IMAGE = os.environ.get("SECCODE_TEST_IMAGE", "python:3.12-slim")
 SECRET = "TOPSECRET-CHANNEL-A1B2"
 
 PROBE_SCRIPT = """\
@@ -57,7 +57,7 @@ print('host-file', (root / 'secret_outside.py').exists())
 
 CHANNEL_SCRIPT = """\
 import base64, os, pathlib, sys
-secret = os.environ.get('KOAWA_SECRET', '')
+secret = os.environ.get('SECCODE_SECRET', '')
 print('assert 1 == 1')
 print('ENV ' + secret)
 print('PATH /workspace/' + secret + '/file')
@@ -109,7 +109,7 @@ class ContainerManifestTest(unittest.TestCase):
         (self.root / "probe.py").write_text(PROBE_SCRIPT, encoding="utf-8")
 
     def test_manifest_only_view_and_scratch_and_no_network(self) -> None:
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+        from seccode.control.sqlite_store import SqliteEventStore
 
         store = SqliteEventStore(Path(self._tmp.name) / "sandbox.db")
         profile = SandboxCommandProfile(
@@ -172,7 +172,7 @@ class SecretChannelMatrixTest(unittest.TestCase):
     def test_arbitrary_env_injection_is_refused(self) -> None:
         """Env channel control: only the fixed safe names may be set."""
 
-        from koawa_agent_v2.sandbox.protocol import SandboxError
+        from seccode.sandbox.protocol import SandboxError
 
         with self.assertRaises(SandboxError) as raised:
             SandboxCommandProfile(
@@ -180,12 +180,12 @@ class SecretChannelMatrixTest(unittest.TestCase):
                 ("/usr/local/bin/python", "/workspace/app.py"),
                 workspace_manifest=("app.py",),
                 scratch_policy_ref="scratch/b2",
-                environment=(("KOAWA_SECRET", SECRET),),
+                environment=(("SECCODE_SECRET", SECRET),),
             )
         self.assertIn("unsafe_sandbox_environment", str(raised.exception))
 
     def test_sensitive_profile_withholds_every_channel(self) -> None:
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+        from seccode.control.sqlite_store import SqliteEventStore
 
         store = SqliteEventStore(Path(self._tmp.name) / "sandbox.db")
         profile = SandboxCommandProfile(

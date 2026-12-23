@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.runtime.cli import doctor_command, run_command, status_command
+from seccode.agents.graph import AgentError
+from seccode.runtime.cli import doctor_command, run_command, status_command
 
 
 class D15CliTest(unittest.TestCase):
@@ -33,11 +33,11 @@ class D15CliTest(unittest.TestCase):
     def test_cli_entry_points_are_dispatch_contract_safe(self) -> None:
         # The CLI worker routes the patch through Registry -> Policy -> Ledger;
         # the raw registry would reject the call once policy-bound (D9 contract).
-        from koawa_agent_v2.ledger import LedgerExecutor
-        from koawa_agent_v2.tools.registry import ToolRegistry
-        from koawa_agent_v2.tools.errors import ToolRegistryError
-        from koawa_agent_v2.execution.loop import ToolExecutionContext
-        from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
+        from seccode.ledger import LedgerExecutor
+        from seccode.tools.registry import ToolRegistry
+        from seccode.tools.errors import ToolRegistryError
+        from seccode.execution.loop import ToolExecutionContext
+        from seccode.model.protocol import ModelCallRef, ToolCallItem
         from uuid import uuid4
 
         registry = ToolRegistry()
@@ -56,8 +56,8 @@ class D15CliTest(unittest.TestCase):
         self.assertEqual("policy_authorization_required", raised.exception.code)
 
     def test_dispatch_contract_mcp_entry(self) -> None:
-        from koawa_agent_v2.mcp.tool_binding import bind_catalog, build_mcp_registry
-        from koawa_agent_v2.tools.errors import ToolRegistryError
+        from seccode.mcp.tool_binding import bind_catalog, build_mcp_registry
+        from seccode.tools.errors import ToolRegistryError
 
         catalog = bind_catalog(
             "server",
@@ -83,8 +83,8 @@ class D15CliTest(unittest.TestCase):
         adapter = build_mcp_registry(DummySession(), catalog)
         adapter.bind_policy_authority(object())
         model_turn_id = __import__("uuid").uuid4()
-        from koawa_agent_v2.execution.loop import ToolExecutionContext
-        from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
+        from seccode.execution.loop import ToolExecutionContext
+        from seccode.model.protocol import ModelCallRef, ToolCallItem
 
         call = ToolCallItem(0, "item", "call", "server__echo", "{}")
         context = ToolExecutionContext(
@@ -104,9 +104,9 @@ class D15CliTest(unittest.TestCase):
         self.assertEqual("completed", reloaded["turns"][0]["status"])
 
     def test_resume_and_cancel_commands(self) -> None:
-        from koawa_agent_v2.runtime.cli import cancel_command, resume_command
-        from koawa_agent_v2.control.runtime import ThreadRuntime
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+        from seccode.runtime.cli import cancel_command, resume_command
+        from seccode.control.runtime import ThreadRuntime
+        from seccode.control.sqlite_store import SqliteEventStore
 
         store = SqliteEventStore(self.db)
         runtime = ThreadRuntime(store, actor="resume")

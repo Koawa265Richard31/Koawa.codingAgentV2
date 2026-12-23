@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.approval_decision import (
+from seccode.approval_decision import (
     ApprovalDecision,
     ApprovalSubjectKind,
 )
-from koawa_agent_v2.workspace.scope import (
+from seccode.workspace.scope import (
     ReadScope,
     ScopeError,
     ScopeExpansionRequest,

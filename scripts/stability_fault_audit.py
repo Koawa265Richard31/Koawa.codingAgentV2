@@ -5,7 +5,7 @@ import ast
 import json
 from pathlib import Path
 
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, FaultPoint, _FACT_KEYS
+from seccode.telemetry.faults import FAULT_SPECS, FaultPoint, _FACT_KEYS
 
 
 def production_files(root: Path):
@@ -73,7 +73,7 @@ def constant_patch(root: Path) -> tuple[str, list[str]]:
         if not any(isinstance(node, ast.ImportFrom) and any(alias.name == "FaultPoint" for alias in node.names)
                    for node in ast.walk(tree)):
             patch.extend(["@@", " from __future__ import annotations",
-                          "+from koawa_agent_v2.telemetry.faults import FaultPoint"])
+                          "+from seccode.telemetry.faults import FaultPoint"])
         for line_number, positions in sorted(replacements.items()):
             old = lines[line_number - 1]
             new = old.encode("utf-8")
@@ -86,6 +86,6 @@ def constant_patch(root: Path) -> tuple[str, list[str]]:
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parents[1] / "src/koawa_agent_v2"
+    root = Path(__file__).resolve().parents[1] / "src/seccode"
     patch, files = constant_patch(root)
     print(json.dumps({"patch": patch, "files": files}))

@@ -13,10 +13,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     FinishReason,
@@ -27,9 +27,9 @@ from koawa_agent_v2.model.protocol import (
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.recovery.execution import DurableExecutionRecorder
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.runtime.turn_conclusion import (
+from seccode.recovery.execution import DurableExecutionRecorder
+from seccode.recovery.store import CheckpointStore
+from seccode.runtime.turn_conclusion import (
     CONCLUSION_EVENT_TYPE,
     TurnConclusion,
     TurnConclusionError,

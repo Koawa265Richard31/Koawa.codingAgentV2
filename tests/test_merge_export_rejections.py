@@ -16,10 +16,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.editing.protocol import PatchLimits, parse_patch_document
-from koawa_agent_v2.editing.transaction import AtomicPatchWorkspace
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.workspace.merge import (
+from seccode.editing.protocol import PatchLimits, parse_patch_document
+from seccode.editing.transaction import AtomicPatchWorkspace
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.workspace.merge import (
     MergeError,
     export_patch,
     export_worktree_patch,

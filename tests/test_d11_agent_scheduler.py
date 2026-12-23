@@ -7,14 +7,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentState, ContextMode
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentState, ContextMode
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.scheduler import (
     AgentScheduler,
     ScriptedAgentProvider,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 class MutableClock:
@@ -323,7 +323,7 @@ class D11AgentSchedulerTest(unittest.TestCase):
         self.assertEqual(AgentState.WAITING, result.state)
         waiting = fresh_control.graph.load(worker.agent_id)
         mid = waiting.blocking_message_ids[0]
-        from koawa_agent_v2.agents.control import Principal
+        from seccode.agents.control import Principal
         fresh_control.requeue_message(
             worker.agent_id,
             mid,
@@ -363,7 +363,7 @@ class D11AgentSchedulerTest(unittest.TestCase):
         self.assertEqual(AgentState.WAITING, result.state)
         waiting = fresh_control.graph.load(worker.agent_id)
         mid = waiting.blocking_message_ids[0]
-        from koawa_agent_v2.agents.control import Principal
+        from seccode.agents.control import Principal
         fresh_control.cancel_message(
             worker.agent_id,
             mid,
@@ -382,7 +382,7 @@ class D11AgentSchedulerTest(unittest.TestCase):
         )
 
     def test_cancel_requested_late_result_terminates_cancelled_with_real_digest(self) -> None:
-        from koawa_agent_v2.agents.control import Principal
+        from seccode.agents.control import Principal
         scheduler = self._scheduler({"task": "ok"})
         worker = self._spawn("task")
         self.control.send_message(

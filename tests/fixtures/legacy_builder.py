@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.schema import _LEGACY_D6_DDL, _V1_DDL, _statements
+from seccode.control.schema import _LEGACY_D6_DDL, _V1_DDL, _statements
 
 
 def build_legacy_database(

@@ -8,20 +8,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.mcp.activation import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.mcp.activation import (
     ActivationService,
     process_start_scope,
     resolve_launch_identity,
 )
-from koawa_agent_v2.mcp.docker_endpoint import DockerAdapter
-from koawa_agent_v2.mcp.launcher import SandboxedLauncher
-from koawa_agent_v2.runtime.config import (
+from seccode.mcp.docker_endpoint import DockerAdapter
+from seccode.mcp.launcher import SandboxedLauncher
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
 )
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.sandbox.runtime import (
     AllocationState,
     SandboxAllocationStore,
 )
@@ -185,7 +185,7 @@ class LauncherChainTest(unittest.TestCase):
         endpoint.terminate_tree(deadline=time.monotonic() + 10.0)
         self.assertEqual({}, self.docker.containers)
         # ticket replay is refused (one-time)
-        from koawa_agent_v2.mcp.activation import McpActivationError
+        from seccode.mcp.activation import McpActivationError
 
         with self.assertRaises(McpActivationError):
             launcher.launch(ticket)
@@ -193,7 +193,7 @@ class LauncherChainTest(unittest.TestCase):
     def test_identity_drift_refused_before_any_create(self) -> None:
         config = self._config()
         ticket, _identity = self._ticket_for(config)
-        from koawa_agent_v2.mcp.activation import (
+        from seccode.mcp.activation import (
             McpActivationError,
             resolve_launch_identity as _r,
         )
@@ -234,8 +234,8 @@ class LauncherChainTest(unittest.TestCase):
             sandbox_store=self.sandbox,
             docker_adapter=self.docker,
         )
-        from koawa_agent_v2.mcp.activation import McpActivationError
-        from koawa_agent_v2.sandbox.runtime import SandboxError
+        from seccode.mcp.activation import McpActivationError
+        from seccode.sandbox.runtime import SandboxError
 
         with self.assertRaises((McpActivationError, SandboxError)) as raised:
             launcher.launch(ticket)
@@ -249,7 +249,7 @@ class LauncherChainTest(unittest.TestCase):
 
 
 def _plan_of(config: McpServerConfig, base: Path):
-    from koawa_agent_v2.mcp.activation import stage_code_artifacts
+    from seccode.mcp.activation import stage_code_artifacts
 
     return stage_code_artifacts(
         config, base_dir=base, staging_root=base / "staging",

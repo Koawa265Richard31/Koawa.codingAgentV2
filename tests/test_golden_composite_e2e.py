@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.sandbox.runtime import DockerSandboxDoctor
+from seccode.sandbox.runtime import DockerSandboxDoctor
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,10 +269,10 @@ class GoldenCompositeE2ETest(unittest.TestCase):
         from datetime import datetime, timezone
         from uuid import uuid4
 
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata, NewEvent, StreamId, StreamWrite,
         )
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+        from seccode.control.sqlite_store import SqliteEventStore
 
         old_db = os.environ.get("GOLDEN_DB")
         old_repo = os.environ.get("GOLDEN_REPO")

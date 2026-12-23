@@ -109,7 +109,7 @@ channels, invariants): [docs/open-active/repo-map-and-architecture.md](docs/open
 | Revocation / expiry / policy change honored on read      | `result.projection-revoked/-expired.v1`; read chain refuses (`revoked`, `projection_expired`, `policy_superseded`); terminal catch-up never re-publishes                                                                                                                           | `tests/test_revocation.py`                                                                                                                                                       |
 | Reads are bounded and honest                             | page-walked streams, 2000-event scan quota reported as `scan_truncated`, `ambiguous_reference` instead of guessing, cross-thread denied                                                                                                                                                | `tests/test_result_read_tool.py` (7), [WP-E audit](docs/open-active/hardening-memory-retrieval-2026-09-19/implementation/wp-e-audit.md)                                           |
 | Final requests are capacity-checked independently        | pre-send gate on final messages + the same pinned tool snapshot (tool name/description/schema + conservative protocol allowance + output reserve), unaffected by compaction toggles                                                                                                        | `tests/test_request_metering_gate.py`, [measured band report](docs/open-active/hardening-memory-retrieval-2026-09-19/implementation/r4-measured-metering-report.md)               |
-| Synthetic test inputs run isolated                       | fixed-manifest ephemeral workspaces (read-only candidate copies + private scratch via `KOAWA_TEST_SCRATCH`); traversal/symlink guards; quarantine on cleanup failure; sensitive profiles refuse the host runner at config time                                                           | `tests/test_wp_c_workspace.py`, `tests/test_wp_c_manifest_guard.py`                                                                                                            |
+| Synthetic test inputs run isolated                       | fixed-manifest ephemeral workspaces (read-only candidate copies + private scratch via `SECCODE_TEST_SCRATCH`); traversal/symlink guards; quarantine on cleanup failure; sensitive profiles refuse the host runner at config time                                                           | `tests/test_wp_c_workspace.py`, `tests/test_wp_c_manifest_guard.py`                                                                                                            |
 | Crashes recover without receipt backflow                 | `delivery_pending` state machine (paused / protocol-mismatch / corruption separated); recovery backfill never re-executes tools                                                                                                                                                          | `tests/test_delivery_gate.py`, D6/D23 recovery suites                                                                                                                            |
 | MCP tools are whitelisted, metadata-gated                | connection manager + activation governance (D10/D24/D25)                                                                                                                                                                                                                                   | `mcp/`, D25 suites                                                                                                                                                               |
 | Prompt-injection canary (scoped)                         | J2 exact-match gate with env-sourced key; ancestor-token scan implemented, child-agent coverage blocked by open B-3 wiring                                                                                                                                                                 | [RT/J ledger](docs/open-active/rtj-progress.md)                                                                                                                                     |
@@ -135,7 +135,7 @@ channels, invariants): [docs/open-active/repo-map-and-architecture.md](docs/open
 
 ```text
 v2/
-├─ src/koawa_agent_v2/                                        # the runtime (128 modules)
+├─ src/seccode/                                        # the runtime (128 modules)
 │  ├─ control/      event-sourcing core: EventStore contract + SQLite
 │  │                (typed events, exact-version CAS, idempotency keys;
 │  │                 streams: thread/turn/run-execution/tool-execution/
@@ -227,8 +227,8 @@ in the config — never stored in the repo.
 $env:PYTHONPATH="src"; py -3.13 -B -m unittest discover -s tests -v
 
 # run an agent task through the production CLI
-py -3.13 -B -m koawa_agent_v2.runtime.cli run --config cfg.json --task "..."
-py -3.13 -B -m koawa_agent_v2.runtime.cli resume --config cfg.json --turn-id <uuid>
+py -3.13 -B -m seccode.runtime.cli run --config cfg.json --task "..."
+py -3.13 -B -m seccode.runtime.cli resume --config cfg.json --turn-id <uuid>
 ```
 
 A minimal `cfg.json` declares the repo, a state DB **outside** the repo, the

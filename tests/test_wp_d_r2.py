@@ -16,23 +16,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     EventStoreError,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.model.protocol import InstructionMessage, InstructionRole
-from koawa_agent_v2.retrieval.projection import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop
+from seccode.model.protocol import InstructionMessage, InstructionRole
+from seccode.retrieval.projection import (
     PROJECTION_PUBLISHED_EVENT,
     scan_test_results,
 )
-from koawa_agent_v2.runtime.memory import MemoryConfig
-from koawa_agent_v2.verification.output_policy import POLICY_VERSION
+from seccode.runtime.memory import MemoryConfig
+from seccode.verification.output_policy import POLICY_VERSION
 from tests.test_agent_loop import ScriptedClient, _final_script, _tool_script
 from tests.test_output_policy_gate import _ScriptedRunner
 
@@ -65,7 +65,7 @@ def _publish_projection_fixture(
     """Publish (or register unavailable) one projection for a read-tool
     fixture; shared with tests/test_result_read_tool.py."""
 
-    from koawa_agent_v2.retrieval.projection import ResultProjectionStore
+    from seccode.retrieval.projection import ResultProjectionStore
 
     projections = ResultProjectionStore(store)
     body_ref = {
@@ -101,9 +101,9 @@ def _bind_recorder(store, runtime, thread, queued, running):
     (plan B: test-receipt delivery REQUIRES a durable sink - the loop fails
     closed without one)."""
 
-    from koawa_agent_v2.model.protocol import UserMessage
-    from koawa_agent_v2.recovery.execution import DurableExecutionRecorder
-    from koawa_agent_v2.recovery.store import CheckpointStore
+    from seccode.model.protocol import UserMessage
+    from seccode.recovery.execution import DurableExecutionRecorder
+    from seccode.recovery.store import CheckpointStore
 
     return DurableExecutionRecorder(
         store,
@@ -126,7 +126,7 @@ class InLoopPublicationOrderingTest(unittest.TestCase):
     def test_projection_committed_before_next_model_round(self) -> None:
         if shutil.which("git") is None:
             raise unittest.SkipTest("git is not installed")
-        with TemporaryDirectory(prefix="koawa-wpd-order-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-order-") as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
             Path(repo, "a.py").write_text("y" * 200 + chr(10), encoding="utf-8")
@@ -136,15 +136,15 @@ class InLoopPublicationOrderingTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            from koawa_agent_v2.ledger import (
+            from seccode.ledger import (
                 LedgerExecutor,
                 READ_ONLY_PROFILE,
                 ToolLedgerStore,
             )
-            from koawa_agent_v2.retrieval.projection import (
+            from seccode.retrieval.projection import (
                 make_test_receipt_publisher,
             )
-            from koawa_agent_v2.verification.tools import (
+            from seccode.verification.tools import (
                 build_verified_coding_tool_registry,
             )
 
@@ -231,7 +231,7 @@ class LongStreamScanTest(unittest.TestCase):
     """R2: scan page-walks the full run-execution stream (no 1000 cap)."""
 
     def test_scan_walks_past_first_page(self) -> None:
-        with TemporaryDirectory(prefix="koawa-wpd-long-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-long-") as tmp:
             store = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(store)
             thread = runtime.create_thread("repo")
@@ -294,7 +294,7 @@ class CallIdentityAcrossModelTurnsTest(unittest.TestCase):
     def test_same_call_id_in_two_rounds_publishes_twice(self) -> None:
         if shutil.which("git") is None:
             raise unittest.SkipTest("git is not installed")
-        with TemporaryDirectory(prefix="koawa-wpd-ident-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-ident-") as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
             Path(repo, "a.py").write_text("y" * 200 + chr(10), encoding="utf-8")
@@ -304,15 +304,15 @@ class CallIdentityAcrossModelTurnsTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            from koawa_agent_v2.ledger import (
+            from seccode.ledger import (
                 LedgerExecutor,
                 READ_ONLY_PROFILE,
                 ToolLedgerStore,
             )
-            from koawa_agent_v2.retrieval.projection import (
+            from seccode.retrieval.projection import (
                 make_test_receipt_publisher,
             )
-            from koawa_agent_v2.verification.tools import (
+            from seccode.verification.tools import (
                 build_verified_coding_tool_registry,
             )
 
@@ -401,7 +401,7 @@ class CallIdentityAcrossModelTurnsTest(unittest.TestCase):
                 }),
             )
             # Plan B: both deliveries durably decided, each once.
-            from koawa_agent_v2.retrieval.projection import (
+            from seccode.retrieval.projection import (
                 DELIVERY_DECIDED_EVENT,
             )
 
@@ -424,7 +424,7 @@ class UnverifiedSourceClassificationTest(unittest.TestCase):
     as unverified, distinct from untrusted."""
 
     def test_ledger_read_failure_counts_unverified(self) -> None:
-        with TemporaryDirectory(prefix="koawa-wpd-unver-") as tmp:
+        with TemporaryDirectory(prefix="seccode-wpd-unver-") as tmp:
             real = SqliteEventStore(Path(tmp, "store.db"))
             runtime = ThreadRuntime(real)
             thread = runtime.create_thread("repo")
@@ -486,7 +486,7 @@ class UnverifiedSourceClassificationTest(unittest.TestCase):
             self.assertEqual(0, scan.untrusted)
             self.assertEqual(1, scan.unverified)
 
-            from koawa_agent_v2.retrieval.projection import (
+            from seccode.retrieval.projection import (
                 read_publication_status,
             )
 

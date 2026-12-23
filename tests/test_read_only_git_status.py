@@ -13,18 +13,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from koawa_agent_v2.approval_decision import (
+from seccode.approval_decision import (
     ApprovalDecision,
     ApprovalSubjectKind,
 )
-from koawa_agent_v2.runtime.modes import git_status as git_status_module
-from koawa_agent_v2.runtime.modes.git_status import (
+from seccode.runtime.modes import git_status as git_status_module
+from seccode.runtime.modes.git_status import (
     GitStatusEntry,
     GitStatusLimits,
     GitStatusSummary,
     collect_git_status,
 )
-from koawa_agent_v2.workspace.scope import ReadScope, ScopePathKind
+from seccode.workspace.scope import ReadScope, ScopePathKind
 
 FILE = ScopePathKind.FILE
 GIT = shutil.which("git")

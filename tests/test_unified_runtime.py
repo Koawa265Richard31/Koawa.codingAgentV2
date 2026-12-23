@@ -8,8 +8,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from koawa_agent_v2.mcp import McpSession, StdioTransport, spawn_fixture_command
-from koawa_agent_v2.model.protocol import (
+from seccode.mcp import McpSession, StdioTransport, spawn_fixture_command
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -22,10 +22,10 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.runtime import assembly as assembly_module
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.assembly import RuntimeAssemblyError, assemble_runtime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime import assembly as assembly_module
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.assembly import RuntimeAssemblyError, assemble_runtime
+from seccode.runtime.config import (
     McpServerConfig,
     PolicyConfig,
     ProviderConfig,
@@ -35,7 +35,7 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.runtime.unified import UnifiedAgentRuntime
+from seccode.runtime.unified import UnifiedAgentRuntime
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -177,7 +177,7 @@ class AssemblyOwnershipTest(unittest.TestCase):
     """I1 (doc §3.6/§3.7): idempotent close and reverse-order teardown."""
 
     def _git_repo(self) -> Path:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-i1-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-i1-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()

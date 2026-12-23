@@ -4,7 +4,7 @@ import hashlib
 import json
 import unittest
 
-from koawa_agent_v2.editing.protocol import (
+from seccode.editing.protocol import (
     AddFileChange,
     DeleteFileChange,
     NewlineStyle,
@@ -16,7 +16,7 @@ from koawa_agent_v2.editing.protocol import (
     encode_add,
     parse_patch_document,
 )
-from koawa_agent_v2.tools.errors import ToolConfigurationError
+from seccode.tools.errors import ToolConfigurationError
 
 
 def _json(document: object) -> str:
@@ -208,7 +208,7 @@ class PatchProtocolTest(unittest.TestCase):
 
 
 def change_operation(value: str):
-    from koawa_agent_v2.editing.protocol import PatchOperation
+    from seccode.editing.protocol import PatchOperation
 
     return PatchOperation(value)
 

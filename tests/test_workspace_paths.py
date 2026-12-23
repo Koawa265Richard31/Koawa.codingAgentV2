@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.tools.workspace import (
+from seccode.tools.workspace import (
     WorkspaceEntryKind,
     WorkspacePathError,
     WorkspacePathResolver,

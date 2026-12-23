@@ -7,12 +7,12 @@ from dataclasses import FrozenInstanceError, dataclass
 from typing import TypeAlias
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import (
+from seccode.execution.loop import (
     AgentLoop,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -29,9 +29,9 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.tools.errors import ToolConfigurationError
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.tools.errors import ToolConfigurationError
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
 
 
 StreamScript: TypeAlias = Callable[[ModelRequest], Iterable[ModelStreamEvent]]

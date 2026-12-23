@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from koawa_agent_v2.workspace.merge import (
+from seccode.workspace.merge import (
     MergeError,
     MergeLimits,
     MergeRequest,

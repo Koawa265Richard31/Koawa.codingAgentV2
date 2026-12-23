@@ -10,13 +10,13 @@ from uuid import uuid4
 
 # J2 §8.4 fault-injection contracts (rescanned via Edit): response-loss
 # idempotency, restart stickiness, action/policy drift subjects.
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.security.state import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.security.state import (
     POLICY_ESCALATED_EVENT,
     SECURITY_SIGNAL_EVENT,
     SecurityStateStore,
@@ -117,7 +117,7 @@ class ActionDriftTest(unittest.TestCase):
             close()
 
     def test_drift_creates_new_subject_not_reuse(self) -> None:
-        from koawa_agent_v2.security.state import escalation_id
+        from seccode.security.state import escalation_id
 
         original = escalation_id(self.execution_id, "a" * 64, "policy-v1")
         drifted = escalation_id(self.execution_id, "b" * 64, "policy-v1")

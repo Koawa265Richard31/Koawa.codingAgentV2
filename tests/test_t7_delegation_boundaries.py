@@ -23,13 +23,13 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.messages import (
+from seccode.agents.messages import (
     MessageKind,
     MessageRecord,
     MessageStatus,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.security import SecurityGate, derive_canary_token
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.security import SecurityGate, derive_canary_token
 
 KEY = b"t7-boundary-pinning-key"
 

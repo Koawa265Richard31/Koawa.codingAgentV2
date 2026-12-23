@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.mcp.activation import resolve_launch_identity
-from koawa_agent_v2.runtime.config import (
+from seccode.mcp.activation import resolve_launch_identity
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
@@ -89,7 +89,7 @@ class SandboxConfigValidationTest(unittest.TestCase):
         with self.assertRaises(RuntimeConfigError) as raised:
             _sandboxed(read_only_mounts=(("/tmp/x", "/data"),))
         self.assertEqual("mcp_sandbox_zero_mounts_required", raised.exception.args[0])
-        from koawa_agent_v2.runtime.config import McpCodeArtifact
+        from seccode.runtime.config import McpCodeArtifact
 
         with self.assertRaises(RuntimeConfigError) as raised:
             _sandboxed(code_artifacts=(McpCodeArtifact("bundle", 1),))
@@ -198,7 +198,7 @@ class SandboxLaunchIdentityTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_identity_built_without_any_host_lookup(self) -> None:
-        import koawa_agent_v2.mcp.activation as activation
+        import seccode.mcp.activation as activation
 
         original = activation._resolve_executable
 

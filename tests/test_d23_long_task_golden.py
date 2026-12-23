@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopLimits
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop, AgentLoopLimits
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ModelCallRef,
@@ -32,10 +32,10 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     UserMessage,
 )
-from koawa_agent_v2.recovery.context import reduce_execution
-from koawa_agent_v2.recovery.execution import DurableExecutionRecorder
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.recovery.context import reduce_execution
+from seccode.recovery.execution import DurableExecutionRecorder
+from seccode.recovery.store import CheckpointStore
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import (
     READ_FILE,
     RecordingToolExecutor,
@@ -80,7 +80,7 @@ class GoldenRecorderSink:
 
     def compact(self, **kwargs):
         self.epochs += 1
-        from koawa_agent_v2.recovery.execution import context_document
+        from seccode.recovery.execution import context_document
         replacement = kwargs["replacement"]
         if not isinstance(replacement, dict):
             replacement = context_document(replacement)
@@ -208,7 +208,7 @@ class GoldenCompactionTest(unittest.TestCase):
 
 class ToolExecutionResultOK:
     def __init__(self):
-        from koawa_agent_v2.execution.loop import ToolExecutionResult
+        from seccode.execution.loop import ToolExecutionResult
         self._value = ToolExecutionResult('{"ok": true, "lines": []}')
 
     def __call__(self, call, context=None):

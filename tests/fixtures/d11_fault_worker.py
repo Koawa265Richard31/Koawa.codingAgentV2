@@ -15,15 +15,15 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     Principal,
 )
-from koawa_agent_v2.agents.graph import AgentState, ContextMode
-from koawa_agent_v2.agents.messages import MessageKind
-from koawa_agent_v2.agents.scheduler import AgentScheduler, ScriptedAgentProvider
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.agents.graph import AgentState, ContextMode
+from seccode.agents.messages import MessageKind
+from seccode.agents.scheduler import AgentScheduler, ScriptedAgentProvider
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 DATABASE = Path(sys.argv[1])

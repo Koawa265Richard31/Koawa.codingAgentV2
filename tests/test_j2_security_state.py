@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.security import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.security import (
     ESCALATION_GRANTED,
     ESCALATION_PENDING,
     POLICY_ESCALATED_EVENT,
@@ -75,12 +75,12 @@ class SecurityStateStoreTest(unittest.TestCase):
     def test_grant_then_consumed_sticky_chain(self) -> None:
         from datetime import datetime, timezone
 
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata,
             NewEvent,
             StreamWrite,
         )
-        from koawa_agent_v2.security.state import security_stream
+        from seccode.security.state import security_stream
 
         self.state.propose(
             self.execution_id,

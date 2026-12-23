@@ -7,16 +7,16 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.workspace.container import (
+from seccode.workspace.container import (
     DockerContainerRunner,
     InjectedContainerRunner,
 )
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.workspace.store import AgentWorkspaceStore
-from koawa_agent_v2.workspace.integration import Artifact, ArtifactIntegrator
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.sandbox.runtime import DockerSandboxDoctor
-from koawa_agent_v2.workspace.worktree import WorktreeManager
+from seccode.agents.graph import AgentError
+from seccode.workspace.store import AgentWorkspaceStore
+from seccode.workspace.integration import Artifact, ArtifactIntegrator
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.sandbox.runtime import DockerSandboxDoctor
+from seccode.workspace.worktree import WorktreeManager
 
 
 IMAGE_ID = "sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a"

@@ -9,7 +9,7 @@
    或把符号名作为字符串实参传给可执行调用（本仓的 ``_require_callable(session,
    "write_back")`` / ``getattr(facade, "finalize_workspace_write")`` 动态分派
    写法）。后者仍要求出现在调用实参里，因此不会把 docstring/注释当成接线；
-   只读 ``src/koawa_agent_v2``，排除 ``tests/``，防止「测试有、生产没有」。
+   只读 ``src/seccode``，排除 ``tests/``，防止「测试有、生产没有」。
 
 ``workspace_write`` 的交付三件套（``prepare_child`` / ``write_back`` /
 ``egress_policy``）另有单独断言；缺失时直接列出缺失符号，便于接线单定位。
@@ -23,13 +23,13 @@ import inspect
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.runtime.modes import (
+from seccode.runtime.modes import (
     read_only,
     sandbox_write,
     user_trust,
     workspace_write,
 )
-from koawa_agent_v2.runtime.modes.wiring import (
+from seccode.runtime.modes.wiring import (
     ModeWiring,
     WiringCall,
     WiringError,
@@ -39,7 +39,7 @@ from koawa_agent_v2.runtime.modes.wiring import (
 )
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
-PACKAGE_ROOT = SOURCE_ROOT / "koawa_agent_v2"
+PACKAGE_ROOT = SOURCE_ROOT / "seccode"
 
 #: 档位模块与其唯一类：类上必须有只读 ``wiring`` property。
 MODE_MODULES = (
@@ -231,17 +231,17 @@ class WiringValidationTest(unittest.TestCase):
 
     def _call(self) -> WiringCall:
         return WiringCall(
-            source_module="koawa_agent_v2.runtime.modes.read_only",
+            source_module="seccode.runtime.modes.read_only",
             symbol="ReadOnlyMode",
-            caller_module="koawa_agent_v2.runtime.assembly",
+            caller_module="seccode.runtime.assembly",
         )
 
     def test_self_reference_is_rejected(self) -> None:
         with self.assertRaises(WiringError) as raised:
             WiringCall(
-                source_module="koawa_agent_v2.runtime.modes.read_only",
+                source_module="seccode.runtime.modes.read_only",
                 symbol="ReadOnlyMode",
-                caller_module="koawa_agent_v2.runtime.modes.read_only",
+                caller_module="seccode.runtime.modes.read_only",
             )
         self.assertEqual("wiring_self_reference", raised.exception.code)
 
@@ -261,9 +261,9 @@ class WiringValidationTest(unittest.TestCase):
             with self.subTest(symbol=symbol):
                 with self.assertRaises(WiringError) as raised:
                     WiringCall(
-                        source_module="koawa_agent_v2.runtime.modes.read_only",
+                        source_module="seccode.runtime.modes.read_only",
                         symbol=symbol,
-                        caller_module="koawa_agent_v2.runtime.assembly",
+                        caller_module="seccode.runtime.assembly",
                     )
                 self.assertEqual("invalid_wiring_symbol", raised.exception.code)
 

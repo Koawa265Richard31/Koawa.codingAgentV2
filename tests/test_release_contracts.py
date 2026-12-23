@@ -14,17 +14,17 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.verification.release_contracts import (
     ProfileContractError,
     ProfileReleaseContract,
     ReleaseMode,
     build_receipt,
     effective_release_mode,
 )
-from koawa_agent_v2.verification.runner import CommandOutcome, CommandResult
-from koawa_agent_v2.verification.tools import (
+from seccode.verification.runner import CommandOutcome, CommandResult
+from seccode.verification.tools import (
     build_verified_coding_tool_registry,
 )
 
@@ -41,7 +41,7 @@ class _RuleRunner:
 
     def validate_profile(self, profile_id: str) -> None:
         if self._contract is None or self._contract.profile_id != profile_id:
-            from koawa_agent_v2.verification.runner import CommandRunnerError
+            from seccode.verification.runner import CommandRunnerError
 
             raise CommandRunnerError("unknown_command_profile")
 

@@ -12,10 +12,10 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID
 
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.schema import register_fault_hook
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.schema import register_fault_hook
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
 from scripts.stability_benchmark import atomic_json
 from scripts.stability_scenarios import event_digest, identity, store_at
 

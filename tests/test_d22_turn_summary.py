@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -20,10 +20,10 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.model.openai_client import OpenAICompatibleClientError
-from koawa_agent_v2.runtime.cli import _collect_changed_files
-from koawa_agent_v2.runtime.config import RuntimeConfigError
-from koawa_agent_v2.runtime.turn_summary import build_turn_summary, summarize_with_model
+from seccode.model.openai_client import OpenAICompatibleClientError
+from seccode.runtime.cli import _collect_changed_files
+from seccode.runtime.config import RuntimeConfigError
+from seccode.runtime.turn_summary import build_turn_summary, summarize_with_model
 
 
 class TurnSummaryBuildTest(unittest.TestCase):
@@ -141,21 +141,21 @@ class FallbackSummaryModelConfigTest(unittest.TestCase):
         return target, base
 
     def test_field_parses(self) -> None:
-        from koawa_agent_v2.runtime.config import load_runtime_config
+        from seccode.runtime.config import load_runtime_config
 
         target, _ = self._write_config(fallback="Qwen/Qwen3.5-4B")
         config = load_runtime_config(target)
         self.assertEqual("Qwen/Qwen3.5-4B", config.fallback_summary_model)
 
     def test_field_absent_is_none(self) -> None:
-        from koawa_agent_v2.runtime.config import load_runtime_config
+        from seccode.runtime.config import load_runtime_config
 
         target, _ = self._write_config(fallback=None)
         config = load_runtime_config(target)
         self.assertIsNone(config.fallback_summary_model)
 
     def test_control_chars_rejected(self) -> None:
-        from koawa_agent_v2.runtime.config import load_runtime_config
+        from seccode.runtime.config import load_runtime_config
 
         target, _ = self._write_config(fallback="bad\x00model")
         with self.assertRaises(RuntimeConfigError) as raised:
@@ -163,7 +163,7 @@ class FallbackSummaryModelConfigTest(unittest.TestCase):
         self.assertEqual("invalid_fallback_summary_model", raised.exception.code)
 
     def test_long_value_rejected(self) -> None:
-        from koawa_agent_v2.runtime.config import load_runtime_config
+        from seccode.runtime.config import load_runtime_config
 
         target, _ = self._write_config(fallback="m" * 300)
         with self.assertRaises(RuntimeConfigError):

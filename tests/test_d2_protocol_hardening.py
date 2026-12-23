@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError, ToolExecutionResult
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError, ToolExecutionResult
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     FinishReason,
@@ -30,12 +30,12 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import assemble_model_stream
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.model.openai_client import _request_body
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.model.stream import assemble_model_stream
+from seccode.control.models import TurnStatus
+from seccode.model.openai_client import _request_body
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.worker import TurnWorker
 
 
 def _header(

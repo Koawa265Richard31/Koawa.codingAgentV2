@@ -6,22 +6,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
-from koawa_agent_v2.control.models import (
+from seccode.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from seccode.control.models import (
     CompletionEvidenceRef,
     InvalidTransition,
     LegacyRunState,
     RunStatus,
     TurnStatus,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.truth import RuntimeTruthVerifier
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.truth import RuntimeTruthVerifier
 
 
 class I7RunTruthTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-i7-run-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-i7-run-")
         self.addCleanup(temporary.cleanup)
         self.store = SqliteEventStore(Path(temporary.name) / "events.sqlite3")
         self.runtime = ThreadRuntime(self.store, actor="i7-test")

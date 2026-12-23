@@ -10,18 +10,18 @@ from collections import deque
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.verification.finalization import VerificationError, VerificationLimits
-from koawa_agent_v2.verification.runner import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext
+from seccode.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.verification.finalization import VerificationError, VerificationLimits
+from seccode.verification.runner import (
     CommandOutcome,
     CommandResult,
     CommandRunnerError,
 )
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -108,7 +108,7 @@ class _ScriptedRunner:
 
 class D5RequiredProfilesTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-d5-required-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-d5-required-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         (self.root / "app.py").write_text("value = 1\n", encoding="utf-8")

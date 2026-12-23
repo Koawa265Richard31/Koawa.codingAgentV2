@@ -17,7 +17,7 @@ import datetime as _dt
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "src" / "koawa_agent_v2"
+SRC = ROOT / "src" / "seccode"
 OUT = ROOT / "docs" / "note" / "module-map-detailed.md"
 
 MAX_DOC = 110

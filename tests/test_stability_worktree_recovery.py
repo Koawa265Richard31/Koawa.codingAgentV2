@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.telemetry.faults import InjectedFault, RecordingFaultPort
-from koawa_agent_v2.workspace.effects import WorkspaceEffectKind, workspace_effect_id
+from seccode.agents.graph import AgentError
+from seccode.telemetry.faults import InjectedFault, RecordingFaultPort
+from seccode.workspace.effects import WorkspaceEffectKind, workspace_effect_id
 from scripts.stability_scenarios import event_digest, identity
 from tests.fixtures.stability_worktree_faults import manager_at, setup_repository, WORKTREE_POINTS
 
@@ -87,7 +87,7 @@ class WorktreeRecoveryTest(unittest.TestCase):
         with self.assertRaises(AgentError) as caught:
             self.manager.reconcile(self.effect_id, expected_version=record.version, base_commit="0" * 40)
         self.assertEqual("workspace_effect_identity_mismatch", caught.exception.code)
-        with patch("koawa_agent_v2.workspace.worktree.repository_identity", return_value="0" * 64):
+        with patch("seccode.workspace.worktree.repository_identity", return_value="0" * 64):
             with self.assertRaises(AgentError):
                 self.manager.reconcile(self.effect_id, expected_version=record.version, base_commit=self.base)
         self.assertEqual(before, event_digest(self.manager.store.event_store))

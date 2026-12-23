@@ -16,34 +16,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.mcp.activation import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.mcp.activation import (
     ActivationService,
     process_start_scope,
     resolve_launch_identity,
 )
-from koawa_agent_v2.mcp.docker_endpoint import DockerAdapter
-from koawa_agent_v2.mcp.sandbox_reconcile import (
+from seccode.mcp.docker_endpoint import DockerAdapter
+from seccode.mcp.sandbox_reconcile import (
     DualLedgerReconciler,
     ReconcileFacts,
     ensure_sandbox_intent,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
 )
-from koawa_agent_v2.sandbox.docker_primitives import (
+from seccode.sandbox.docker_primitives import (
     ContainerSpec,
     create_arguments,
 )
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.sandbox.runtime import (
     AllocationState,
     SandboxAllocationStore,
 )
 
 EVIL = __import__("os").environ.get(
-    "KOAWA_D25_EVIL_IMAGE",
+    "SECCODE_D25_EVIL_IMAGE",
     "sha256:f8767f46249a2820c7933e368bae7f6b16850cbca4a08fdb256ff92bf6c97efe",
 )
 LABELS = (("koawa.managed", "d25-g2"),)
@@ -115,7 +115,7 @@ class RealCrashWindowsTest(unittest.TestCase):
             memory_bytes=134217728,
             pids_limit=32,
             tmpfs_bytes=16777216,
-            container_name=f"koawa-d25-g2-{ticket.allocation_id}",
+            container_name=f"seccode-d25-g2-{ticket.allocation_id}",
             labels=LABELS
             + (
                 ("koawa.mcp.allocation", str(ticket.allocation_id)),
