@@ -19,17 +19,17 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.editing.protocol import (
+from seccode.agents.graph import AgentError
+from seccode.editing.protocol import (
     PatchLimits,
     TextDocument,
     decode_text_document,
     parse_patch_document,
 )
-from koawa_agent_v2.editing.transaction import AtomicPatchWorkspace
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.runtime.child_workspace import (
+from seccode.editing.transaction import AtomicPatchWorkspace
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef
+from seccode.runtime.child_workspace import (
     DEFAULT_MAX_SNAPSHOT_FILES,
     ChildTestRecorder,
     build_child_registry,
@@ -37,13 +37,13 @@ from koawa_agent_v2.runtime.child_workspace import (
     open_child_workspace,
     parent_patch_limits,
 )
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.verification.runner import (
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.verification.runner import (
     CommandProfile,
     RepositoryTrust,
     TrustedCommandRunner,
 )
-from koawa_agent_v2.verification.tools import RunTestArguments
+from seccode.verification.tools import RunTestArguments
 
 
 def _sha(data: bytes) -> str:
@@ -80,7 +80,7 @@ class _WorkspaceCase(unittest.TestCase):
     """临时目录 + 一个被测工作区;``parent_dir`` 用来核对有没有留下半份副本。"""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-child-ws-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-child-ws-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.source = self.base / "source"
@@ -439,7 +439,7 @@ class ExportTest(_WorkspaceCase):
         (workspace.root / "a.txt").write_bytes(b"one\nchild\n")
         from unittest import mock
 
-        import koawa_agent_v2.runtime.child_workspace as module
+        import seccode.runtime.child_workspace as module
 
         real_apply = AtomicPatchWorkspace.apply
         with mock.patch.object(

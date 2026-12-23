@@ -25,29 +25,29 @@ from pathlib import Path
 from unittest.mock import call, patch
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoopCancelled
-from koawa_agent_v2.model.openai_client import (
+from seccode.execution.loop import AgentLoopCancelled
+from seccode.model.openai_client import (
     OpenAICompatibleChatClient,
     OpenAICompatibleClientError,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     ModelRequest,
     TurnCompleted,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import assemble_model_stream
+from seccode.model.stream import assemble_model_stream
 
 
-_ENV_BASE_URL = "KOAWA_I9_PROVIDER_BASE_URL"
-_ENV_MODEL = "KOAWA_I9_PROVIDER_MODEL"
-_ENV_API_KEY = "KOAWA_I9_PROVIDER_API_KEY_ENV"
-_ENV_PROVIDER = "KOAWA_I9_PROVIDER_NAME"
-_ENV_EVIDENCE = "KOAWA_I9_PROVIDER_EVIDENCE_FILE"
-_ENV_BUILD = "KOAWA_I9_PROVIDER_BUILD_ARTIFACT_DIGEST"
-_ENV_TIMEOUT = "KOAWA_I9_PROVIDER_TIMEOUT_PROBE_SECONDS"
-_ENV_REQUEST_TIMEOUT = "KOAWA_I9_PROVIDER_REQUEST_TIMEOUT_SECONDS"
+_ENV_BASE_URL = "SECCODE_I9_PROVIDER_BASE_URL"
+_ENV_MODEL = "SECCODE_I9_PROVIDER_MODEL"
+_ENV_API_KEY = "SECCODE_I9_PROVIDER_API_KEY_ENV"
+_ENV_PROVIDER = "SECCODE_I9_PROVIDER_NAME"
+_ENV_EVIDENCE = "SECCODE_I9_PROVIDER_EVIDENCE_FILE"
+_ENV_BUILD = "SECCODE_I9_PROVIDER_BUILD_ARTIFACT_DIGEST"
+_ENV_TIMEOUT = "SECCODE_I9_PROVIDER_TIMEOUT_PROBE_SECONDS"
+_ENV_REQUEST_TIMEOUT = "SECCODE_I9_PROVIDER_REQUEST_TIMEOUT_SECONDS"
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")

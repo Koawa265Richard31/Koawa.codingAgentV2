@@ -20,26 +20,26 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.mcp.connection_manager import McpSession, McpSessionError
-from koawa_agent_v2.mcp.docker_endpoint import DockerAdapter, DockerEndpointError
-from koawa_agent_v2.mcp.launcher import SandboxedLauncher
-from koawa_agent_v2.mcp.protocol import MCP_PROTOCOL_VERSION
-from koawa_agent_v2.mcp.transport import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.event_store import StreamId
+from seccode.execution.loop import ToolExecutionContext
+from seccode.mcp.connection_manager import McpSession, McpSessionError
+from seccode.mcp.docker_endpoint import DockerAdapter, DockerEndpointError
+from seccode.mcp.launcher import SandboxedLauncher
+from seccode.mcp.protocol import MCP_PROTOCOL_VERSION
+from seccode.mcp.transport import (
     SpawnSpec,
     StdioTransport,
     SystemProcessSpawner,
     TransportMalformedFrame,
 )
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.runtime.assembly import (
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.runtime.assembly import (
     assemble_control_plane,
     assemble_execution_plane,
     preflight_execution_activation,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
@@ -51,18 +51,18 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.sandbox.docker_primitives import ContainerSpec
-from koawa_agent_v2.sandbox.runtime import SandboxAllocationStore
+from seccode.authorization.policy import Decision
+from seccode.sandbox.docker_primitives import ContainerSpec
+from seccode.sandbox.runtime import SandboxAllocationStore
 
 
 REPO = Path(__file__).resolve().parents[1]
-FIXTURE = REPO / "src" / "koawa_agent_v2" / "mcp" / "fixture_server.py"
+FIXTURE = REPO / "src" / "seccode" / "mcp" / "fixture_server.py"
 DIGEST = "sha256:" + "a" * 64
 
 
 def _fixture_command() -> tuple[str, ...]:
-    from koawa_agent_v2.mcp import spawn_fixture_command
+    from seccode.mcp import spawn_fixture_command
 
     return tuple(spawn_fixture_command())
 
@@ -146,7 +146,7 @@ while True:
 
     def test_real_start_hang_fails_and_reaps_transport(self) -> None:
         transport = self._transport(
-            extra_env={"KOAWA_MCP_FIXTURE_INIT_DELAY_MS": "1500"},
+            extra_env={"SECCODE_MCP_FIXTURE_INIT_DELAY_MS": "1500"},
             shutdown=1.0,
         )
         session = McpSession(
@@ -166,7 +166,7 @@ while True:
 
     def test_real_close_hang_is_bounded_and_reported_unknown(self) -> None:
         transport = self._transport(
-            extra_env={"KOAWA_MCP_FIXTURE_SHUTDOWN_HANG_MS": "1500"},
+            extra_env={"SECCODE_MCP_FIXTURE_SHUTDOWN_HANG_MS": "1500"},
             shutdown=0.2,
         )
         session = McpSession("shutdown_hang", transport, request_timeout=2.0)
@@ -196,7 +196,7 @@ while True:
         a helper once the readers end.
         """
         transport = self._transport(
-            extra_env={"KOAWA_MCP_FIXTURE_SHUTDOWN_HANG_MS": "3000"},
+            extra_env={"SECCODE_MCP_FIXTURE_SHUTDOWN_HANG_MS": "3000"},
             shutdown=0.2,
         )
         session = McpSession("shutdown_hang_bound", transport, request_timeout=2.0)
@@ -222,7 +222,7 @@ while True:
 
     def test_close_cancels_inflight_call_at_real_process_boundary(self) -> None:
         transport = self._transport(
-            extra_env={"KOAWA_MCP_FIXTURE_CALL_DELAY_MS": "2000"},
+            extra_env={"SECCODE_MCP_FIXTURE_CALL_DELAY_MS": "2000"},
             shutdown=1.0,
         )
         session = McpSession("cancel_call", transport, request_timeout=5.0)
@@ -393,7 +393,7 @@ class G4AssemblyLifecycleTest(unittest.TestCase):
     """The complete activated sandboxed MCP chain through the real assembly."""
 
     def test_assembly_transport_registry_policy_ledger_and_release(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-d25-g4-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="seccode-d25-g4-") as temporary:
             base = Path(temporary)
             repo = base / "repo"
             repo.mkdir()

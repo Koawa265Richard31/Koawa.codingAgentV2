@@ -7,10 +7,10 @@ import urllib.request
 from unittest.mock import patch
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoopCancelled, CancellationToken
-from koawa_agent_v2.model.protocol import ModelRequest, UserMessage
-from koawa_agent_v2.model import openai_client as client_module
-from koawa_agent_v2.model.openai_client import (
+from seccode.execution.loop import AgentLoopCancelled, CancellationToken
+from seccode.model.protocol import ModelRequest, UserMessage
+from seccode.model import openai_client as client_module
+from seccode.model.openai_client import (
     OpenAICompatibleChatClient,
     OpenAICompatibleClientError,
 )

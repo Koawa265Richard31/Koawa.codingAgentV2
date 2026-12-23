@@ -6,20 +6,20 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     IdempotencyConflict,
     StreamId,
     WrongExpectedVersion,
 )
-from koawa_agent_v2.control.models import (
+from seccode.control.models import (
     CorruptEventStream,
     InvalidTransition,
     ThreadStatus,
     TurnStatus,
     rebuild_turn,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
 
 
 class AdvancingStore:
@@ -511,7 +511,7 @@ class CanonicalTextRuntimeTest(unittest.TestCase):
 
     def test_user_input_is_canonical_before_persist_and_idempotent(self) -> None:
         """Credential/user text is canonical in the event, never the raw form."""
-        from koawa_agent_v2.control.durable_json import canonicalize_text
+        from seccode.control.durable_json import canonicalize_text
 
         raw = "please commit now\r\nsk-abc1234567890xyz"
         expected = canonicalize_text(
@@ -525,7 +525,7 @@ class CanonicalTextRuntimeTest(unittest.TestCase):
 
     def test_canonicalization_is_deterministic_across_retry(self) -> None:
         """Same command + same raw input returns the canonical receipt result."""
-        from koawa_agent_v2.control.durable_json import canonicalize_text
+        from seccode.control.durable_json import canonicalize_text
 
         raw = "run tests now sk-abc1234567890xyz"
         thread = self.runtime.create_thread("repo")
@@ -553,7 +553,7 @@ class CanonicalTextRuntimeTest(unittest.TestCase):
 
     def test_crlf_nfc_multibyte_and_no_text_trimming(self) -> None:
         """CRLF->LF, NFC, multibyte counting; surrounding whitespace preserved."""
-        from koawa_agent_v2.control.durable_json import canonicalize_text
+        from seccode.control.durable_json import canonicalize_text
 
         raw = "  cafe\u0301 fix\r\n\u4e2d\u6587 ok  "
         canon = canonicalize_text(raw, 65_536, name="user_input")
@@ -566,7 +566,7 @@ class CanonicalTextRuntimeTest(unittest.TestCase):
 
     def test_wait_resume_pause_complete_fail_reasons_are_canonical(self) -> None:
         """Every free-text entry point canonicalizes before persist (idempotent)."""
-        from koawa_agent_v2.control.durable_json import canonicalize_text
+        from seccode.control.durable_json import canonicalize_text
 
         _, turn = self.create_thread_and_turn("do the task")
         running = self.runtime.start_turn(turn.turn_id, turn.version)
@@ -618,7 +618,7 @@ class CanonicalTextRuntimeTest(unittest.TestCase):
 
     def test_user_input_over_canonical_limit_is_rejected_content_free(self) -> None:
         """A too-large user input never becomes an event."""
-        from koawa_agent_v2.control.durable_json import (
+        from seccode.control.durable_json import (
             CanonicalTextError,
             CanonicalTextPolicy,
         )

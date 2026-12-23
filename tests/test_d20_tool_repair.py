@@ -6,19 +6,19 @@ import json
 import unittest
 from dataclasses import dataclass
 
-from koawa_agent_v2.editing.protocol import (
+from seccode.editing.protocol import (
     PatchError,
     PatchLimits,
     apply_update,
     parse_patch_document,
 )
-from koawa_agent_v2.tools.errors import (
+from seccode.tools.errors import (
     ToolArgumentError,
     argument_error_result,
     tool_error_result,
 )
-from koawa_agent_v2.tools.registry import _minimal_example
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.tools.registry import _minimal_example
+from seccode.tools.schema import ToolSpec
 
 
 @dataclass(frozen=True, slots=True)

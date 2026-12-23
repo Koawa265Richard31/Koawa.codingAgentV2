@@ -1,4 +1,4 @@
-"""Positive cases for ``koawa_agent_v2.workspace.merge`` (merge-export slice).
+"""Positive cases for ``seccode.workspace.merge`` (merge-export slice).
 
 Contract under test (fixed by the survey of the existing slices, not invented
 here): exporting a worktree relative to a base commit produces an apply_patch
@@ -43,7 +43,7 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from koawa_agent_v2.workspace.merge import MergeError, export_patch
+from seccode.workspace.merge import MergeError, export_patch
 
 
 _FAKE_BASE_COMMIT = "1234567890abcdef1234567890abcdef12345678"

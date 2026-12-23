@@ -20,23 +20,23 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.editing.protocol import PatchLimits
-from koawa_agent_v2.sandbox.workspace_tools import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.editing.protocol import PatchLimits
+from seccode.sandbox.workspace_tools import (
     SandboxGitFacade,
     SandboxWorkspaceTools,
     _WORKER_PROFILE,
 )
-from koawa_agent_v2.sandbox.workspace_worker import main, run_request
-from koawa_agent_v2.tools.errors import ToolConfigurationError
-from koawa_agent_v2.tools.repository import (
+from seccode.sandbox.workspace_worker import main, run_request
+from seccode.tools.errors import ToolConfigurationError
+from seccode.tools.repository import (
     RepositoryToolLimits,
     RepositoryToolRegistry,
 )
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.verification.git import GitLimits
-from koawa_agent_v2.verification.runner import (
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.verification.git import GitLimits
+from seccode.verification.runner import (
     CommandOutcome,
     CommandProfile,
     CommandResult,
@@ -44,8 +44,8 @@ from koawa_agent_v2.verification.runner import (
     RepositoryTrust,
     TrustedCommandRunner,
 )
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
-from koawa_agent_v2.workspace.sandbox_write_models import (
+from seccode.verification.tools import build_verified_coding_tool_registry
+from seccode.workspace.sandbox_write_models import (
     _BASELINE_BRANCH,
     _BASELINE_MESSAGE,
     _GIT_OUTPUT_LIMIT,
@@ -58,7 +58,7 @@ FIXED = APP.replace("left - right", "left + right")
 
 
 def _candidate() -> tempfile.TemporaryDirectory:
-    directory = tempfile.TemporaryDirectory(prefix="koawa-swt-")
+    directory = tempfile.TemporaryDirectory(prefix="seccode-swt-")
     root = Path(directory.name)
     (root / "app.py").write_text(APP, encoding="utf-8", newline="\n")
     (root / "tests").mkdir()
@@ -121,7 +121,7 @@ def _tool(root: Path, name: str, arguments: dict, *, protected: tuple[str, ...] 
 def _main(raw: bytes, root: Path) -> dict:
     """按容器入口的方式处理一份原始请求:错误收敛成固定错误码。"""
 
-    with tempfile.TemporaryDirectory(prefix="koawa-swt-request-") as directory:
+    with tempfile.TemporaryDirectory(prefix="seccode-swt-request-") as directory:
         path = Path(directory) / "request.json"
         path.write_bytes(raw)
         buffer = io.StringIO()
@@ -368,7 +368,7 @@ class _FakeRunner:
                            readonly_mounts=()):
         request_document = None
         for source, destination in readonly_mounts:
-            if destination == "/koawa-request":
+            if destination == "/seccode-request":
                 request_document = json.loads((Path(source) / "request.json").read_text("utf-8"))
         self.calls.append({
             "profile": profile,
@@ -399,11 +399,11 @@ class HostAdapterTest(unittest.TestCase):
         self.assertIs(_WORKER_PROFILE, call["profile"])
         self.assertEqual("exec-1", call["execution_id"])
         self.assertEqual(
-            {"/koawa-code/koawa_agent_v2", "/koawa-request"},
+            {"/seccode-code/seccode", "/seccode-request"},
             {destination for _, destination in call["mounts"]},
         )
         (code, _), (request_folder, _) = sorted(call["mounts"], key=lambda mount: mount[1])
-        self.assertEqual("koawa_agent_v2", code.name)
+        self.assertEqual("seccode", code.name)
         self.assertTrue((code / "sandbox" / "workspace_worker.py").is_file())
         self.assertFalse(request_folder.exists(), "请求目录用完即删")
         self.assertEqual({"operation": "x", "n": 7}, call["request"])

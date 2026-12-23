@@ -6,12 +6,12 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import (
+from seccode.execution.loop import (
     AgentLoop,
     AgentLoopError,
     ToolExecutionResult,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -27,7 +27,7 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.runtime.claim_gate import (
+from seccode.runtime.claim_gate import (
     claim_gate_allows,
     claims_workspace_change,
 )

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.workspace.entry import (
+from seccode.workspace.entry import (
     EntryDiscoveryError,
     EntryScanLimits,
     discover_entries,

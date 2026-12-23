@@ -16,11 +16,11 @@ import unittest
 from dataclasses import replace
 from uuid import uuid4
 
-from koawa_agent_v2.model.openai_client import (
+from seccode.model.openai_client import (
     OpenAICompatibleChatClient,
     reasoning_sink_override,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ModelCallRef,
@@ -31,9 +31,9 @@ from koawa_agent_v2.model.protocol import (
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import assemble_model_stream
-from koawa_agent_v2.runtime.cli import _ThinkingDisplay
-from koawa_agent_v2.runtime.delegation import _child_reasoning
+from seccode.model.stream import assemble_model_stream
+from seccode.runtime.cli import _ThinkingDisplay
+from seccode.runtime.delegation import _child_reasoning
 
 
 class _FakeResponse:

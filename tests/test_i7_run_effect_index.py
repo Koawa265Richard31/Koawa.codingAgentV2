@@ -5,16 +5,16 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.models import (
+from seccode.control.models import (
     InvalidTransition,
     RunStatus,
     TurnStatus,
 )
-from koawa_agent_v2.control.run_effects import RunEffectIndex
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.truth import RuntimeTruthVerifier
-from koawa_agent_v2.workspace.effects import (
+from seccode.control.run_effects import RunEffectIndex
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.truth import RuntimeTruthVerifier
+from seccode.workspace.effects import (
     WorkspaceEffectKind,
     WorkspaceEffectResultKind,
     WorkspaceEffectStore,
@@ -176,7 +176,7 @@ class I7RunEffectIndexTest(unittest.TestCase):
 
 
 def written_stream(effect_id):
-    from koawa_agent_v2.control.event_store import StreamId
+    from seccode.control.event_store import StreamId
 
     return StreamId("workspace-effect", effect_id)
 

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import TypeAlias
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.execution.loop import (
+from seccode.execution.loop import (
     AgentLoop,
     AgentLoopCancelled,
     AgentLoopError,
@@ -15,7 +15,7 @@ from koawa_agent_v2.execution.loop import (
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -38,8 +38,8 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import StreamLimits
-from koawa_agent_v2.runtime.loop_factory import AgentLoopFactory
+from seccode.model.stream import StreamLimits
+from seccode.runtime.loop_factory import AgentLoopFactory
 
 
 StreamScript: TypeAlias = Callable[[ModelRequest], Iterable[ModelStreamEvent]]

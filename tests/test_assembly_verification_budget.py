@@ -16,9 +16,9 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.runtime import assembly as assembly_module
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import load_runtime_config
+from seccode.runtime import assembly as assembly_module
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import load_runtime_config
 
 
 def _git_init(root: Path) -> None:
@@ -39,7 +39,7 @@ def _write_config(root: Path, *, required: list[str], canary: str | None) -> Pat
         "db": "state.sqlite3",
         "provider": {
             "base_url": "https://provider.example/v1",
-            "api_key_env": "KOAWA_PROVIDER_KEY",
+            "api_key_env": "SECCODE_PROVIDER_KEY",
             "model": "test-model",
             "provider": "siliconflow",
         },
@@ -73,7 +73,7 @@ def _write_config(root: Path, *, required: list[str], canary: str | None) -> Pat
 
 class AssemblyVerificationBudgetTest(unittest.TestCase):
     def test_required_profiles_drive_derived_test_budget(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-f7-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f7-") as directory:
             root = Path(directory)
             (root / "repo").mkdir()
             _git_init(root / "repo")
@@ -89,17 +89,17 @@ class AssemblyVerificationBudgetTest(unittest.TestCase):
                 captured["verification_limits"] = kwargs.get("verification_limits")
                 return original(*args, **kwargs)
 
-            previous = os.environ.get("KOAWA_PROVIDER_KEY")
-            os.environ["KOAWA_PROVIDER_KEY"] = "k" * 40
+            previous = os.environ.get("SECCODE_PROVIDER_KEY")
+            os.environ["SECCODE_PROVIDER_KEY"] = "k" * 40
             assembly_module.build_verified_coding_tool_registry = capture
             try:
                 app._ensure_execution_plane()
             finally:
                 assembly_module.build_verified_coding_tool_registry = original
                 if previous is None:
-                    os.environ.pop("KOAWA_PROVIDER_KEY", None)
+                    os.environ.pop("SECCODE_PROVIDER_KEY", None)
                 else:
-                    os.environ["KOAWA_PROVIDER_KEY"] = previous
+                    os.environ["SECCODE_PROVIDER_KEY"] = previous
             limits = captured["verification_limits"]
             self.assertIsNotNone(limits)
             self.assertEqual(20, limits.max_test_runs)
@@ -107,20 +107,20 @@ class AssemblyVerificationBudgetTest(unittest.TestCase):
 
 class CanaryKeyEnvLoaderTest(unittest.TestCase):
     def test_loader_admits_canary_key_env(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-f2-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f2-") as directory:
             root = Path(directory)
             (root / "repo").mkdir()
             _git_init(root / "repo")
             config_path = _write_config(
                 root,
                 required=["p1"],
-                canary="KOAWA_TEST_CANARY_KEY",
+                canary="SECCODE_TEST_CANARY_KEY",
             )
             config = load_runtime_config(config_path)
-            self.assertEqual("KOAWA_TEST_CANARY_KEY", config.canary_key_env)
+            self.assertEqual("SECCODE_TEST_CANARY_KEY", config.canary_key_env)
 
     def test_loader_still_rejects_unknown_fields(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-f2-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f2-") as directory:
             root = Path(directory)
             (root / "repo").mkdir()
             _git_init(root / "repo")
@@ -128,7 +128,7 @@ class CanaryKeyEnvLoaderTest(unittest.TestCase):
             document = json.loads(config_path.read_text(encoding="utf-8"))
             document["totally_unknown"] = 1
             config_path.write_text(json.dumps(document), encoding="utf-8")
-            from koawa_agent_v2.runtime.config import RuntimeConfigError
+            from seccode.runtime.config import RuntimeConfigError
 
             with self.assertRaises(RuntimeConfigError) as raised:
                 load_runtime_config(config_path)

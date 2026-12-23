@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 from threading import Event
 
-from koawa_agent_v2.mcp import McpSession, StdioTransport, spawn_fixture_command
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.mcp import McpSession, StdioTransport, spawn_fixture_command
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
 from scripts.stability_benchmark import atomic_json
 
 
@@ -77,7 +77,7 @@ def _transport(root: Path) -> StdioTransport:
         spawn_fixture_command(),
         env={
             "PYTHONPATH": str(_REPO / "src"),
-            "KOAWA_MCP_FIXTURE_CALL_MARKER": str(root / "mcp-calls.jsonl"),
+            "SECCODE_MCP_FIXTURE_CALL_MARKER": str(root / "mcp-calls.jsonl"),
         },
         cwd=str(_REPO),
     )

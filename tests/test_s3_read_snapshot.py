@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.control.read_snapshot import (
+from seccode.control.read_snapshot import (
     MAX_SOURCE_BYTES, ReadSnapshotError, _checksum, read_snapshot,
 )
 
@@ -141,7 +141,7 @@ class ReadSnapshotTest(unittest.TestCase):
                 self.assertEqual(before, media(self.path))
 
     def test_retry_exhaustion_returns_stable_failure(self):
-        from koawa_agent_v2.control import read_snapshot as module
+        from seccode.control import read_snapshot as module
 
         with patch.object(
             module, "_capture",
@@ -155,7 +155,7 @@ class ReadSnapshotTest(unittest.TestCase):
     def test_retry_discards_failed_capture_and_uses_new_complete_media(self):
         connection = self.database()
         connection.close()
-        from koawa_agent_v2.control import read_snapshot as module
+        from seccode.control import read_snapshot as module
         original = module._capture
         calls = []
 

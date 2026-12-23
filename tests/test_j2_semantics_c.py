@@ -22,21 +22,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.authorization.approval_service import (
+from seccode.authorization.approval_service import (
     ApprovalService,
     ApprovalStatus,
     ApprovalWaiting,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.ledger import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolLedgerStore,
 )
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.authorization.policy import (
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -46,14 +46,14 @@ from koawa_agent_v2.authorization.policy import (
     SideEffectClass,
     canonical_arguments,
 )
-from koawa_agent_v2.runtime.config import RuntimeConfigError, resolve_canary_key
-from koawa_agent_v2.security import SecurityGate, derive_canary_token
-from koawa_agent_v2.security.state import ESCALATION_PENDING, SecurityStateStore
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.runtime.config import RuntimeConfigError, resolve_canary_key
+from seccode.security import SecurityGate, derive_canary_token
+from seccode.security.state import ESCALATION_PENDING, SecurityStateStore
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
 
 KEY = b"semantics-c-canary-key"
-_UNIQUE_ENV = "KOAWA_TEST_CANARY_KEY_SEMANTICS_C"
+_UNIQUE_ENV = "SECCODE_TEST_CANARY_KEY_SEMANTICS_C"
 
 
 @dataclass(frozen=True, slots=True)

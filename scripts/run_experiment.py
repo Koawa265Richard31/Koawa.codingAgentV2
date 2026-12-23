@@ -35,12 +35,12 @@ def main() -> None:
     for stale in state.glob("agent.sqlite3*"):
         stale.unlink()
 
-    from koawa_agent_v2.runtime.cli import main
+    from seccode.runtime.cli import main
 
     out = fixture / f"{arguments.label}-run.json"
     print(f"[{arguments.label}] repo reset, state cleared -> {out}")
     sys.argv = [
-        "koawa-agent-v2",
+        "seccode",
         "run",
         "--config",
         arguments.config,

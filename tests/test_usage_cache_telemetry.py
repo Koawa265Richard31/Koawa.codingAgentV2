@@ -10,9 +10,9 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.model.openai_client import _parse_usage
-from koawa_agent_v2.model.protocol import ModelTurn, ModelUsage
-from koawa_agent_v2.recovery.execution import model_turn_document
+from seccode.model.openai_client import _parse_usage
+from seccode.model.protocol import ModelTurn, ModelUsage
+from seccode.recovery.execution import model_turn_document
 
 
 class UsageCacheTelemetryTest(unittest.TestCase):
@@ -54,7 +54,7 @@ class UsageCacheTelemetryTest(unittest.TestCase):
         self.assertEqual(70, usage.cached_input_tokens)
 
     def test_negative_cache_is_rejected(self) -> None:
-        from koawa_agent_v2.model.openai_client import _AdapterFault
+        from seccode.model.openai_client import _AdapterFault
 
         with self.assertRaises(_AdapterFault) as raised:
             _parse_usage(
@@ -67,7 +67,7 @@ class UsageCacheTelemetryTest(unittest.TestCase):
         self.assertEqual("openai.invalid_usage", raised.exception.code)
 
     def test_model_turn_document_carries_cached_tokens(self) -> None:
-        from koawa_agent_v2.model.protocol import FinishReason
+        from seccode.model.protocol import FinishReason
 
         turn = ModelTurn(
             model_turn_id=uuid4(),

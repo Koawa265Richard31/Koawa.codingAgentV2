@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.recovery import (
+from seccode.recovery import (
     AutomaticRecoveryBlocked,
     CheckpointError,
     CheckpointStore,
@@ -21,15 +21,15 @@ from koawa_agent_v2.recovery import (
     context_document,
     execution_seed,
 )
-from koawa_agent_v2.control.event_store import EventStoreError, NewEvent, EventMetadata, StreamId, StreamPrecondition, StreamWrite, WrongExpectedVersion
-from koawa_agent_v2.model.protocol import UserMessage
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.models import InvalidTransition, TurnStatus
-from koawa_agent_v2.execution.loop import AgentLoop, ToolExecutionResult
-from koawa_agent_v2.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
-from koawa_agent_v2.model.protocol import AssistantMessage, AssistantTextItem, FinishReason, ModelCallRef, ModelTurn, ToolCallEcho, ToolCallItem, ToolDefinition, ToolResultMessage
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.control.event_store import EventStoreError, NewEvent, EventMetadata, StreamId, StreamPrecondition, StreamWrite, WrongExpectedVersion
+from seccode.model.protocol import UserMessage
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.models import InvalidTransition, TurnStatus
+from seccode.execution.loop import AgentLoop, ToolExecutionResult
+from seccode.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
+from seccode.model.protocol import AssistantMessage, AssistantTextItem, FinishReason, ModelCallRef, ModelTurn, ToolCallEcho, ToolCallItem, ToolDefinition, ToolResultMessage
+from seccode.execution.worker import TurnWorker
 from tests.test_agent_loop import RecordingToolExecutor, ScriptedClient, _final_script
 from datetime import datetime, timezone
 
@@ -206,7 +206,7 @@ class D6RecoveryTest(unittest.TestCase):
         claim_token = UUID(lease_head.payload["claim_token"])
         self.assertEqual(self.checkpoints.list_recoverable_turns(), ())
         # a stale coordinator holding the pre-claim item cannot recover it
-        from koawa_agent_v2.recovery.store import RecoverableTurn
+        from seccode.recovery.store import RecoverableTurn
 
         stale_item = RecoverableTurn(
             self.running.turn_id,
@@ -318,7 +318,7 @@ class D6RecoveryTest(unittest.TestCase):
 
     def test_execution_append_is_fenced_after_turn_changes(self):
         self.runtime.cancel_turn(self.running.turn_id, "stop", expected_version=self.running.version)
-        from koawa_agent_v2.control.event_store import EventStoreError as _S
+        from seccode.control.event_store import EventStoreError as _S
         with self.assertRaises((WrongExpectedVersion, _S)): self.recorder.tool_started("c1", "read_file")
 
     def test_stale_checkpoint_cannot_republish_terminal_turn(self):
@@ -328,7 +328,7 @@ class D6RecoveryTest(unittest.TestCase):
             "stop",
             expected_version=self.running.version,
         )
-        from koawa_agent_v2.recovery.context import reduce_execution
+        from seccode.recovery.context import reduce_execution
         events = self.store.read_stream(StreamId("run-execution", self.running.turn_id), limit=500)
         projection = reduce_execution(events)
         with self.assertRaises(CheckpointError):

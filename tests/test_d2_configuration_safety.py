@@ -4,12 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.model.protocol import ToolDefinition
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.execution.loop import AgentLoop
+from seccode.model.protocol import ToolDefinition
+from seccode.control.models import TurnStatus
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.worker import TurnWorker
 
 
 class NeverCalledClient:

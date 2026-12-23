@@ -16,8 +16,8 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.authorization.policy import (
+from seccode.agents.graph import AgentError
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyError,
@@ -26,40 +26,40 @@ from koawa_agent_v2.authorization.policy import (
     ResolvedAction,
     SideEffectClass,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.modes.workspace_write import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.modes.workspace_write import (
     WorkspaceWriteSession,
     WorkspaceWriteSpec,
     build_workspace_write_mode,
 )
-from koawa_agent_v2.security.egress_allowlist import EgressAllowlist
-from koawa_agent_v2.workspace.effects import (
+from seccode.security.egress_allowlist import EgressAllowlist
+from seccode.workspace.effects import (
     WorkspaceEffectKind,
     WorkspaceEffectStore,
 )
-from koawa_agent_v2.workspace.integration import IntegrationReceiptRef
-from koawa_agent_v2.workspace.merge import export_patch
-from koawa_agent_v2.workspace.scope import ReadScope
-from koawa_agent_v2.workspace.store import AgentWorkspaceStore
-from koawa_agent_v2.workspace.worktree import WorktreeManager
-from koawa_agent_v2.workspace.write_back import (
+from seccode.workspace.integration import IntegrationReceiptRef
+from seccode.workspace.merge import export_patch
+from seccode.workspace.scope import ReadScope
+from seccode.workspace.store import AgentWorkspaceStore
+from seccode.workspace.worktree import WorktreeManager
+from seccode.workspace.write_back import (
     WriteBackEngine,
     WriteBackError,
     WriteBackRequest,
     write_scope_digest,
 )
-from koawa_agent_v2.workspace.write_scope import (
+from seccode.workspace.write_scope import (
     PathGrant,
     TaskGrant,
     TaskGrantError,
     WriteScope,
     WriteScopeError,
 )
-from koawa_agent_v2.workspace.write_worktrees import WorkspaceWriteWorktrees
+from seccode.workspace.write_worktrees import WorkspaceWriteWorktrees
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
-MODE_MODULE = SOURCE_ROOT / "koawa_agent_v2" / "runtime" / "modes" / "workspace_write.py"
-EGRESS_MODULE = SOURCE_ROOT / "koawa_agent_v2" / "security" / "egress_allowlist.py"
+MODE_MODULE = SOURCE_ROOT / "seccode" / "runtime" / "modes" / "workspace_write.py"
+EGRESS_MODULE = SOURCE_ROOT / "seccode" / "security" / "egress_allowlist.py"
 POLICY_VERSION = "workspace-write-egress-v1"
 PUBLIC_DNS = "93.184.216.34"
 
@@ -1085,8 +1085,8 @@ class ArchitectureTest(unittest.TestCase):
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(SOURCE_ROOT)
         for module in (
-            "koawa_agent_v2.runtime.modes.workspace_write",
-            "koawa_agent_v2.security.egress_allowlist",
+            "seccode.runtime.modes.workspace_write",
+            "seccode.security.egress_allowlist",
         ):
             with self.subTest(module=module):
                 result = subprocess.run(

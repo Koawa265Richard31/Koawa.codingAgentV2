@@ -5,14 +5,14 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
-from koawa_agent_v2.execution.loop import AgentLoop, ToolExecutionResult
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.tools.errors import ToolConfigurationError
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.execution.loop import AgentLoop, ToolExecutionResult
+from seccode.control.models import TurnStatus
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.tools.errors import ToolConfigurationError
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
+from seccode.execution.worker import TurnWorker
 
 
 @dataclass(frozen=True, slots=True)

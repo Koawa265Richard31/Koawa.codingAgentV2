@@ -10,23 +10,23 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.runtime.modes import read_only_tools as read_only_tools_module
-from koawa_agent_v2.runtime.modes.read_only_tools import (
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.runtime.modes import read_only_tools as read_only_tools_module
+from seccode.runtime.modes.read_only_tools import (
     build_read_only_registry,
     register_read_only_tools,
 )
-from koawa_agent_v2.tools import repository as repository_module
-from koawa_agent_v2.tools.errors import ToolRegistryError
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.repository import (
+from seccode.tools import repository as repository_module
+from seccode.tools.errors import ToolRegistryError
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.repository import (
     RepositoryToolLimits,
     RepositoryToolRegistry,
     register_read_file_tool,
 )
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.workspace.scope import ReadScope
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.workspace.scope import ReadScope
 
 _UNREGISTERED_TOOL_NAMES = (
     "list_files",
@@ -42,21 +42,21 @@ _UNREGISTERED_TOOL_NAMES = (
 )
 
 _FORBIDDEN_READ_ONLY_TOOLS_IMPORTS = (
-    "koawa_agent_v2.mcp",
-    "koawa_agent_v2.editing",
-    "koawa_agent_v2.verification",
-    "koawa_agent_v2.sandbox",
-    "koawa_agent_v2.ledger",
-    "koawa_agent_v2.plan",
-    "koawa_agent_v2.agents",
-    "koawa_agent_v2.runtime.assembly",
-    "koawa_agent_v2.runtime.config",
-    "koawa_agent_v2.runtime.cli",
+    "seccode.mcp",
+    "seccode.editing",
+    "seccode.verification",
+    "seccode.sandbox",
+    "seccode.ledger",
+    "seccode.plan",
+    "seccode.agents",
+    "seccode.runtime.assembly",
+    "seccode.runtime.config",
+    "seccode.runtime.cli",
 )
 
 _FORBIDDEN_REPOSITORY_IMPORTS = (
-    "koawa_agent_v2.workspace",
-    "koawa_agent_v2.runtime",
+    "seccode.workspace",
+    "seccode.runtime",
 )
 
 
@@ -387,12 +387,12 @@ class ReadOnlyToolRegistryTest(unittest.TestCase):
     def test_module_imports_stay_below_the_runtime_assembly_layer(self) -> None:
         module_path = Path(read_only_tools_module.__file__).resolve()
         source = module_path.read_text(encoding="utf-8")
-        targets = _import_targets(source, "koawa_agent_v2.runtime.modes")
+        targets = _import_targets(source, "seccode.runtime.modes")
 
         # 先证明解析确实取到了导入节点，避免空转的否定断言。
-        self.assertIn("koawa_agent_v2.tools.repository", targets)
-        self.assertIn("koawa_agent_v2.workspace.scope", targets)
-        self.assertIn("koawa_agent_v2.tools.errors", targets)
+        self.assertIn("seccode.tools.repository", targets)
+        self.assertIn("seccode.workspace.scope", targets)
+        self.assertIn("seccode.tools.errors", targets)
         self.assertGreaterEqual(len(targets), 6)
 
         for target in targets:
@@ -414,10 +414,10 @@ class ReadOnlyToolRegistryTest(unittest.TestCase):
     def test_repository_tool_layer_keeps_its_dependency_direction(self) -> None:
         module_path = Path(repository_module.__file__).resolve()
         source = module_path.read_text(encoding="utf-8")
-        targets = _import_targets(source, "koawa_agent_v2.tools")
+        targets = _import_targets(source, "seccode.tools")
 
-        self.assertIn("koawa_agent_v2.execution.loop", targets)
-        self.assertIn("koawa_agent_v2.tools.registry", targets)
+        self.assertIn("seccode.execution.loop", targets)
+        self.assertIn("seccode.tools.registry", targets)
 
         for target in targets:
             for forbidden in _FORBIDDEN_REPOSITORY_IMPORTS:

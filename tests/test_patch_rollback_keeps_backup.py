@@ -12,15 +12,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.editing.protocol import PatchError
-from koawa_agent_v2.editing.transaction import AtomicPatchWorkspace
-from koawa_agent_v2.tools.repository import WorkspacePathResolver
+from seccode.editing.protocol import PatchError
+from seccode.editing.transaction import AtomicPatchWorkspace
+from seccode.tools.repository import WorkspacePathResolver
 from tests.test_patch_transaction import _patch, _sha, _update
 
 
 class RollbackKeepsBackupTest(unittest.TestCase):
     def test_failed_restore_preserves_backup_file(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-f6-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f6-") as directory:
             root = Path(directory)
             target = root / "a.txt"
             original = b"a\n"

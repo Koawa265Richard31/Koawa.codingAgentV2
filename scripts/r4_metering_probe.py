@@ -32,8 +32,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-from koawa_agent_v2.execution.loop import _PROTOCOL_OVERHEAD_PER_ITEM_CHARS
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import _PROTOCOL_OVERHEAD_PER_ITEM_CHARS
+from seccode.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ToolDefinition,

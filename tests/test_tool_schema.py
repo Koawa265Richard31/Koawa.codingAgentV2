@@ -4,8 +4,8 @@ import json
 import unittest
 from dataclasses import dataclass
 
-from koawa_agent_v2.tools.errors import ToolArgumentError, ToolConfigurationError
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.tools.errors import ToolArgumentError, ToolConfigurationError
+from seccode.tools.schema import ToolSpec
 
 
 @dataclass(frozen=True, slots=True)

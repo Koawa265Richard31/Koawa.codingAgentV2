@@ -2,7 +2,7 @@
 
 Isolated test workspaces: a fixed manifest runs in an ephemeral directory
 (read-only candidate copies + private scratch addressed via
-KOAWA_TEST_SCRATCH); the repository is never the working directory and
+SECCODE_TEST_SCRATCH); the repository is never the working directory and
 never receives writes; synthetic-secret output never reaches the model
 receipt except through the bounded diagnostics excerpt of proven-synthetic
 inputs; sensitive profiles refuse the host runner at CONFIG time (no silent
@@ -19,12 +19,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.sandbox.test_workspace import (
+from seccode.sandbox.test_workspace import (
     extract_diagnostics,
     prepare_test_workspace,
     validate_manifest,
 )
-from koawa_agent_v2.verification.runner import (
+from seccode.verification.runner import (
     CommandProfile,
     TrustedCommandRunner,
 )
@@ -48,7 +48,7 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertEqual((Path("a.py"),), entries)
 
     def test_rejects_absolute_symlink_and_missing(self) -> None:
-        from koawa_agent_v2.sandbox.test_workspace import WorkspaceError
+        from seccode.sandbox.test_workspace import WorkspaceError
 
         with self.assertRaises(WorkspaceError):
             validate_manifest(self.root, ("/abs.py",))
@@ -77,7 +77,7 @@ class IsolatedExecutionTest(unittest.TestCase):
                 "print('reading', open('a.py').read().strip())\n"
                 "print('plain line without markers')\n"
                 f"print('noise', '{SECRET}', 'ok')\n"
-                "print('scratch-set', bool(os.environ.get('KOAWA_TEST_SCRATCH')))\n"
+                "print('scratch-set', bool(os.environ.get('SECCODE_TEST_SCRATCH')))\n"
             )
             profile = CommandProfile(
                 "iso",
@@ -85,7 +85,7 @@ class IsolatedExecutionTest(unittest.TestCase):
                 workspace_manifest=("a.py",),
                 scratch_policy_ref="wpc-scratch-v1",
             )
-            from koawa_agent_v2.verification.runner import (
+            from seccode.verification.runner import (
                 CommandRunnerError,
                 RepositoryTrust,
             )
@@ -154,9 +154,9 @@ class ReceiptIsolationTest(unittest.TestCase):
         import shutil as _shutil
         import uuid as _uuid
 
-        from koawa_agent_v2.execution.loop import ToolExecutionContext
-        from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-        from koawa_agent_v2.verification.tools import (
+        from seccode.execution.loop import ToolExecutionContext
+        from seccode.model.protocol import ModelCallRef, ToolCallItem
+        from seccode.verification.tools import (
             build_verified_coding_tool_registry,
         )
 
@@ -179,7 +179,7 @@ class ReceiptIsolationTest(unittest.TestCase):
                     return None
 
                 def run(self, profile_id, **kwargs):
-                    from koawa_agent_v2.verification.runner import (
+                    from seccode.verification.runner import (
                         CommandResult,
                         CommandOutcome,
                     )
@@ -241,7 +241,7 @@ class ReceiptIsolationTest(unittest.TestCase):
 
 class NoSilentRelaxationTest(unittest.TestCase):
     def test_sensitive_profile_refuses_host_runner(self) -> None:
-        from koawa_agent_v2.runtime.config import (
+        from seccode.runtime.config import (
             PolicyConfig,
             ProviderConfig,
             RepositoryTrustMode,

@@ -21,40 +21,40 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
-from koawa_agent_v2.authorization.approval_service import ApprovalService
-from koawa_agent_v2.authorization.policy import PolicyEngine
-from koawa_agent_v2.control.event_store import (
+from seccode.authorization.approval_service import ApprovalService
+from seccode.authorization.policy import PolicyEngine
+from seccode.control.event_store import (
     EventMetadata,
     EventStoreError,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.errors import AgentError
-from koawa_agent_v2.ledger.protocol import (
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.errors import AgentError
+from seccode.ledger.protocol import (
     DurableToolResult,
     RecoveryMode,
     SideEffectClass,
     ToolRecoveryProfile,
 )
-from koawa_agent_v2.ledger.store import ToolLedgerStore
-from koawa_agent_v2.model.protocol import ToolDefinition
-from koawa_agent_v2.runtime import app_turns, assembly
-from koawa_agent_v2.runtime.app_turns import TurnCommands
-from koawa_agent_v2.runtime.config import PolicyConfig
-from koawa_agent_v2.runtime.modes import workspace_write_delivery
-from koawa_agent_v2.runtime.modes.facade import ModeRuntimeFacade
-from koawa_agent_v2.runtime.modes.facade_documents import ModeOutcome
-from koawa_agent_v2.runtime.modes.workspace_write import build_workspace_write_mode
-from koawa_agent_v2.runtime.modes.workspace_write_spec import WorkspaceWriteSpec
-from koawa_agent_v2.verification.output_policy import POLICY_VERSION
-from koawa_agent_v2.workspace.write_back import WriteBackError
+from seccode.ledger.store import ToolLedgerStore
+from seccode.model.protocol import ToolDefinition
+from seccode.runtime import app_turns, assembly
+from seccode.runtime.app_turns import TurnCommands
+from seccode.runtime.config import PolicyConfig
+from seccode.runtime.modes import workspace_write_delivery
+from seccode.runtime.modes.facade import ModeRuntimeFacade
+from seccode.runtime.modes.facade_documents import ModeOutcome
+from seccode.runtime.modes.workspace_write import build_workspace_write_mode
+from seccode.runtime.modes.workspace_write_spec import WorkspaceWriteSpec
+from seccode.verification.output_policy import POLICY_VERSION
+from seccode.workspace.write_back import WriteBackError
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
-APP_TURNS = SOURCE_ROOT / "koawa_agent_v2" / "runtime" / "app_turns.py"
+APP_TURNS = SOURCE_ROOT / "seccode" / "runtime" / "app_turns.py"
 TEST_TOOL = "run_test_profile"
 
 

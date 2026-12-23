@@ -7,17 +7,17 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.mcp.docker_endpoint import (
+from seccode.mcp.docker_endpoint import (
     DockerAdapter,
     DockerEndpointError,
     launch_container_endpoint,
 )
-from koawa_agent_v2.sandbox.docker_primitives import (
+from seccode.sandbox.docker_primitives import (
     ContainerSpec,
     create_arguments,
     inspect_and_validate,
 )
-from koawa_agent_v2.sandbox.runtime import SandboxError
+from seccode.sandbox.runtime import SandboxError
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -32,8 +32,8 @@ def _spec(**overrides) -> ContainerSpec:
         memory_bytes=256 * 1024 * 1024,
         pids_limit=128,
         tmpfs_bytes=32 * 1024 * 1024,
-        container_name="koawa-mcp-test",
-        labels=(("koawa.managed", "mcp"), ("koawa.allocation", "alx")),
+        container_name="seccode-mcp-test",
+        labels=(("koawa.managed", "mcp"), ("seccode.allocation", "alx")),
     )
     values.update(overrides)
     return ContainerSpec(**values)

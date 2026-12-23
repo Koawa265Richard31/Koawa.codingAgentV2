@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -25,8 +25,8 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -35,16 +35,16 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.runtime.session import (
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionJournal,
     SessionMemory,
     SessionTurn,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.content import repository_identity
-from koawa_agent_v2.workspace.effects import WorkspaceEffectStore
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.content import repository_identity
+from seccode.workspace.effects import WorkspaceEffectStore
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -193,13 +193,13 @@ def _runtime_config(repo: Path) -> RuntimeConfig:
                 timeout_seconds=30, profile_version="v1"),
         ),
         policy=PolicyConfig(),
-        system_prompt="You are KoawaAgent V2 in a session.",
+        system_prompt="You are Seccode in a session.",
     )
 
 
 class SessionMemoryEnhancementTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-d19-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-d19-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.repo = self.root / "repo"
@@ -312,7 +312,7 @@ class SessionMemoryEnhancementTest(unittest.TestCase):
         import contextlib
         import io
 
-        from koawa_agent_v2.runtime.cli import _store_position, _turn_changed_files
+        from seccode.runtime.cli import _store_position, _turn_changed_files
 
         app = AppRuntime(_runtime_config(self.repo), model_client=_GitDiffModel())
         # dirty the file AFTER assembly: the baseline is captured at assembly,

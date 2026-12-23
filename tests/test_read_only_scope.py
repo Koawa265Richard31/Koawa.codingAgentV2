@@ -10,13 +10,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.approval_decision import (
+from seccode.approval_decision import (
     ApprovalDecision,
     ApprovalSubjectKind,
 )
-from koawa_agent_v2.runtime.modes import ReadOnlyMode, ReadOnlyModeError
-from koawa_agent_v2.workspace.entry import EntryScanLimits
-from koawa_agent_v2.workspace.scope import ScopePathKind
+from seccode.runtime.modes import ReadOnlyMode, ReadOnlyModeError
+from seccode.workspace.entry import EntryScanLimits
+from seccode.workspace.scope import ScopePathKind
 
 
 def _decision(request, *, granted: bool = True) -> ApprovalDecision:
@@ -38,15 +38,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-import koawa_agent_v2.runtime.modes.read_only as read_only
+import seccode.runtime.modes.read_only as read_only
 
 with tempfile.TemporaryDirectory() as root:
     Path(root, "app.py").write_text("x", encoding="utf-8")
     read_only.ReadOnlyMode.open(Path(root))
 
 for module_name in (
-    "koawa_agent_v2.runtime.modes.read_only_tools",
-    "koawa_agent_v2.runtime.modes.git_status",
+    "seccode.runtime.modes.read_only_tools",
+    "seccode.runtime.modes.git_status",
 ):
     if module_name in sys.modules:
         raise SystemExit("unexpected module imported: " + module_name)

@@ -15,14 +15,14 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.verification.release_contracts import (
     ProfileReleaseContract,
     ReleaseMode,
 )
-from koawa_agent_v2.verification.runner import CommandOutcome, CommandResult
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.runner import CommandOutcome, CommandResult
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 class _CountingRunner:

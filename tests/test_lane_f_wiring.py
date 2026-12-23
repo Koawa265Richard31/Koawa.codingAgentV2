@@ -27,18 +27,18 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, AgentState
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import ChildTurnOutcome, child_turn_id
-from koawa_agent_v2.agents.turn_recovery import ChildTurnRecovery
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.editing.protocol import parse_patch_document
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, AgentState
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.scheduler import ChildTurnOutcome, child_turn_id
+from seccode.agents.turn_recovery import ChildTurnRecovery
+from seccode.authorization.policy import Decision
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.editing.protocol import parse_patch_document
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     InstructionMessage,
@@ -57,10 +57,10 @@ from koawa_agent_v2.model.protocol import (
     TurnStarted,
     UserMessage,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime import assembly
-from koawa_agent_v2.runtime.assembly import assemble_runtime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime import assembly
+from seccode.runtime.assembly import assemble_runtime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -69,8 +69,8 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.runtime.child_workspace import ChildPatch
-from koawa_agent_v2.runtime.delegation import (
+from seccode.runtime.child_workspace import ChildPatch
+from seccode.runtime.delegation import (
     _DELEGATE_SYSTEM,
     _scoped_builder,
     ALL_DELEGABLE_TOOLS,
@@ -82,12 +82,12 @@ from koawa_agent_v2.runtime.delegation import (
     ThreadDelegationRuntime,
     TurnWorkerChildExecutor,
 )
-from koawa_agent_v2.runtime.delegation_wiring import (
+from seccode.runtime.delegation_wiring import (
     DelegationHolder,
     delegation_registrar,
 )
-from koawa_agent_v2.runtime.modes.facade import tool_surface_root
-from koawa_agent_v2.verification.runner import CommandRunnerError
+from seccode.runtime.modes.facade import tool_surface_root
+from seccode.verification.runner import CommandRunnerError
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -204,7 +204,7 @@ class _AssembledFixture(unittest.TestCase):
     max_in_flight_turns: int | None = 1
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-lane-f-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-lane-f-")
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name) / "repo"
         self.repo.mkdir()
@@ -838,7 +838,7 @@ class RealDelegationPathTest(_AssembledFixture):
         import contextlib
         import io
 
-        from koawa_agent_v2.runtime.cli import _print_tool_trace
+        from seccode.runtime.cli import _print_tool_trace
 
         app = self._app(_DelegatingModel())
         app.run("delegate the reading")
@@ -870,7 +870,7 @@ class CodingDelegationPathTest(_AssembledFixture):
     def _child_copies(self) -> set[str]:
         return {
             path.name
-            for path in Path(tempfile.gettempdir()).glob("koawa-child-*")
+            for path in Path(tempfile.gettempdir()).glob("seccode-child-*")
         }
 
     def _dispatch_payload(self, model: _CodingModel) -> dict:
@@ -1284,7 +1284,7 @@ class WiringSourceGuardTest(unittest.TestCase):
     """源码守卫：wiring 必须在生产调用点，防止再次出现「测试有、生产没有」。"""
 
     def test_assembly_calls_build_delegation(self) -> None:
-        source = (_ROOT / "src/koawa_agent_v2/runtime/assembly.py").read_text(
+        source = (_ROOT / "src/seccode/runtime/assembly.py").read_text(
             encoding="utf-8",
         )
         self.assertIn("build_delegation(", source)
@@ -1292,7 +1292,7 @@ class WiringSourceGuardTest(unittest.TestCase):
         self.assertIn("delegation_registrar(", source)
 
     def test_app_turns_calls_recover_child_turns(self) -> None:
-        source = (_ROOT / "src/koawa_agent_v2/runtime/app_turns.py").read_text(
+        source = (_ROOT / "src/seccode/runtime/app_turns.py").read_text(
             encoding="utf-8",
         )
         self.assertIn("recover_child_turns(", source)
@@ -1650,7 +1650,7 @@ class DelegationOutcomeCodesTest(unittest.TestCase):
     def test_only_a_turn_bound_to_a_child_message_counts_as_a_child_turn(self) -> None:
         from tests.test_delegation_recovery import open_process
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-delegation-identity-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-delegation-identity-")
         self.addCleanup(temporary.cleanup)
         store, control, runtime, delegation = open_process(
             Path(temporary.name) / "delegation.sqlite3", "identity",
@@ -1729,7 +1729,7 @@ class DelegationDeclarationTest(unittest.TestCase):
     """派单声明 → 子 Agent 的持久权限事实;被拒的派单零写入;任务不截断。"""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-delegation-declare-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-delegation-declare-")
         self.addCleanup(temporary.cleanup)
         self.store = SqliteEventStore(Path(temporary.name) / "delegation.sqlite3")
         self.control = AgentControlPlane(

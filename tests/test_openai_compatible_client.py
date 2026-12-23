@@ -9,7 +9,7 @@ import urllib.error
 from dataclasses import replace
 from uuid import uuid4
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     FinishReason,
     InstructionMessage,
     InstructionRole,
@@ -26,8 +26,8 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import assemble_model_stream
-from koawa_agent_v2.model.openai_client import (
+from seccode.model.stream import assemble_model_stream
+from seccode.model.openai_client import (
     OpenAICompatibleChatClient,
     OpenAICompatibleClientError,
     ReasoningEffort,

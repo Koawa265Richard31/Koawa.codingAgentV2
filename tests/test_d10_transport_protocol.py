@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.mcp.protocol import (
+from seccode.mcp.protocol import (
     INITIALIZE,
     INVALID_REQUEST,
     MCP_PROTOCOL_VERSION,
@@ -25,7 +25,7 @@ from koawa_agent_v2.mcp.protocol import (
     request_payload,
     response_payload,
 )
-from koawa_agent_v2.mcp.transport import (
+from seccode.mcp.transport import (
     SpawnSpec,
     StdioTransport,
     SystemProcessSpawner,
@@ -398,8 +398,8 @@ class StdioTransportTest(unittest.TestCase):
         self.assertEqual("baz", message.params["CUSTOM_ONLY"])
 
     def test_parent_canary_env_absent_from_child(self) -> None:
-        canary = f"KOAWA_CANARY_{uuid4().hex}"
-        provider = f"KOAWA_PROVIDER_KEY_{uuid4().hex}"
+        canary = f"SECCODE_CANARY_{uuid4().hex}"
+        provider = f"SECCODE_PROVIDER_KEY_{uuid4().hex}"
         os.environ[canary] = "canary-value"
         os.environ[provider] = "must-not-leak"
         self.addCleanup(os.environ.pop, canary, None)

@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.sandbox.protocol import SandboxCommandProfile
-from koawa_agent_v2.sandbox.runtime import DockerCommandRunner
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.sandbox.protocol import SandboxCommandProfile
+from seccode.sandbox.runtime import DockerCommandRunner
 
 
 database = Path(sys.argv[1])

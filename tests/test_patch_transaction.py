@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from koawa_agent_v2.editing.protocol import PatchError, PatchLimits, parse_patch_document
-from koawa_agent_v2.editing.transaction import AtomicPatchWorkspace
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
+from seccode.editing.protocol import PatchError, PatchLimits, parse_patch_document
+from seccode.editing.transaction import AtomicPatchWorkspace
+from seccode.tools.workspace import WorkspacePathResolver
 
 
 def _sha(data: bytes) -> str:
@@ -38,7 +38,7 @@ def _update(path: str, before: bytes, old: str, new: str) -> dict[str, object]:
 
 class PatchTransactionTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = TemporaryDirectory(prefix="koawa-d4-test-")
+        self.temporary = TemporaryDirectory(prefix="seccode-d4-test-")
         self.root = Path(self.temporary.name)
 
     def tearDown(self) -> None:

@@ -15,20 +15,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.ledger import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.ledger import (
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolExecutionState,
     ToolLedgerStore,
 )
-from koawa_agent_v2.mcp import McpSession, StdioTransport, build_mcp_registry, spawn_fixture_command
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.authorization.policy import (
+from seccode.mcp import McpSession, StdioTransport, build_mcp_registry, spawn_fixture_command
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -38,10 +38,10 @@ from koawa_agent_v2.authorization.policy import (
     SideEffectClass,
     canonical_arguments,
 )
-from koawa_agent_v2.authorization.approval_service import ApprovalService
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
-from koawa_agent_v2.tools.errors import ToolRegistryError
+from seccode.authorization.approval_service import ApprovalService
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
+from seccode.tools.errors import ToolRegistryError
 
 
 CANARY = "password=i9-dispatch-credential-canary"
@@ -122,7 +122,7 @@ class SubagentHandler:
 
 class I9DispatchContractTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-i9-dispatch-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-i9-dispatch-")
         self.addCleanup(self.temporary.cleanup)
         base = Path(self.temporary.name)
         self.store = SqliteEventStore(base / "state.sqlite3")

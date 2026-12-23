@@ -22,24 +22,24 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
-from koawa_agent_v2.sandbox.protocol import (
+from seccode.sandbox.protocol import (
     SandboxAllocation,
     SandboxCommandProfile,
     SandboxError,
     SandboxLimits,
 )
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.sandbox.runtime import (
     DockerCommandRunner,
     _container_security_matches,
     resolve_workspace_mount,
     workspace_mount_argument,
 )
-from koawa_agent_v2.workspace import sandbox_write
-from koawa_agent_v2.workspace.sandbox_write import (
+from seccode.workspace import sandbox_write
+from seccode.workspace.sandbox_write import (
     SandboxWriteError,
     materialize_sandbox_candidate,
 )
-from koawa_agent_v2.workspace.scope import ReadScope, ScopePath
+from seccode.workspace.scope import ReadScope, ScopePath
 
 
 GIT = shutil.which("git")
@@ -55,11 +55,11 @@ def _git_environment() -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
         "LC_ALL": "C",
-        "GIT_AUTHOR_NAME": "Koawa Test",
-        "GIT_AUTHOR_EMAIL": "test@koawa.invalid",
+        "GIT_AUTHOR_NAME": "Seccode Test",
+        "GIT_AUTHOR_EMAIL": "test@seccode.invalid",
         "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000",
-        "GIT_COMMITTER_NAME": "Koawa Test",
-        "GIT_COMMITTER_EMAIL": "test@koawa.invalid",
+        "GIT_COMMITTER_NAME": "Seccode Test",
+        "GIT_COMMITTER_EMAIL": "test@seccode.invalid",
         "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000",
     }
     for name in (
@@ -435,7 +435,7 @@ class SandboxCandidateTest(unittest.TestCase):
 
 class WorkspaceMountArgumentTest(unittest.TestCase):
     def test_default_mount_is_readonly(self):
-        root = Path("/tmp/koawa-workspace")
+        root = Path("/tmp/seccode-workspace")
         self.assertEqual(
             f"type=bind,src={root},dst=/workspace,readonly",
             workspace_mount_argument(root),
@@ -446,7 +446,7 @@ class WorkspaceMountArgumentTest(unittest.TestCase):
         )
 
     def test_writable_mount_omits_readonly(self):
-        root = Path("/tmp/koawa-workspace")
+        root = Path("/tmp/seccode-workspace")
         self.assertEqual(
             f"type=bind,src={root},dst=/workspace",
             workspace_mount_argument(root, writable=True),
@@ -465,7 +465,7 @@ class WorkspaceMountArgumentTest(unittest.TestCase):
 class DockerCreateArgumentsMountTest(unittest.TestCase):
     """Exercise argv construction without contacting a Docker daemon."""
 
-    root = Path("/tmp/koawa-workspace")
+    root = Path("/tmp/seccode-workspace")
     image_id = "sha256:" + "a" * 64
 
     def _runner(self, writable: bool) -> DockerCommandRunner:
@@ -555,7 +555,7 @@ class ToolMountTest(unittest.TestCase):
     """sandbox_write 仓库工具的只读附加挂载(#52):创建参数与启动后的核对。"""
 
     def setUp(self) -> None:
-        self._directory = tempfile.TemporaryDirectory(prefix="koawa-tool-mount-")
+        self._directory = tempfile.TemporaryDirectory(prefix="seccode-tool-mount-")
         self.addCleanup(self._directory.cleanup)
         base = Path(self._directory.name)
         self.base = base
@@ -565,11 +565,11 @@ class ToolMountTest(unittest.TestCase):
         (self.request / "request.json").write_text("{}", encoding="utf-8")
         self.limits = SandboxLimits()
         self.mounts = (
-            (self.code.resolve(), "/koawa-code/koawa_agent_v2"),
-            (self.request.resolve(), "/koawa-request"),
+            (self.code.resolve(), "/seccode-code/seccode"),
+            (self.request.resolve(), "/seccode-request"),
         )
         # `_WORKER_PROFILE` 来自 sandbox.workspace_tools;真实的工作 profile。
-        from koawa_agent_v2.sandbox.workspace_tools import _WORKER_PROFILE
+        from seccode.sandbox.workspace_tools import _WORKER_PROFILE
 
         self.profile = _WORKER_PROFILE
 
@@ -599,7 +599,7 @@ class ToolMountTest(unittest.TestCase):
         limits = self.limits
         return {
             "Id": "c" * 64,
-            "Name": f"/koawa-v2-{allocation.allocation_id.hex}",
+            "Name": f"/seccode-{allocation.allocation_id.hex}",
             "Image": allocation.image_id,
             "Path": self.profile.argv[0],
             "Args": list(self.profile.argv[1:]),
@@ -628,9 +628,9 @@ class ToolMountTest(unittest.TestCase):
                 {"Type": "bind", "Source": str(self.root.resolve()),
                  "Destination": "/workspace", "RW": True},
                 {"Type": "bind", "Source": str(self.mounts[0][0]),
-                 "Destination": "/koawa-code/koawa_agent_v2", "RW": False},
+                 "Destination": "/seccode-code/seccode", "RW": False},
                 {"Type": "bind", "Source": str(self.mounts[1][0]),
-                 "Destination": "/koawa-request", "RW": False},
+                 "Destination": "/seccode-request", "RW": False},
             ],
         }
 
@@ -652,10 +652,10 @@ class ToolMountTest(unittest.TestCase):
         self.assertEqual(3, len(mounts))
         self.assertIn(f"type=bind,src={self.root.resolve()},dst=/workspace", mounts)
         self.assertIn(
-            f"type=bind,src={self.mounts[0][0]},dst=/koawa-code/koawa_agent_v2,readonly", mounts
+            f"type=bind,src={self.mounts[0][0]},dst=/seccode-code/seccode,readonly", mounts
         )
         self.assertIn(
-            f"type=bind,src={self.mounts[1][0]},dst=/koawa-request,readonly", mounts
+            f"type=bind,src={self.mounts[1][0]},dst=/seccode-request,readonly", mounts
         )
         self.assertEqual("none", arguments[arguments.index("--network") + 1])
         self.assertIn("--read-only", arguments)
@@ -663,10 +663,10 @@ class ToolMountTest(unittest.TestCase):
     def test_mount_destinations_are_a_closed_set(self) -> None:
         profile = SandboxCommandProfile("unit", ("/bin/true",))
         for note, mounts in (
-            ("重复目标", ((self.code, "/koawa-request"), (self.request, "/koawa-request"))),
+            ("重复目标", ((self.code, "/seccode-request"), (self.request, "/seccode-request"))),
             ("集合之外", ((self.request, "/etc"),)),
-            ("目标不是精确匹配", ((self.request, "/koawa-request/nested"),)),
-            ("代码挂载的包根不对", ((self.code, "/koawa-code"),)),
+            ("目标不是精确匹配", ((self.request, "/seccode-request/nested"),)),
+            ("代码挂载的包根不对", ((self.code, "/seccode-code"),)),
         ):
             with self.subTest(note=note):
                 with self.assertRaises(SandboxError) as caught:

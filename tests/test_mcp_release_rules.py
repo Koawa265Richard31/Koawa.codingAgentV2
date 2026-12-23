@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from koawa_agent_v2.mcp.release_rules import (
+from seccode.mcp.release_rules import (
     MAX_EXCERPT_CHARS,
     McpReleaseRule,
     McpReleaseRuleError,
@@ -120,7 +120,7 @@ class HandlerIntegrationTest(unittest.TestCase):
     """bind_tool_handler honours the configured rule set."""
 
     def test_handler_default_and_configured(self) -> None:
-        from koawa_agent_v2.mcp import connection_manager as cm
+        from seccode.mcp import connection_manager as cm
 
         class _Result:
             content = SECRET

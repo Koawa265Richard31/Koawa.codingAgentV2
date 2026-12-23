@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.control.schema import (
+from seccode.control.schema import (
     CURRENT_SCHEMA_VERSION,
     DATABASE_LEGACY_EXPORT_REQUIRED,
     DATABASE_SCHEMA_TOO_NEW,
@@ -27,8 +27,8 @@ from koawa_agent_v2.control.schema import (
     register_fault_hook,
     schema_signature,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.event_store import EventStoreError
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.event_store import EventStoreError
 from tests.fixtures.legacy_builder import (
     build_legacy_database,
     build_versioned_v1_database,
@@ -73,8 +73,8 @@ class WalInitializationTest(unittest.TestCase):
             connections.append(connection)
             return connection
 
-        with patch("koawa_agent_v2.control.sqlite_store.sqlite3.connect", side_effect=connect):
-            with patch("koawa_agent_v2.control.sqlite_store.time.monotonic", **(
+        with patch("seccode.control.sqlite_store.sqlite3.connect", side_effect=connect):
+            with patch("seccode.control.sqlite_store.time.monotonic", **(
                 {"side_effect": clock} if clock else {"return_value": 0}
             )):
                 try:
@@ -274,9 +274,9 @@ class SchemaMigrationTest(unittest.TestCase):
         build_versioned_v1_database(database)
         body = (
             "import sys\nsys.path.insert(0, " + repr(str(ROOT / "src")) + ")\n"
-            "from koawa_agent_v2.control.sqlite_store import SqliteEventStore\n"
+            "from seccode.control.sqlite_store import SqliteEventStore\n"
             "SqliteEventStore(" + repr(str(database)) + ")\n"
-            "from koawa_agent_v2.control.schema import ensure_schema\n"
+            "from seccode.control.schema import ensure_schema\n"
             "print(ensure_schema(" + repr(str(database)) + "))\n",
         )
         processes = [

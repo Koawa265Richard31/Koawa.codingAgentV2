@@ -11,18 +11,18 @@ from pathlib import Path
 from threading import Event
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
-from koawa_agent_v2.workspace.artifacts import (
+from seccode.agents.graph import AgentError
+from seccode.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.workspace.artifacts import (
     ArtifactPackageRef, ArtifactPackageStore, ArtifactV2, TestEvidenceRef,
     package_from_snapshot,
 )
-from koawa_agent_v2.workspace.container import ContainerResult
-from koawa_agent_v2.workspace.content import capture_repository, repository_identity
-from koawa_agent_v2.workspace.effects import WorkspaceEffectState, WorkspaceEffectStore
-from koawa_agent_v2.workspace.integration import DurableArtifactIntegrator, IntegrationReceiptRef
+from seccode.workspace.container import ContainerResult
+from seccode.workspace.content import capture_repository, repository_identity
+from seccode.workspace.effects import WorkspaceEffectState, WorkspaceEffectStore
+from seccode.workspace.integration import DurableArtifactIntegrator, IntegrationReceiptRef
 from scripts.stability_benchmark import atomic_json
 
 

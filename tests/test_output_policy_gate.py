@@ -11,15 +11,15 @@ from pathlib import Path
 from collections import deque
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.verification.output_policy import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.verification.output_policy import (
     BODY_VISIBILITY,
     POLICY_VERSION,
     safe_diagnostics,
 )
-from koawa_agent_v2.verification.runner import CommandOutcome, CommandResult
-from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+from seccode.verification.runner import CommandOutcome, CommandResult
+from seccode.verification.tools import build_verified_coding_tool_registry
 
 
 class _ScriptedRunner:
@@ -56,7 +56,7 @@ class _ScriptedRunner:
 
 class OutputPolicyGateTest(unittest.TestCase):
     def test_receipt_carries_diagnostics_only(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-outpol-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="seccode-outpol-") as tmp:
             root = Path(tmp)
             (root / "app.py").write_text("value = 1\n", encoding="utf-8")
             import subprocess
@@ -94,7 +94,7 @@ class OutputPolicyGateTest(unittest.TestCase):
             self.assertTrue(document["stdout_truncated"] is False)
 
     def test_safe_diagnostics_excludes_bodies(self) -> None:
-        from koawa_agent_v2.verification.runner import CommandOutcome
+        from seccode.verification.runner import CommandOutcome
 
         result = CommandResult(
             profile_id="p",

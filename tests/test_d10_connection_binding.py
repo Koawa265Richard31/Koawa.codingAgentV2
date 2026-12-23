@@ -6,28 +6,28 @@ import threading
 import time
 import unittest
 
-from koawa_agent_v2.mcp.connection_manager import (
+from seccode.mcp.connection_manager import (
     McpCallResult,
     McpOutcomeUncertain,
     McpSession,
     McpSessionError,
     bind_tool_handler,
 )
-from koawa_agent_v2.mcp.protocol import (
+from seccode.mcp.protocol import (
     MCP_PROTOCOL_VERSION,
     TOOLS_LIST_CHANGED_NOTIFICATION,
     notification_payload,
     parse_message,
     response_payload,
 )
-from koawa_agent_v2.mcp.tool_binding import (
+from seccode.mcp.tool_binding import (
     McpBinding,
     McpBindingError,
     McpCatalog,
     bind_catalog,
 )
-from koawa_agent_v2.mcp.transport import TransportClosed, TransportTimeout
-from koawa_agent_v2.authorization.policy import (
+from seccode.mcp.transport import TransportClosed, TransportTimeout
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -435,8 +435,8 @@ class McpSessionTest(unittest.TestCase):
 
         worker = threading.Thread(target=respond)
         worker.start()
-        from koawa_agent_v2.execution.loop import ToolExecutionContext
-        from koawa_agent_v2.model.protocol import ModelCallRef
+        from seccode.execution.loop import ToolExecutionContext
+        from seccode.model.protocol import ModelCallRef
         from uuid import uuid4
 
         model_turn_id = uuid4()
@@ -466,8 +466,8 @@ class McpSessionTest(unittest.TestCase):
         catalog = self._connect(session, fake, [_tool("echo")])
         binding = catalog.bindings["server__echo"]
         handler = bind_tool_handler(session, binding)
-        from koawa_agent_v2.execution.loop import ToolExecutionContext
-        from koawa_agent_v2.model.protocol import ModelCallRef
+        from seccode.execution.loop import ToolExecutionContext
+        from seccode.model.protocol import ModelCallRef
         from uuid import uuid4
 
         model_turn_id = uuid4()

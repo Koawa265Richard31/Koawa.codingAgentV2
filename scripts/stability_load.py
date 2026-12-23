@@ -19,10 +19,10 @@ for directory in (REPO, REPO / "src"):
         sys.path.insert(0, str(directory))
 
 from scripts.stability_scenarios import NOW, event_digest, read_events, store_at
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane, terminal_result_identity
-from koawa_agent_v2.agents.graph import AgentError, AgentState
-from koawa_agent_v2.agents.resources import budget_stream, capacity_stream, rebuild_budget, rebuild_capacity
-from koawa_agent_v2.control.event_store import StreamId
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane, terminal_result_identity
+from seccode.agents.graph import AgentError, AgentState
+from seccode.agents.resources import budget_stream, capacity_stream, rebuild_budget, rebuild_capacity
+from seccode.control.event_store import StreamId
 
 
 EXPECTED_SPAWN_REJECTIONS = frozenset({
@@ -251,9 +251,9 @@ def heartbeat_takeover(path: Path, *, cycles: int) -> dict:
 def mcp_pending_storm(*, pending: int, notifications: int) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock, enumerate as threads
-    from koawa_agent_v2.mcp import McpSession, McpSessionError, StdioTransport
-    from koawa_agent_v2.mcp.protocol import notification_payload
-    from koawa_agent_v2.telemetry.faults import NoOpFaultPort
+    from seccode.mcp import McpSession, McpSessionError, StdioTransport
+    from seccode.mcp.protocol import notification_payload
+    from seccode.telemetry.faults import NoOpFaultPort
 
     _positive(pending, "pending", 100)
     _positive(notifications, "notifications", 65536)
@@ -352,7 +352,7 @@ if __name__ == "__main__":
         from scripts.stability_benchmark import atomic_json, canonical_bytes, _git_commit
         if args.case is None or args.report is None:
             parser.error("--case and --report are required")
-        with tempfile.TemporaryDirectory(prefix="koawa-stability-load-") as raw:
+        with tempfile.TemporaryDirectory(prefix="seccode-stability-load-") as raw:
             path = Path(raw) / "load.sqlite3"
             if args.case == "spawn":
                 result = concurrent_spawn(path, workers=args.workers, capacity=args.capacity, budget=args.budget)

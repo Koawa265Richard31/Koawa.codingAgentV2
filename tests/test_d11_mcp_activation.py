@@ -15,38 +15,38 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.authorization.approval_service import ApprovalService
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.ledger import (
+from seccode.authorization.approval_service import ApprovalService
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop
+from seccode.ledger import (
     LedgerExecutor,
     ToolLedgerStore,
     logical_execution_id,
 )
-from koawa_agent_v2.ledger.protocol import (
+from seccode.ledger.protocol import (
     RecoveryMode,
     SideEffectClass,
     ToolRecoveryProfile,
 )
-from koawa_agent_v2.mcp import McpSession
-from koawa_agent_v2.mcp.activation import (
+from seccode.mcp import McpSession
+from seccode.mcp.activation import (
     ActivationService,
     McpActivationError,
     process_start_scope,
     resolve_launch_identity,
     stage_code_artifacts,
 )
-from koawa_agent_v2.mcp.launcher import (
+from seccode.mcp.launcher import (
     HostTrustedLauncher,
     SandboxedLauncher,
 )
-from koawa_agent_v2.mcp.tool_binding import (
+from seccode.mcp.tool_binding import (
     PhysicalSessionFence,
     bind_catalog,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.assembly import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.assembly import (
     ActivationPending,
     RuntimeAssemblyError,
     assemble_control_plane,
@@ -54,7 +54,7 @@ from koawa_agent_v2.runtime.assembly import (
     assemble_runtime,
     preflight_execution_activation,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     McpExecutionProfile,
     McpResourceLimits,
     McpServerConfig,
@@ -68,12 +68,12 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
     load_runtime_config,
 )
-from koawa_agent_v2.telemetry.faults import FaultPoint
-from koawa_agent_v2.telemetry.trace import TraceStore
+from seccode.telemetry.faults import FaultPoint
+from seccode.telemetry.trace import TraceStore
 
 
 def _fixture_command() -> tuple[str, ...]:
-    from koawa_agent_v2.mcp import spawn_fixture_command
+    from seccode.mcp import spawn_fixture_command
 
     return tuple(spawn_fixture_command())
 
@@ -332,7 +332,7 @@ class _CountingSpawner:
 
 class _RealCountingSpawner:
     def __init__(self) -> None:
-        from koawa_agent_v2.mcp.transport import SystemProcessSpawner
+        from seccode.mcp.transport import SystemProcessSpawner
 
         self._delegate = SystemProcessSpawner()
         self.specs: list = []
@@ -797,7 +797,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_host_trusted_launcher_stages_argv_and_minimal_env(self) -> None:
         server = _host_trusted_server(
-            extra_env=(("KOAWA_CANARY", "secret-value"),),
+            extra_env=(("SECCODE_CANARY", "secret-value"),),
         )
         plan, ticket = self._ticket(server)
         launcher = HostTrustedLauncher(
@@ -813,7 +813,7 @@ class LauncherTest(unittest.TestCase):
         # The real argv was rewritten to the staged executable path.
         self.assertTrue(str(self.staging) in command[0])
         env = self.spawner.last_env
-        self.assertEqual("secret-value", env["KOAWA_CANARY"])
+        self.assertEqual("secret-value", env["SECCODE_CANARY"])
         self.assertIn("PYTHONHASHSEED", env)
         self.assertIn("PYTHONUTF8", env)
         self.assertIsNotNone(endpoint.pid)
@@ -862,7 +862,7 @@ class LauncherTest(unittest.TestCase):
         )
         # D25 W4: an unreachable Docker executable is a pre-create failure -
         # recorded failed_before_start, zero host spawn, stable code.
-        from koawa_agent_v2.sandbox.runtime import SandboxAllocationStore
+        from seccode.sandbox.runtime import SandboxAllocationStore
 
         launcher = SandboxedLauncher(
             self.service,
@@ -928,10 +928,10 @@ class IdentityAndSnapshotTest(unittest.TestCase):
         self.assertNotEqual(fence_a.session_instance_id, fence_b.session_instance_id)
 
     def test_loop_snapshot_round_is_frozen_and_used_for_definitions(self) -> None:
-        from koawa_agent_v2.runtime.composite_registry import ToolCatalogSnapshot
-        from koawa_agent_v2.model.protocol import ToolCallItem, ToolDefinition, ModelRequest, FinishReason, AssistantTextItem, ModelTurn
-        from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopLimits
-        from koawa_agent_v2.model.stream import StreamLimits
+        from seccode.runtime.composite_registry import ToolCatalogSnapshot
+        from seccode.model.protocol import ToolCallItem, ToolDefinition, ModelRequest, FinishReason, AssistantTextItem, ModelTurn
+        from seccode.execution.loop import AgentLoop, AgentLoopLimits
+        from seccode.model.stream import StreamLimits
         from uuid import uuid4
 
         class _SnapshotExecutor:
@@ -1166,7 +1166,7 @@ class AppRuntimeActivationFlowTest(unittest.TestCase):
 
 
 def _text_stream(request, text: str):
-    from koawa_agent_v2.model.protocol import (
+    from seccode.model.protocol import (
         AssistantTextItem,
         FinishReason,
         ItemCompleted,

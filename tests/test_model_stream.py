@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     ContentDelta,
     ContentKind,
@@ -31,7 +31,7 @@ from koawa_agent_v2.model.protocol import (
     UsageReported,
     UserMessage,
 )
-from koawa_agent_v2.model.stream import (
+from seccode.model.stream import (
     ModelStreamAssembler,
     StreamLimits,
     assemble_model_stream,

@@ -8,13 +8,13 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.control import AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.agents.messages import MessageKind
-from koawa_agent_v2.agents.scheduler import AgentScheduler, ScriptedAgentProvider
-from koawa_agent_v2.control.schema import inject_fault, register_fault_hook
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.telemetry.faults import (
+from seccode.agents.control import AgentControlPlane
+from seccode.agents.graph import AgentError
+from seccode.agents.messages import MessageKind
+from seccode.agents.scheduler import AgentScheduler, ScriptedAgentProvider
+from seccode.control.schema import inject_fault, register_fault_hook
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.telemetry.faults import (
     FaultPoint, InjectedFault, NoOpFaultPort, RecordingFaultPort, adapt_fault_callback,
     using_fault_port, validate_fault_facts,
 )
@@ -115,7 +115,7 @@ class ProductionPortIntegrationTest(unittest.TestCase):
     def test_independent_cold_import_orders_have_no_runtime_cycle(self):
         root = Path(__file__).resolve().parents[1]
         for module in ("telemetry.faults", "control.schema", "agents.control", "telemetry.trace"):
-            result = subprocess.run([sys.executable, "-c", f"import koawa_agent_v2.{module}"],
+            result = subprocess.run([sys.executable, "-c", f"import seccode.{module}"],
                                     cwd=root, env={**os.environ, "PYTHONPATH": str(root / "src")},
                                     capture_output=True, text=True, timeout=15,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

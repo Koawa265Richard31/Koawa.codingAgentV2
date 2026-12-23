@@ -20,8 +20,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.runtime.config import (
+from seccode.authorization.policy import Decision
+from seccode.runtime.config import (
     DEFAULT_SYSTEM_PROMPT,
     RuntimeConfigError,
     SandboxRunner,
@@ -29,13 +29,13 @@ from koawa_agent_v2.runtime.config import (
     WorkspaceWriteConfig,
     load_runtime_config,
 )
-from koawa_agent_v2.workspace.task_grant_rules import (
+from seccode.workspace.task_grant_rules import (
     normalize_outbound_data,
     normalize_remote_operations,
     normalize_task_id,
     normalize_tool_names,
 )
-from koawa_agent_v2.workspace.write_scope_model import TaskGrantError
+from seccode.workspace.write_scope_model import TaskGrantError
 
 
 def _write_config(root: Path, document: dict) -> Path:
@@ -207,7 +207,7 @@ class WorkspaceModeConfigTest(unittest.TestCase):
         self.assertEqual(3, v3.config_schema_version)
 
     def test_mode_vocabulary_lives_only_in_config_assembly_and_facade(self) -> None:
-        source_root = Path(__file__).resolve().parents[1] / "src" / "koawa_agent_v2"
+        source_root = Path(__file__).resolve().parents[1] / "src" / "seccode"
         hits = sorted(
             path.relative_to(source_root).as_posix()
             for path in source_root.rglob("*.py")
@@ -230,7 +230,7 @@ class WorkspaceModeConfigTest(unittest.TestCase):
         )
 
     def test_app_has_no_mode_object_branches_or_mode_specific_methods(self) -> None:
-        source_root = Path(__file__).resolve().parents[1] / "src" / "koawa_agent_v2"
+        source_root = Path(__file__).resolve().parents[1] / "src" / "seccode"
         app_path = source_root / "runtime" / "app.py"
         app_tree = ast.parse(app_path.read_text(encoding="utf-8"))
         forbidden_attributes = {
@@ -319,7 +319,7 @@ class ToolSurfaceRootTest(unittest.TestCase):
     def test_each_mode_answers_with_its_own_directory(self) -> None:
         from types import SimpleNamespace
 
-        from koawa_agent_v2.runtime.modes.facade import tool_surface_root
+        from seccode.runtime.modes.facade import tool_surface_root
 
         config = SimpleNamespace(repo=Path("repo"))
         # 默认档与 user_trust:配置里的仓库。
@@ -348,7 +348,7 @@ class ToolSurfaceRootTest(unittest.TestCase):
         # 委派层要父级工具面的目录时只能问门面;直接去读档位对象是被约束 b
         # 禁止的(上面的 AST 扫描对 delegation.py 同样生效)。这里再钉一次
         # 调用方向,免得以后有人把分支抄回委派层。
-        source_root = Path(__file__).resolve().parents[1] / "src" / "koawa_agent_v2"
+        source_root = Path(__file__).resolve().parents[1] / "src" / "seccode"
         delegation = (source_root / "runtime" / "delegation.py").read_text(encoding="utf-8")
         self.assertIn("tool_surface_root", delegation)
         for name in (

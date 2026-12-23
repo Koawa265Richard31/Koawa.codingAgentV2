@@ -18,17 +18,17 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from unittest import mock
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     IdempotencyConflict,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.model.protocol import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.worker import TurnWorker
+from seccode.model.protocol import (
     FinishReason,
     ModelCallRef,
     ModelTurn,
@@ -37,21 +37,21 @@ from koawa_agent_v2.model.protocol import (
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.recovery.context import (
+from seccode.recovery.context import (
     ReconstructionError,
     pending_delivery_calls,
     reduce_execution,
 )
-from koawa_agent_v2.recovery.coordinator import RecoveryCoordinator
-from koawa_agent_v2.recovery.delivery import (
+from seccode.recovery.coordinator import RecoveryCoordinator
+from seccode.recovery.delivery import (
     DeliveryLogCorruption,
     DeliveryProtocolMismatch,
     DeliveryRecoveryPaused,
     backfill_delivery_decisions,
 )
-from koawa_agent_v2.recovery.execution import DurableExecutionRecorder
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.retrieval.projection import (
+from seccode.recovery.execution import DurableExecutionRecorder
+from seccode.recovery.store import CheckpointStore
+from seccode.retrieval.projection import (
     DELIVERY_DECIDED_EVENT,
     DELIVERY_RECEIPT,
     DELIVERY_UNAVAILABLE,
@@ -65,7 +65,7 @@ from koawa_agent_v2.retrieval.projection import (
     source_digest,
     test_diagnostics,
 )
-from koawa_agent_v2.verification.output_policy import POLICY_VERSION
+from seccode.verification.output_policy import POLICY_VERSION
 from tests.test_agent_loop import ScriptedClient, _final_script
 
 
@@ -156,7 +156,7 @@ class _Fixture:
                 )["projection"]
             )
         else:
-            from koawa_agent_v2.retrieval.projection import (
+            from seccode.retrieval.projection import (
                 unavailable_placeholder,
             )
 
@@ -204,7 +204,7 @@ class _Fixture:
         claim = RecoveryCoordinator(
             runtime, checkpoints, owner_id="new",
         ).claim_stale(candidate, force=True)
-        from koawa_agent_v2.execution.loop import AgentLoop
+        from seccode.execution.loop import AgentLoop
 
         worker = TurnWorker(
             runtime,
@@ -439,7 +439,7 @@ class DeliveryRecoveryStatesTest(unittest.TestCase):
     def test_lookup_failure_pauses_without_judgment(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dg-pause-") as tmp:
             fixture = _Fixture(tmp)
-            from koawa_agent_v2.retrieval import projection as projection_mod
+            from seccode.retrieval import projection as projection_mod
 
             with mock.patch.object(
                 projection_mod,

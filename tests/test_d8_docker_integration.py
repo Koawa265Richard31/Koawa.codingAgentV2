@@ -15,11 +15,11 @@ from typing import Any, Sequence
 from unittest import mock
 from uuid import UUID, uuid4
 
-import koawa_agent_v2.sandbox.runtime as sandbox_runtime
-from koawa_agent_v2.control.event_store import EventStoreError
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoopCancelled
-from koawa_agent_v2.sandbox.protocol import (
+import seccode.sandbox.runtime as sandbox_runtime
+from seccode.control.event_store import EventStoreError
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoopCancelled
+from seccode.sandbox.protocol import (
     ALLOCATION_ID_LABEL,
     AllocationState,
     MANAGED_LABEL,
@@ -30,14 +30,14 @@ from koawa_agent_v2.sandbox.protocol import (
     SandboxError,
     SandboxLimits,
 )
-from koawa_agent_v2.sandbox.runtime import (
+from seccode.sandbox.runtime import (
     ContainerReaper,
     DockerCommandRunner,
     DockerSandboxDoctor,
     SandboxAllocationStore,
     resolve_workspace_mount,
 )
-from koawa_agent_v2.verification.runner import CommandOutcome
+from seccode.verification.runner import CommandOutcome
 
 
 IMAGE_ID = (
@@ -212,7 +212,7 @@ class D8DockerPrerequisiteTest(unittest.TestCase):
         self.assertEqual("immutable_image_id_required", report.error_code)
 
     def test_workspace_mount_is_canonical_and_rejects_link_escape(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-d8-mount-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-d8-mount-") as directory:
             base = Path(directory)
             workspace = base / "workspace"
             outside = base / "outside"
@@ -265,7 +265,7 @@ class D8DockerPrerequisiteTest(unittest.TestCase):
                     link.unlink()
 
     def test_workspace_mount_rejects_same_volume_hard_link_escape(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-d8-hardlink-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-d8-hardlink-") as directory:
             base = Path(directory)
             workspace = base / "workspace"
             workspace.mkdir()
@@ -284,7 +284,7 @@ class D8DockerPrerequisiteTest(unittest.TestCase):
 
 class D8DockerRunnerIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-d8-docker-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-d8-docker-")
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
         self.workspace = self.base / "workspace"
@@ -408,13 +408,13 @@ facts = {
     "uid": os.getuid(),
     "gid": os.getgid(),
     "cwd": os.getcwd(),
-    "host_secret": os.environ.get("KOAWA_D8_HOST_SECRET"),
+    "host_secret": os.environ.get("SECCODE_D8_HOST_SECRET"),
     "home": os.environ.get("HOME"),
     "root_readable": can_read_directory("/root"),
-    "rootfs_writable": can_write("/etc/koawa-d8-probe", "x"),
+    "rootfs_writable": can_write("/etc/seccode-d8-probe", "x"),
     "workspace_writable": can_write("/workspace/fixture.txt", "x"),
     "git_writable": can_write("/workspace/.git/config", "x"),
-    "tmp_writable": can_write("/tmp/koawa-d8-probe", "x"),
+    "tmp_writable": can_write("/tmp/seccode-d8-probe", "x"),
     "docker_socket": pathlib.Path("/var/run/docker.sock").exists(),
     "outside_visible": pathlib.Path("/outside-sentinel.txt").exists(),
     "network_reachable": network_reachable(),
@@ -449,7 +449,7 @@ print("stderr-evidence", file=sys.stderr)
             limits=limits,
             fault_hook=inspect_after_create,
         )
-        secret_name = "KOAWA_D8_HOST_SECRET"
+        secret_name = "SECCODE_D8_HOST_SECRET"
         previous_secret = os.environ.get(secret_name)
         os.environ[secret_name] = "host-must-not-enter-container"
         try:
@@ -491,7 +491,7 @@ print("stderr-evidence", file=sys.stderr)
         self.assertEqual("/workspace", config["WorkingDir"])
         self.assertEqual("/usr/local/bin/python", inspected["Path"])
         self.assertNotIn(
-            "KOAWA_D8_HOST_SECRET=host-must-not-enter-container",
+            "SECCODE_D8_HOST_SECRET=host-must-not-enter-container",
             config["Env"],
         )
         self.assertIn("TZ=UTC", config["Env"])
@@ -800,7 +800,7 @@ print(json.dumps({"launched": len(children), "failure": failure}))
             command_digest="2" * 64,
             deadline_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
-        expected_name = f"koawa-v2-{allocation.allocation_id.hex}"
+        expected_name = f"seccode-{allocation.allocation_id.hex}"
         original_id = self._manual_create(
             allocation.expected_labels,
             name=expected_name,
@@ -808,7 +808,7 @@ print(json.dumps({"launched": len(children), "failure": failure}))
         allocation = allocation_store.bind(allocation, original_id)
         clone_id = self._manual_create(
             allocation.expected_labels,
-            name=f"koawa-v2-clone-{allocation.allocation_id.hex}",
+            name=f"seccode-clone-{allocation.allocation_id.hex}",
         )
         try:
             self.assertEqual(
@@ -865,7 +865,7 @@ print(json.dumps({"launched": len(children), "failure": failure}))
                 )
                 container_id = self._manual_create(
                     labels,
-                    name=f"koawa-v2-{allocation.allocation_id.hex}",
+                    name=f"seccode-{allocation.allocation_id.hex}",
                 )
                 try:
                     bound = allocation_store.bind(allocation, container_id)
@@ -1045,7 +1045,7 @@ print(json.dumps({"launched": len(children), "failure": failure}))
                 )
         self.assertIs(cancellation, caught.exception)
         self.assertEqual(
-            f"/koawa-v2-{created['allocation_id'].hex}",
+            f"/seccode-{created['allocation_id'].hex}",
             created["name"],
         )
         open_allocation = runner.allocation_store.load(created["allocation_id"])

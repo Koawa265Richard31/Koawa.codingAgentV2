@@ -17,19 +17,19 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.retrieval.projection import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.retrieval.projection import (
     ResultProjectionStore,
     search_projections,
 )
-from koawa_agent_v2.retrieval.result_read_tool import (
+from seccode.retrieval.result_read_tool import (
     register_result_read_tool,
 )
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.verification.release_contracts import (
+from seccode.tools.registry import ToolRegistry
+from seccode.verification.release_contracts import (
     ProfileReleaseContract,
     ReleaseMode,
 )
@@ -201,7 +201,7 @@ class SearchPaginationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="n1-pag-") as tmp:
             fixture = _Fixture(tmp)
             # Tiny hit budget forces pagination across the three facts.
-            import koawa_agent_v2.retrieval.projection as projection_mod
+            import seccode.retrieval.projection as projection_mod
             from unittest import mock
 
             with mock.patch.object(projection_mod, "SEARCH_MAX_HITS", 2):

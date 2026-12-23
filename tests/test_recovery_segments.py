@@ -14,9 +14,9 @@ import unittest
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-from koawa_agent_v2.control.event_store import EventMetadata, StoredEvent, StreamId
-from koawa_agent_v2.recovery.context import (
+from seccode.control.durable_json import canonical_json_bytes_v1
+from seccode.control.event_store import EventMetadata, StoredEvent, StreamId
+from seccode.recovery.context import (
     ExecutionProjection,
     ReconstructionError,
     SEED_PROJECTION_KEYS,
@@ -24,8 +24,8 @@ from koawa_agent_v2.recovery.context import (
     projection_document,
     reduce_execution,
 )
-from koawa_agent_v2.recovery.execution import validate_execution_segments
-from koawa_agent_v2.recovery.protocol import RunPhase
+from seccode.recovery.execution import validate_execution_segments
+from seccode.recovery.protocol import RunPhase
 
 
 def _stored(stream_version, event_type, payload, run_id, thread_id, turn_id, schema_version=None):

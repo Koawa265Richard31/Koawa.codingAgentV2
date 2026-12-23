@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from uuid import UUID
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.ledger import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.ledger import (
     ToolExecutionState,
     ToolLedgerStore,
     ToolRecoveryManager,

@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.model.protocol import InstructionMessage, UserMessage
-from koawa_agent_v2.runtime.session import (
+from seccode.model.protocol import InstructionMessage, UserMessage
+from seccode.runtime.session import (
     SessionHistory,
     SessionTurn,
     load_project_note,

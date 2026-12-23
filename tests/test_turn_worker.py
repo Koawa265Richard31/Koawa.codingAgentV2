@@ -7,14 +7,14 @@ from pathlib import Path
 from typing import TypeAlias
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import (
+from seccode.execution.loop import (
     AgentLoop,
     CancellationToken,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.control.event_store import WrongExpectedVersion
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import WrongExpectedVersion
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -29,17 +29,17 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.control.models import ThreadStatus, TurnStatus
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.execution.worker import ContextUnavailable, TurnWorker
-from koawa_agent_v2.ledger import (
+from seccode.control.models import ThreadStatus, TurnStatus
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.runtime import ThreadRuntime
+from seccode.execution.worker import ContextUnavailable, TurnWorker
+from seccode.ledger import (
     READ_ONLY_PROFILE,
     LedgerExecutor,
     ToolLedgerStore,
 )
-from koawa_agent_v2.recovery import CheckpointStore
-from koawa_agent_v2.recovery.coordinator import RecoveryCoordinator
+from seccode.recovery import CheckpointStore
+from seccode.recovery.coordinator import RecoveryCoordinator
 
 
 StreamScript: TypeAlias = Callable[[ModelRequest], Iterable[ModelStreamEvent]]
@@ -505,15 +505,15 @@ class CanonicalSeedWorkerTest(unittest.TestCase):
     def test_forged_second_seed_cannot_change_context_and_fails_closed(self) -> None:
         """A second seed in the same run segment is rejected before the provider."""
         from datetime import datetime, timezone
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata,
             NewEvent,
             StreamId,
             StreamWrite,
         )
 
-        from koawa_agent_v2.recovery import execution_seed
-        from koawa_agent_v2.model.protocol import UserMessage
+        from seccode.recovery import execution_seed
+        from seccode.model.protocol import UserMessage
 
         thread, queued = self.create_queued("atomic task")
         seed_one = execution_seed(
@@ -582,7 +582,7 @@ class CanonicalSeedWorkerTest(unittest.TestCase):
     def test_run_without_seed_fails_closed_before_provider(self) -> None:
         """A fact stream without a leading seed is corrupt, never replayed."""
         from datetime import datetime, timezone
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.event_store import (
             EventMetadata,
             NewEvent,
             StreamId,
@@ -632,7 +632,7 @@ class CanonicalSeedWorkerTest(unittest.TestCase):
 
     def test_resumed_worker_uses_seed_pinned_semantics_not_later_config(self) -> None:
         """Provider/model/max tokens pinned by the seed survive config changes."""
-        from koawa_agent_v2.recovery.coordinator import RecoveryCoordinator
+        from seccode.recovery.coordinator import RecoveryCoordinator
 
         _, queued = self.create_queued("pin the semantics")
         killed_client = ScriptedClient(KeyboardInterrupt())
@@ -666,7 +666,7 @@ class CanonicalSeedWorkerTest(unittest.TestCase):
 
     def test_tool_and_model_projection_redaction_same_policy(self) -> None:
         """assistant/tool/MCP result and summary all redact under one policy."""
-        from koawa_agent_v2.control.event_store import StreamId
+        from seccode.control.event_store import StreamId
 
         _, queued = self.create_queued("scan the files")
         tool_content = "found sk-credential123456secret token=wxyz7890123456"

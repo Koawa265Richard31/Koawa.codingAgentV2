@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from koawa_agent_v2.path_rules import is_within, overlaps, relative_is_within
+from seccode.path_rules import is_within, overlaps, relative_is_within
 
 
 class PathContainmentTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class PathContainmentTests(unittest.TestCase):
             self.assertFalse(overlaps(bad, "/repo"))
 
     def test_nonexistent_paths_are_purely_lexical(self) -> None:
-        root = "/koawa-nonexistent-root-7f3a/src"
+        root = "/seccode-nonexistent-root-7f3a/src"
         value = root + "/nested/file.py"
         self.assertTrue(is_within(value, root))
         self.assertTrue(overlaps(root, value))

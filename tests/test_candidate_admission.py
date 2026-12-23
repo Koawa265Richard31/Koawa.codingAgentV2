@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from koawa_agent_v2.verification.admission import (
+from seccode.verification.admission import (
     ADMISSION_APPROVED,
     ADMISSION_REVIEW_REQUIRED,
     AdmissionError,

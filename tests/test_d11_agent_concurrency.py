@@ -14,26 +14,26 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     Principal,
     terminal_result_identity,
 )
-from koawa_agent_v2.agents.graph import AgentError, AgentState, ContextMode
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import (
+from seccode.agents.graph import AgentError, AgentState, ContextMode
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.scheduler import (
     AgentScheduler,
     ScriptedAgentProvider,
     WaitStrategy,
 )
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 class MutableClock:
@@ -186,8 +186,8 @@ class D11AgentConcurrencyTest(unittest.TestCase):
 
     def test_terminal_wins_race_and_deliver_appends_zero_events(self) -> None:
         """Barrier race: deliver's stale precondition loses, no events."""
-        from koawa_agent_v2.agents.control import Principal
-        from koawa_agent_v2.agents.control import terminal_result_identity
+        from seccode.agents.control import Principal
+        from seccode.agents.control import terminal_result_identity
 
         worker = self._spawn("race")
         self.control.send_message(
@@ -471,7 +471,7 @@ class D11AgentConcurrencyTest(unittest.TestCase):
         alive = [
             thread.name
             for thread in threading.enumerate()
-            if thread.name.startswith("koawa-agent-lease-")
+            if thread.name.startswith("seccode-agent-lease-")
         ]
         self.assertEqual([], alive)
 

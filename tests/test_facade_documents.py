@@ -13,16 +13,16 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.approval_decision import ApprovalSubjectKind
-from koawa_agent_v2.authorization.approval_service import (
+from seccode.approval_decision import ApprovalSubjectKind
+from seccode.authorization.approval_service import (
     ApprovalService,
     SubjectApprovalRecord,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.errors import AgentError
-from koawa_agent_v2.ledger.store import ToolLedgerStore
-from koawa_agent_v2.runtime.modes.facade import ModeRuntimeFacade
-from koawa_agent_v2.runtime.modes.facade_documents import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.errors import AgentError
+from seccode.ledger.store import ToolLedgerStore
+from seccode.runtime.modes.facade import ModeRuntimeFacade
+from seccode.runtime.modes.facade_documents import (
     KIND_DELIVERY,
     KIND_READ,
     delivery_request_outcome,
@@ -31,8 +31,8 @@ from koawa_agent_v2.runtime.modes.facade_documents import (
     read_status_outcome,
     resolve_subject_outcome,
 )
-from koawa_agent_v2.runtime.modes.read_only import ReadOnlyMode
-from koawa_agent_v2.workspace.delivery_journal import DeliveryJournal
+from seccode.runtime.modes.read_only import ReadOnlyMode
+from seccode.workspace.delivery_journal import DeliveryJournal
 
 
 def _code(outcome) -> tuple[bool, str]:
@@ -96,7 +96,7 @@ class StatusMappingTest(unittest.TestCase):
 
 class _ApprovalsCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._temporary = tempfile.TemporaryDirectory(prefix="koawa-facade-docs-")
+        self._temporary = tempfile.TemporaryDirectory(prefix="seccode-facade-docs-")
         self.addCleanup(self._temporary.cleanup)
         store = SqliteEventStore(Path(self._temporary.name, "events.sqlite3"))
         self.approvals = ApprovalService(

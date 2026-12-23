@@ -6,14 +6,14 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError
+from seccode.model.protocol import (
     ModelCallRef,
     ToolCallEcho,
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.runtime.memory import MemoryConfig
 from tests.test_d23_loop_compaction import (
     RecordingCompactionSink,
     _tool_turn,

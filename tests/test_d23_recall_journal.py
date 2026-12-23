@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import UserMessage
-from koawa_agent_v2.runtime.memory import MemoryConfig
-from koawa_agent_v2.runtime.session import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import UserMessage
+from seccode.runtime.memory import MemoryConfig
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionTurn,
@@ -194,7 +194,7 @@ class RecallIntegrationTest(unittest.TestCase):
         self._turn("fix the parser crash")
         self._turn("fix the parser crash")
         self._turn("refactor the UI layout")
-        from koawa_agent_v2.runtime.session import SessionMemory
+        from seccode.runtime.session import SessionMemory
         memory = SessionMemory(self.store, self.runtime)
         hits = memory.recall(self.thread.thread_id, "parser")
         self.assertEqual(len(hits), 2)

@@ -2,7 +2,7 @@
 
 仓库工具、候选的 Git 命令和测试在断网容器里对同一个候选执行。需要本机
 Docker 和带 Git 的运行镜像:``docker build -f docker/agent-runtime.Dockerfile
--t koawa-agent-runtime:local .``。缺任何一项整组跳过。
+-t seccode-agent-runtime:local .``。缺任何一项整组跳过。
 
 容器确实执行过的证据取自沙箱分配账本:每个 worker 请求对应一次
 ``sandbox.container-started.v1``,结束时全部 ``released``。
@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     InstructionMessage,
@@ -37,8 +37,8 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RuntimeConfig,
@@ -47,10 +47,10 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
     WorkspaceMode,
 )
-from koawa_agent_v2.sandbox.workspace_tools import SandboxWorkspaceTools
+from seccode.sandbox.workspace_tools import SandboxWorkspaceTools
 
 
-IMAGE_REFERENCE = "koawa-agent-runtime:local"
+IMAGE_REFERENCE = "seccode-agent-runtime:local"
 BROKEN = "def add(left, right):\n    return left - right\n"
 FIXED_LINE = "    return left + right  # fixed"
 TEST = (
@@ -293,7 +293,7 @@ class _ScriptedModel:
 class SandboxWorkspaceContainerTest(unittest.TestCase):
     def test_tools_git_views_and_tests_run_in_containers_against_one_candidate(self) -> None:
         image_id = _image_id()
-        with tempfile.TemporaryDirectory(prefix="koawa-swt-docker-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="seccode-swt-docker-") as temporary:
             base = Path(temporary)
             root = base / "repo"
             root.mkdir()
@@ -526,7 +526,7 @@ class _DelegatingModel:
 class SandboxWriteDelegationContainerTest(unittest.TestCase):
     def test_a_coding_child_tests_its_copy_in_a_container_under_sandbox_write(self) -> None:
         image_id = _image_id()
-        with tempfile.TemporaryDirectory(prefix="koawa-swt-delegate-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="seccode-swt-delegate-") as temporary:
             base = Path(temporary)
             root = base / "repo"
             root.mkdir()

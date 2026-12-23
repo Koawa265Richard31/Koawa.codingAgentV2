@@ -4,7 +4,7 @@
 
 - ``AgentControlPlane.record_merge_effect(request, *, parent_agent_id)`` 把一次
   merge 请求记入 workspace-effect 账本。``request`` 是
-  ``koawa_agent_v2.workspace.merge`` 的 :class:`MergeRequest`;
+  ``seccode.workspace.merge`` 的 :class:`MergeRequest`;
   ``parent_agent_id`` 是授权合并的父代理。
 - 幂等键只由 request 的 ``(source_agent_id, run_id, patch_digest)`` 决定
   (merge.py 的语义键不含 ``parent_agent_id``):相同输入两次调用返回相同的
@@ -42,12 +42,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import ContextMode
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.effects import WorkspaceEffectStore
-from koawa_agent_v2.workspace.merge import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import ContextMode
+from seccode.control.event_store import StreamId
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.effects import WorkspaceEffectStore
+from seccode.workspace.merge import (
     MergeRequest,
     canonical_patch_digest,
     export_worktree_patch,

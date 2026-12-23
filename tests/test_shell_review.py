@@ -10,17 +10,17 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.runtime.config import RuntimeConfigError, load_runtime_config
-from koawa_agent_v2.tools.shell import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef
+from seccode.runtime.config import RuntimeConfigError, load_runtime_config
+from seccode.tools.shell import (
     ShellArguments,
     ShellExecutor,
     ShellLimits,
     ShellMode,
     ShellTool,
 )
-from koawa_agent_v2.tools.shell_review import (
+from seccode.tools.shell_review import (
     CallableShellReviewer,
     ReviewPolicy,
     ShellReviewUnavailable,
@@ -76,7 +76,7 @@ class ShellReviewGateTest(unittest.TestCase):
             review_policy=self.policy,
         )
         with mock.patch(
-            "koawa_agent_v2.tools.shell._resolve_program",
+            "seccode.tools.shell._resolve_program",
             return_value=sys.executable,
         ):
             result = tool(
@@ -171,7 +171,7 @@ class ShellReviewGateTest(unittest.TestCase):
 
 class ShellReviewConfigTest(unittest.TestCase):
     def _write(self, document: dict) -> Path:
-        directory = Path(tempfile.mkdtemp(prefix="koawa-review-cfg-"))
+        directory = Path(tempfile.mkdtemp(prefix="seccode-review-cfg-"))
         (directory / "repo").mkdir()
         path = Path(directory, "config.json")
         path.write_text(json.dumps(document), encoding="utf-8")

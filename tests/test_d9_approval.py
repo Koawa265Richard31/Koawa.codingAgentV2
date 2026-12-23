@@ -10,25 +10,25 @@ from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.authorization.approval_service import (
+from seccode.authorization.approval_service import (
     ApprovalError,
     ApprovalService,
     ApprovalStatus,
     ApprovalWaiting,
 )
-from koawa_agent_v2.control.event_store import StreamId, WrongExpectedVersion
-from koawa_agent_v2.control.models import InvalidTransition, TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.ledger import (
+from seccode.control.event_store import StreamId, WrongExpectedVersion
+from seccode.control.models import InvalidTransition, TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext
+from seccode.ledger import (
     READ_ONLY_PROFILE,
     ToolExecutionState,
     ToolLedgerStore,
     ToolOutcomeBlocked,
 )
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.authorization.policy import (
+from seccode.model.protocol import ModelCallRef
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyVerdict,

@@ -16,9 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.runtime.modes import ReadOnlyMode, ReadOnlyModeError
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.runtime.modes import ReadOnlyMode, ReadOnlyModeError
 
 GIT = shutil.which("git")
 NOW = datetime(2026, 11, 21, 12, 0, 0, tzinfo=timezone.utc)

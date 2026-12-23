@@ -9,13 +9,13 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-from koawa_agent_v2.control.run_effects import effect_identity_digest
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
-from koawa_agent_v2.workspace.effects import WorkspaceEffectStore, WorkspaceEffectKind, WorkspaceEffectState, workspace_effect_id
-from koawa_agent_v2.workspace.store import AgentWorkspaceStore
-from koawa_agent_v2.workspace.worktree import WorktreeManager
+from seccode.agents.graph import AgentError
+from seccode.control.durable_json import canonical_json_bytes_v1
+from seccode.control.run_effects import effect_identity_digest
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.workspace.effects import WorkspaceEffectStore, WorkspaceEffectKind, WorkspaceEffectState, workspace_effect_id
+from seccode.workspace.store import AgentWorkspaceStore
+from seccode.workspace.worktree import WorktreeManager
 from scripts.stability_benchmark import atomic_json
 from scripts.stability_scenarios import event_digest, identity, store_at
 

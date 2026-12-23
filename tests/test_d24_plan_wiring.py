@@ -9,18 +9,18 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.event_store import (
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ModelCallRef, ToolExecutionContext
-from koawa_agent_v2.model.protocol import ToolCallItem, UserMessage
-from koawa_agent_v2.plan import PlanBoard, PlanDurableJournal, PlanError, register_plan_tool
-from koawa_agent_v2.plan.durable import PLAN_EVENT_TYPE
-from koawa_agent_v2.runtime.session import SessionHistory, SessionTurn
-from koawa_agent_v2.tools.registry import ToolRegistry
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ModelCallRef, ToolExecutionContext
+from seccode.model.protocol import ToolCallItem, UserMessage
+from seccode.plan import PlanBoard, PlanDurableJournal, PlanError, register_plan_tool
+from seccode.plan.durable import PLAN_EVENT_TYPE
+from seccode.runtime.session import SessionHistory, SessionTurn
+from seccode.tools.registry import ToolRegistry
 
 
 def _context() -> ToolExecutionContext:
@@ -142,8 +142,8 @@ class SealedRegistryJoinTest(unittest.TestCase):
     def test_update_plan_joins_verified_coding_registry(self) -> None:
         import subprocess
 
-        from koawa_agent_v2.verification.runner import CommandProfile
-        from koawa_agent_v2.verification.tools import build_verified_coding_tool_registry
+        from seccode.verification.runner import CommandProfile
+        from seccode.verification.tools import build_verified_coding_tool_registry
 
         with tempfile.TemporaryDirectory() as raw:
             subprocess.run(

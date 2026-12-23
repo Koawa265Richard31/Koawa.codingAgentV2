@@ -14,11 +14,11 @@ import threading
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.mcp.docker_endpoint import launch_container_endpoint
-from koawa_agent_v2.sandbox.docker_primitives import ContainerSpec
+from seccode.mcp.docker_endpoint import launch_container_endpoint
+from seccode.sandbox.docker_primitives import ContainerSpec
 
 IMAGE_ID = __import__("os").environ.get(
-    "KOAWA_D25_FS_IMAGE",
+    "SECCODE_D25_FS_IMAGE",
     "sha256:adcd84ab9f9dc91e5c3eebe9fa32329545f73ab0b891ecd6def4232740cc4300",
 )
 NODE = "/usr/local/bin/node"
@@ -72,7 +72,7 @@ class RealFilesystemServerTest(unittest.TestCase):
             memory_bytes=256 * 1024 * 1024,
             pids_limit=128,
             tmpfs_bytes=32 * 1024 * 1024,
-            container_name="koawa-d25-it",
+            container_name="seccode-d25-it",
             labels=(("koawa.managed", "mcp-test"),),
         )
         self.endpoint = launch_container_endpoint(
@@ -110,7 +110,7 @@ class RealFilesystemServerTest(unittest.TestCase):
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "koawa-d25", "version": "0"},
+                    "clientInfo": {"name": "seccode-d25", "version": "0"},
                 },
             }
         )

@@ -7,15 +7,15 @@ from dataclasses import dataclass
 from threading import Event
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext, ToolExecutionResult
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.tools.errors import (
+from seccode.execution.loop import ToolExecutionContext, ToolExecutionResult
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.tools.errors import (
     MAX_TOOL_ERROR_CONTENT_CHARS,
     ToolConfigurationError,
     ToolRegistryError,
 )
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
 
 
 @dataclass(frozen=True, slots=True)

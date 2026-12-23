@@ -40,16 +40,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, AgentGraph, ContextMode
-from koawa_agent_v2.control.event_store import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, AgentGraph, ContextMode
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.merge import (
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.merge import (
     MergeError,
     MergeRequest,
     canonical_patch_digest,

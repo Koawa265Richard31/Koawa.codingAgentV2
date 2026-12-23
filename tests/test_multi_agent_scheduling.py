@@ -23,30 +23,30 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, AgentState, ContextMode
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, AgentState, ContextMode
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.scheduler import (
     AgentScheduler,
     ChildTurnOutcome,
     ChildTurnRequest,
     ProviderChildTurnExecutor,
 )
-from koawa_agent_v2.agents.turn_dispatch import TaskDispatcher
-from koawa_agent_v2.agents.turn_recovery import (
+from seccode.agents.turn_dispatch import TaskDispatcher
+from seccode.agents.turn_recovery import (
     ChildTurnRecovery,
     OutcomeEvidence,
 )
-from koawa_agent_v2.agents.turn_slots import TurnSlotPool
-from koawa_agent_v2.control.event_store import (
+from seccode.agents.turn_slots import TurnSlotPool
+from seccode.control.event_store import (
     EventMetadata,
     NewEvent,
     StreamId,
     StreamWrite,
 )
-from koawa_agent_v2.control.models import AggregateNotFound, TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+from seccode.control.models import AggregateNotFound, TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
 
 
 class MutableClock:

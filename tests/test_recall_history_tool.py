@@ -9,12 +9,12 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef, ToolCallItem
-from koawa_agent_v2.retrieval.recall_tool import register_recall_tool
-from koawa_agent_v2.tools.registry import ToolRegistry
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef, ToolCallItem
+from seccode.retrieval.recall_tool import register_recall_tool
+from seccode.tools.registry import ToolRegistry
 
 
 class _Hit:
@@ -47,7 +47,7 @@ class _MemoryFactory:
 
 class RecallHistoryToolTest(unittest.TestCase):
     def _registry_with_stub(self, stub):
-        tmp = tempfile.TemporaryDirectory(prefix="koawa-recall-")
+        tmp = tempfile.TemporaryDirectory(prefix="seccode-recall-")
         self.addCleanup(tmp.cleanup)
         event_store = SqliteEventStore(Path(tmp.name) / "s.sqlite3")
         turn_runtime = ThreadRuntime(event_store)
@@ -119,13 +119,13 @@ class RecallHistoryToolTest(unittest.TestCase):
         guarantee."""
         from uuid import uuid4 as new_id
 
-        from koawa_agent_v2.execution.loop import AgentLoop
-        from koawa_agent_v2.model.protocol import (
+        from seccode.execution.loop import AgentLoop
+        from seccode.model.protocol import (
             InstructionMessage,
             InstructionRole,
             ToolResultMessage,
         )
-        from koawa_agent_v2.runtime.memory import MemoryConfig
+        from seccode.runtime.memory import MemoryConfig
         from tests.test_agent_loop import (
             ScriptedClient,
             _final_script,
@@ -205,7 +205,7 @@ class RecallHistoryToolTest(unittest.TestCase):
                 raise RuntimeError("backend down")
 
         stub = _Broken()
-        with tempfile.TemporaryDirectory(prefix="koawa-recall2-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-recall2-") as directory:
             event_store = SqliteEventStore(Path(directory) / "s.sqlite3")
             turn_runtime = ThreadRuntime(event_store)
             thread = turn_runtime.create_thread("repo")

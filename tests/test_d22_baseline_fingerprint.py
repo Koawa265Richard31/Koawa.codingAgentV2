@@ -14,13 +14,13 @@ import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.editing.protocol import PatchLimits
-from koawa_agent_v2.editing.tools import ApplyPatchArguments
-from koawa_agent_v2.editing.tools import _ApplyPatchTool
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.tools.workspace import WorkspacePathResolver
-from koawa_agent_v2.verification.git import (
+from seccode.editing.protocol import PatchLimits
+from seccode.editing.tools import ApplyPatchArguments
+from seccode.editing.tools import _ApplyPatchTool
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef
+from seccode.tools.workspace import WorkspacePathResolver
+from seccode.verification.git import (
     GitFacade,
     GitStatusEntry,
     GitStatusSnapshot,

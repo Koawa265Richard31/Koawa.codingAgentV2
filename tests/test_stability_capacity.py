@@ -16,7 +16,7 @@ from uuid import UUID
 from scripts import stability_benchmark as benchmark
 from scripts import stability_reference as reference
 from scripts import stability_scenarios as scenarios
-from koawa_agent_v2.control.event_store import StreamId
+from seccode.control.event_store import StreamId
 
 
 ROOT = Path(__file__).resolve().parents[1]

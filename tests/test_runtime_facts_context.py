@@ -17,15 +17,15 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
-from koawa_agent_v2.model.protocol import (
+from seccode.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ModelRequest,
     UserMessage,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import WorkspaceMode
-from koawa_agent_v2.runtime.modes.model_context import test_profiles_instruction
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import WorkspaceMode
+from seccode.runtime.modes.model_context import test_profiles_instruction
 from tests.test_lane_f_wiring import _config, _init_repo, _text_stream
 
 
@@ -84,7 +84,7 @@ class StandingContextTest(unittest.TestCase):
     """真实 AppRuntime:chat 与 run 的第一个模型请求都带着这条指令。"""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-runtime-facts-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-runtime-facts-")
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name) / "repo"
         self.repo.mkdir()

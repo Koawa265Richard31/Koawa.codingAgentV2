@@ -24,9 +24,9 @@ from scripts import stability_reference as reference
 from scripts.stability_load import _control, _root, _spawn, concurrent_spawn, event_digest, mcp_pending_storm, resources
 from scripts.stability_resources import assess_soak, snapshot
 from scripts.stability_scenarios import NOW, seed_execution, operation
-from koawa_agent_v2.agents.control import terminal_result_identity
-from koawa_agent_v2.agents.graph import AgentError, AgentState
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
+from seccode.agents.control import terminal_result_identity
+from seccode.agents.graph import AgentError, AgentState
+from seccode.agents.messages import MessageKind, MessageStatus
 
 
 def _complete_task(control, root, index, clock, *, takeover):
@@ -71,7 +71,7 @@ def run_soak(*, duration_seconds: float, sample_interval: float, reference_quali
     counts = {"agent_tasks": 0, "takeovers": 0, "concurrent_spawn_waves": 0, "checkpoint_rebuilds": 0, "mcp_storms": 0}
     shape = {"execution_events": 40 if quick else 10000, "spawn_workers": 4 if quick else 100,
              "mcp_pending": 4 if quick else 100, "notifications": 128 if quick else 2048}
-    with tempfile.TemporaryDirectory(prefix="koawa-stability-soak-") as raw:
+    with tempfile.TemporaryDirectory(prefix="seccode-stability-soak-") as raw:
         root_path = Path(raw)
         database = root_path / "runtime.sqlite3"
         clock = [NOW]

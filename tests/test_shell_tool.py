@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.runtime.config import RuntimeConfigError, load_runtime_config
-from koawa_agent_v2.tools.shell import (
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import ModelCallRef
+from seccode.runtime.config import RuntimeConfigError, load_runtime_config
+from seccode.tools.shell import (
     ShellArguments,
     ShellError,
     ShellExecutor,
@@ -31,7 +31,7 @@ def _context() -> ToolExecutionContext:
 
 class ShellValidationTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="koawa-shell-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="seccode-shell-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self.limits = ShellLimits(allowed_programs=("python",), max_argv=8)
@@ -70,7 +70,7 @@ class ShellValidationTest(unittest.TestCase):
 
 class ShellExecutionTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="koawa-shell-run-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="seccode-shell-run-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self.limits = ShellLimits(
@@ -84,7 +84,7 @@ class ShellExecutionTest(unittest.TestCase):
 
     def _run(self, executor, argv, timeout=30):
         with mock.patch(
-            "koawa_agent_v2.tools.shell._resolve_program",
+            "seccode.tools.shell._resolve_program",
             return_value=sys.executable,
         ):
             return executor.run(argv, timeout_seconds=timeout)
@@ -136,7 +136,7 @@ class ShellExecutionTest(unittest.TestCase):
 
 class ShellToolTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="koawa-shell-tool-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="seccode-shell-tool-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self.limits = ShellLimits(allowed_programs=("python",))
@@ -147,7 +147,7 @@ class ShellToolTest(unittest.TestCase):
 
     def test_receipt_declares_unenumerated_side_effects(self) -> None:
         with mock.patch(
-            "koawa_agent_v2.tools.shell._resolve_program",
+            "seccode.tools.shell._resolve_program",
             return_value=sys.executable,
         ):
             result = self.tool(
@@ -170,7 +170,7 @@ class ShellToolTest(unittest.TestCase):
 
 class ShellConfigTest(unittest.TestCase):
     def _write(self, document: dict) -> Path:
-        directory = Path(tempfile.mkdtemp(prefix="koawa-shell-cfg-"))
+        directory = Path(tempfile.mkdtemp(prefix="seccode-shell-cfg-"))
         (directory / "repo").mkdir()
         path = Path(directory, "config.json")
         path.write_text(json.dumps(document), encoding="utf-8")

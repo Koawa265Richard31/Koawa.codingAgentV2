@@ -20,10 +20,10 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.getcwd(), "src"))
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import ContextMode
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.policy import Decision, Principal, PolicyRule
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import ContextMode
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.policy import Decision, Principal, PolicyRule
 
 
 class _Clock:
@@ -35,7 +35,7 @@ class _Clock:
 
 
 def main() -> int:
-    work = tempfile.mkdtemp(prefix="koawa-probe-delegation-")
+    work = tempfile.mkdtemp(prefix="seccode-probe-delegation-")
     store = SqliteEventStore(Path(work, "probe.sqlite3"))
     control = AgentControlPlane(
         store,

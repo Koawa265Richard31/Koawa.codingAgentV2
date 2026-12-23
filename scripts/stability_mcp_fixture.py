@@ -8,8 +8,8 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from koawa_agent_v2.mcp.fixture_server import _FrameReader, _canonical, _write_frame
-from koawa_agent_v2.mcp.protocol import MCP_PROTOCOL_VERSION
+from seccode.mcp.fixture_server import _FrameReader, _canonical, _write_frame
+from seccode.mcp.protocol import MCP_PROTOCOL_VERSION
 
 
 def serve(pending: int, notifications: int) -> None:

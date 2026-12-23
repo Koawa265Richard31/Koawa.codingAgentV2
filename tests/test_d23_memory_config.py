@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from koawa_agent_v2.runtime.memory import MemoryConfig, MemoryConfigError
+from seccode.runtime.memory import MemoryConfig, MemoryConfigError
 
 BOOL_FIELDS = (
     "conclusions_enabled",

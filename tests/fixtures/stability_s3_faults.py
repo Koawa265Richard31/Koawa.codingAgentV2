@@ -14,20 +14,20 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.schema import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.schema import (
     CURRENT_SCHEMA_VERSION, DatabaseState, _expected_ledger,
     _expected_signature, _ledger_rows, classify_database, ensure_schema,
     schema_signature,
 )
-from koawa_agent_v2.recovery import CheckpointStore, RecoveryCoordinator
-from koawa_agent_v2.recovery.context import projection_digest, reduce_execution
-from koawa_agent_v2.recovery.store import RecoverableTurn
-from koawa_agent_v2.runtime.store_migration import (
+from seccode.recovery import CheckpointStore, RecoveryCoordinator
+from seccode.recovery.context import projection_digest, reduce_execution
+from seccode.recovery.store import RecoverableTurn
+from seccode.runtime.store_migration import (
     _fresh_partial, _scan_directory_bytes, export_legacy_store,
 )
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort, using_fault_port
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort, using_fault_port
 from scripts.stability_benchmark import atomic_json
 from scripts.stability_scenarios import NOW, event_digest, read_events, seed_execution, store_at
 from tests.fixtures.legacy_builder import build_legacy_database, build_versioned_v1_database

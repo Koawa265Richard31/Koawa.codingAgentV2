@@ -14,34 +14,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits, AgentControlPlane, Principal as AgentPrincipal,
     terminal_result_identity,
 )
-from koawa_agent_v2.agents.graph import AgentState, ContextMode
-from koawa_agent_v2.agents.messages import MessageKind
-from koawa_agent_v2.agents.scheduler import AgentScheduler, ScriptedAgentProvider
-from koawa_agent_v2.authorization.approval_service import ApprovalService, ApprovalStatus
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
-from koawa_agent_v2.execution.loop import (
+from seccode.agents.graph import AgentState, ContextMode
+from seccode.agents.messages import MessageKind
+from seccode.agents.scheduler import AgentScheduler, ScriptedAgentProvider
+from seccode.authorization.approval_service import ApprovalService, ApprovalStatus
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from seccode.execution.loop import (
     AgentLoop,
     AgentLoopError,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.ledger import (
+from seccode.execution.worker import TurnWorker
+from seccode.ledger import (
     IDEMPOTENT_WRITE_PROFILE,
     LedgerExecutor,
     READ_ONLY_PROFILE,
     ToolLedgerStore,
 )
-from koawa_agent_v2.mcp import McpSession, StdioTransport, spawn_fixture_command
-from koawa_agent_v2.mcp.tool_binding import McpRegistryAdapter
-from koawa_agent_v2.model.protocol import (
+from seccode.mcp import McpSession, StdioTransport, spawn_fixture_command
+from seccode.mcp.tool_binding import McpRegistryAdapter
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -57,7 +57,7 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.authorization.policy import (
+from seccode.authorization.policy import (
     ActionKind,
     Decision,
     PolicyEngine,
@@ -67,18 +67,18 @@ from koawa_agent_v2.authorization.policy import (
     SideEffectClass,
     canonical_arguments,
 )
-from koawa_agent_v2.recovery import CheckpointStore, RecoveryCoordinator
-from koawa_agent_v2.telemetry.trace import TraceStore
-from koawa_agent_v2.tools.registry import ToolRegistry
-from koawa_agent_v2.tools.schema import ToolSpec
-from koawa_agent_v2.workspace.container import (
+from seccode.recovery import CheckpointStore, RecoveryCoordinator
+from seccode.telemetry.trace import TraceStore
+from seccode.tools.registry import ToolRegistry
+from seccode.tools.schema import ToolSpec
+from seccode.workspace.container import (
     ContainerResult,
     DockerContainerRunner,
     InjectedContainerRunner,
 )
-from koawa_agent_v2.workspace.integration import Artifact, ArtifactIntegrator
-from koawa_agent_v2.workspace.store import AgentWorkspaceStore
-from koawa_agent_v2.workspace.worktree import WorktreeManager
+from seccode.workspace.integration import Artifact, ArtifactIntegrator
+from seccode.workspace.store import AgentWorkspaceStore
+from seccode.workspace.worktree import WorktreeManager
 
 
 DB = Path(os.environ["GOLDEN_DB"])
@@ -1067,7 +1067,7 @@ def _load_state(path):
 
 
 def _ledger_states(store):
-    from koawa_agent_v2.ledger import ToolLedgerStore
+    from seccode.ledger import ToolLedgerStore
     ledger = ToolLedgerStore(store)
     states = []
     for e in store.read_all(after_position=0, limit=5000):

@@ -7,24 +7,24 @@ from threading import Barrier
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import (
     AgentLoop,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
-from koawa_agent_v2.model.protocol import (
+from seccode.ledger import LedgerExecutor, READ_ONLY_PROFILE, ToolLedgerStore
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ModelCallRef,
     ToolCallItem,
     ToolDefinition,
 )
-from koawa_agent_v2.runtime.app import _trace_diagnostics
-from koawa_agent_v2.runtime.cli import _completed_stream
-from koawa_agent_v2.telemetry.trace import (
+from seccode.runtime.app import _trace_diagnostics
+from seccode.runtime.cli import _completed_stream
+from seccode.telemetry.trace import (
     BestEffortTraceSink,
     TraceProbe,
     TraceStore,
@@ -179,7 +179,7 @@ class I7TraceIsolationTest(unittest.TestCase):
         self.assertEqual(0, len(sink._correlation_locks))
 
     def test_fault_callback_cancellation_is_never_swallowed(self) -> None:
-        from koawa_agent_v2.control.event_store import StreamId, WrongExpectedVersion
+        from seccode.control.event_store import StreamId, WrongExpectedVersion
 
         class CancelPort:
             def hit(self, point, facts):

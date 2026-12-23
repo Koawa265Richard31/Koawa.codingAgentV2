@@ -19,9 +19,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.retrieval.projection import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.retrieval.projection import (
     PROJECTION_REVOKED_EVENT,
     ResultProjectionStore,
     lookup_projection,
@@ -131,7 +131,7 @@ class RevocationTest(unittest.TestCase):
             fixture = _Turn(tmp)
             # Simulate a projection stored under an older policy version.
             store = fixture.store
-            from koawa_agent_v2.control.event_store import StreamId
+            from seccode.control.event_store import StreamId
 
             events = store.read_stream(
                 StreamId("result-projection", fixture.turn_id),
@@ -142,7 +142,7 @@ class RevocationTest(unittest.TestCase):
             old_payload = dict(events[0].payload)
             old_payload["policy_version"] = "test-output-policy-v0"
             command = uuid4()
-            from koawa_agent_v2.control.event_store import (
+            from seccode.control.event_store import (
                 EventMetadata,
                 NewEvent,
                 StreamId,
@@ -184,8 +184,8 @@ class RevocationLifecycleTest(unittest.TestCase):
         import sys
         from unittest import mock
 
-        from koawa_agent_v2.verification.output_policy import POLICY_VERSION
-        from koawa_agent_v2.verification.tools import (
+        from seccode.verification.output_policy import POLICY_VERSION
+        from seccode.verification.tools import (
             build_verified_coding_tool_registry,
         )
         from tests.test_output_policy_gate import _ScriptedRunner
@@ -196,7 +196,7 @@ class RevocationLifecycleTest(unittest.TestCase):
         )
         import tempfile as _tempfile
 
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
         with _tempfile.TemporaryDirectory(prefix="revo-app-") as tmp:
             base = Path(tmp)
@@ -213,8 +213,8 @@ class RevocationLifecycleTest(unittest.TestCase):
 
             # Revoke one fact, then re-run the terminal catch-up via resume.
             projections = ResultProjectionStore(app.assembled.store)
-            from koawa_agent_v2.control.event_store import StreamId
-            from koawa_agent_v2.retrieval.projection import scan_test_results
+            from seccode.control.event_store import StreamId
+            from seccode.retrieval.projection import scan_test_results
 
             scan = scan_test_results(app.assembled.store, UUID(turn_id))
             victim = scan.facts[0]

@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.runtime.config import (
+from seccode.authorization.policy import Decision
+from seccode.runtime.config import (
     DEFAULT_SYSTEM_PROMPT,
     McpServerConfig,
     ProviderConfig,
@@ -573,7 +573,7 @@ class StrictConfigLoaderTest(unittest.TestCase):
         return load_runtime_config(path)
 
     def test_config_file_too_large_is_rejected(self) -> None:
-        from koawa_agent_v2.runtime.config import CONFIG_MAX_BYTES
+        from seccode.runtime.config import CONFIG_MAX_BYTES
 
         path = self.write_bytes(b" " * (CONFIG_MAX_BYTES + 1))
         with self.assertRaises(RuntimeConfigError) as raised:
@@ -699,7 +699,7 @@ class StrictConfigLoaderTest(unittest.TestCase):
 
     def test_durable_limits_ingress_exact_keys_and_bounds(self) -> None:
         """All eleven keys required; partial policies never merge implicitly."""
-        from koawa_agent_v2.control.durable_json import INGRESS_DEFAULTS
+        from seccode.control.durable_json import INGRESS_DEFAULTS
 
         document = self.base_document()
         document["durable_limits"] = dict(INGRESS_DEFAULTS)

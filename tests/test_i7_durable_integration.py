@@ -11,20 +11,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4, uuid5
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.telemetry.faults import InjectedFault, RecordingFaultPort
-from koawa_agent_v2.workspace.artifacts import (
+from seccode.agents.graph import AgentError
+from seccode.control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.telemetry.faults import InjectedFault, RecordingFaultPort
+from seccode.workspace.artifacts import (
     ArtifactPackageStore, ArtifactV2, TestEvidenceRef, package_from_snapshot,
 )
-from koawa_agent_v2.workspace.container import InjectedContainerRunner
-from koawa_agent_v2.workspace.content import capture_repository, repository_identity
-from koawa_agent_v2.workspace.effects import (
+from seccode.workspace.container import InjectedContainerRunner
+from seccode.workspace.content import capture_repository, repository_identity
+from seccode.workspace.effects import (
     WorkspaceEffectKind, WorkspaceEffectState, WorkspaceEffectStore,
     workspace_effect_id,
 )
-from koawa_agent_v2.workspace.integration import (
+from seccode.workspace.integration import (
     DurableArtifactIntegrator, IntegrationReceiptRef,
 )
 
@@ -44,7 +44,7 @@ def _digest_doc(value: object) -> str:
 
 class I7DurableIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-i7-integration-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-i7-integration-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.repo = self.root / "repo"

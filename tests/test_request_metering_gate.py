@@ -11,14 +11,14 @@ import json
 import unittest
 from uuid import uuid4
 
-from koawa_agent_v2.execution.loop import AgentLoop, AgentLoopError
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.loop import AgentLoop, AgentLoopError
+from seccode.model.protocol import (
     InstructionMessage,
     InstructionRole,
     ToolDefinition,
     UserMessage,
 )
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import RecordingToolExecutor, ScriptedClient
 
 
@@ -84,7 +84,7 @@ class FullRequestMeteringTest(unittest.TestCase):
     def test_definitions_meter_name_and_description(self) -> None:
         """R4: the final protocol payload carries tool name and description
         next to the schema - a huge description alone must trip the gate."""
-        from koawa_agent_v2.model.protocol import ToolDefinition
+        from seccode.model.protocol import ToolDefinition
 
         schema = json.dumps({"type": "object"})
         definition = ToolDefinition("read_file", "D" * 900, schema)
@@ -101,7 +101,7 @@ class FullRequestMeteringTest(unittest.TestCase):
     def test_final_gate_blocks_before_provider_when_compaction_off(self) -> None:
         """R4: the independent final-send gate runs even with in-run
         compaction disabled, and fires BEFORE the provider is called."""
-        from koawa_agent_v2.model.protocol import InstructionMessage, InstructionRole
+        from seccode.model.protocol import InstructionMessage, InstructionRole
 
         memory = _memory(soft=200, hard=400)
         config = MemoryConfig.from_mapping(
@@ -128,7 +128,7 @@ class FullRequestMeteringTest(unittest.TestCase):
     def test_unconfigured_loop_still_gated_by_failsafe_ceiling(self) -> None:
         """R4: memory=None loops keep a schema-ceiling fail-safe, not an
         unbounded send path."""
-        from koawa_agent_v2.model.protocol import InstructionMessage, InstructionRole
+        from seccode.model.protocol import InstructionMessage, InstructionRole
 
         loop = AgentLoop(ScriptedClient())
         small = [InstructionMessage(InstructionRole.SYSTEM, "S" * 100)]

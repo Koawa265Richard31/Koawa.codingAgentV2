@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.sandbox.test_workspace import (
+from seccode.sandbox.test_workspace import (
     WorkspaceError,
     validate_manifest,
 )

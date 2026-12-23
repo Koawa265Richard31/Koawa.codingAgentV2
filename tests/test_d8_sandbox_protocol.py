@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timezone
 from uuid import UUID
 
-from koawa_agent_v2.sandbox import (
+from seccode.sandbox import (
     ALLOCATION_ID_LABEL,
     COMMAND_DIGEST_LABEL,
     IMAGE_ID_LABEL,

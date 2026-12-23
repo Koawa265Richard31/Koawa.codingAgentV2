@@ -5,16 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.agents.graph import AgentError
-from koawa_agent_v2.context.compaction import (
+from seccode.agents.graph import AgentError
+from seccode.context.compaction import (
     AuthoritativeProjection,
     Compactor,
     ToolCallPair,
     rebuild_after_restart,
 )
-from koawa_agent_v2.context.budget import ContextBudget
-from koawa_agent_v2.context.retrieval import ContextRetriever
-from koawa_agent_v2.context.index import IndexLimits, RepositoryIndex
+from seccode.context.budget import ContextBudget
+from seccode.context.retrieval import ContextRetriever
+from seccode.context.index import IndexLimits, RepositoryIndex
 
 
 def _git(cwd: Path, *args: str) -> None:

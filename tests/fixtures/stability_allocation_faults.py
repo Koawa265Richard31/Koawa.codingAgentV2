@@ -13,10 +13,10 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid5, NAMESPACE_URL
 
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.mcp.activation import ActivationService, resolve_launch_identity
-from koawa_agent_v2.runtime.config import McpExecutionProfile, McpResourceLimits, McpServerConfig
-from koawa_agent_v2.telemetry.faults import FAULT_SPECS, NoOpFaultPort
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.mcp.activation import ActivationService, resolve_launch_identity
+from seccode.runtime.config import McpExecutionProfile, McpResourceLimits, McpServerConfig
+from seccode.telemetry.faults import FAULT_SPECS, NoOpFaultPort
 from scripts.stability_benchmark import atomic_json
 
 

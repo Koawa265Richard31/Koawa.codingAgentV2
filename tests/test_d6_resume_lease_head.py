@@ -13,18 +13,18 @@ import time
 import unittest
 from pathlib import Path
 
-from koawa_agent_v2.recovery import CheckpointStore, RecoveryCoordinator
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import AgentLoop
-from koawa_agent_v2.execution.worker import TurnWorker
+from seccode.recovery import CheckpointStore, RecoveryCoordinator
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import AgentLoop
+from seccode.execution.worker import TurnWorker
 from tests.test_agent_loop import ScriptedClient, _final_script
 
 
 class ResumeAfterKilledDurableRunTest(unittest.TestCase):
     def test_new_durable_run_reestablishes_lease_head(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="koawa-f11-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f11-") as directory:
             store = SqliteEventStore(Path(directory, "state.sqlite3"))
             checkpoints = CheckpointStore(store)
             runtime = ThreadRuntime(store)

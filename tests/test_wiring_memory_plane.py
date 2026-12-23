@@ -18,24 +18,24 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.execution.loop import (
+from seccode.control.event_store import StreamId
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.execution.loop import (
     AgentLoop,
     ToolExecutionContext,
     ToolExecutionResult,
 )
-from koawa_agent_v2.execution.worker import TurnWorker
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.worker import TurnWorker
+from seccode.model.protocol import (
     ModelCallRef,
     ModelStreamEvent,
     ToolCallItem,
     TurnCompleted,
 )
-from koawa_agent_v2.recovery.store import CheckpointStore
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.memory import MemoryConfig
+from seccode.recovery.store import CheckpointStore
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.memory import MemoryConfig
 from tests.test_agent_loop import (
     READ_FILE,
     RecordingToolExecutor,
@@ -46,12 +46,12 @@ from tests.test_agent_loop import (
 )
 from tests.test_assembly_verification_budget import _git_init, _write_config
 
-import koawa_agent_v2.runtime.assembly as assembly_module
+import seccode.runtime.assembly as assembly_module
 
 
 class _AppFixture:
     def __init__(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="koawa-wiring-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="seccode-wiring-")
         root = Path(self.tmp.name)
         (root / "repo").mkdir()
         _git_init(root / "repo")
@@ -61,16 +61,16 @@ class _AppFixture:
     def app(self) -> AppRuntime:
         # The execution plane is lazy: the provider key must stay in the
         # environment until the plane is (first) assembled in the test body.
-        self._previous_key = os.environ.get("KOAWA_PROVIDER_KEY")
-        os.environ["KOAWA_PROVIDER_KEY"] = "k" * 40
+        self._previous_key = os.environ.get("SECCODE_PROVIDER_KEY")
+        os.environ["SECCODE_PROVIDER_KEY"] = "k" * 40
         return AppRuntime.from_config_file(self.config_path)
 
     def cleanup(self) -> None:
         if getattr(self, "_previous_key", "unset") != "unset":
             if self._previous_key is None:
-                os.environ.pop("KOAWA_PROVIDER_KEY", None)
+                os.environ.pop("SECCODE_PROVIDER_KEY", None)
             else:
-                os.environ["KOAWA_PROVIDER_KEY"] = self._previous_key
+                os.environ["SECCODE_PROVIDER_KEY"] = self._previous_key
         self.tmp.cleanup()
 
 
@@ -200,14 +200,14 @@ class ProductionLoopMemoryWiringTest(unittest.TestCase):
 
 class WorkerBindsRunCompactionSinkTest(unittest.TestCase):
     def test_worker_binds_recorder_and_compacts_within_run(self) -> None:
-        from koawa_agent_v2.editing.tools import build_coding_tool_registry
-        from koawa_agent_v2.ledger import (
+        from seccode.editing.tools import build_coding_tool_registry
+        from seccode.ledger import (
             LedgerExecutor,
             READ_ONLY_PROFILE,
             ToolLedgerStore,
         )
 
-        with tempfile.TemporaryDirectory(prefix="koawa-f12-run-") as directory:
+        with tempfile.TemporaryDirectory(prefix="seccode-f12-run-") as directory:
             base = Path(directory)
             db_path = base / "state.sqlite3"
             repo = base / "repo"

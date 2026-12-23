@@ -8,12 +8,12 @@ import os
 import tempfile
 import unittest
 
-from koawa_agent_v2.workspace.identity import (
+from seccode.workspace.identity import (
     canonical_digest,
     canonical_mode,
     host_identity_document,
 )
-from koawa_agent_v2.workspace.snapshot import (
+from seccode.workspace.snapshot import (
     SnapshotEntry,
     SnapshotError,
     canonical_snapshot_path,

@@ -32,14 +32,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import (
+from seccode.agents.control import (
     AgentBudgetLimits,
     AgentControlPlane,
     terminal_result_identity,
 )
-from koawa_agent_v2.agents.graph import AgentError, AgentState, ContextMode
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.workspace.merge import MergeRequest, canonical_patch_digest
+from seccode.agents.graph import AgentError, AgentState, ContextMode
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.workspace.merge import MergeRequest, canonical_patch_digest
 
 
 class MutableClock:
