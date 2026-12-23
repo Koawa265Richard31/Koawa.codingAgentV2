@@ -1,4 +1,4 @@
-"""KoawaAgent V2 stable public API over slice-oriented subpackages."""
+"""Seccode stable public API over slice-oriented subpackages."""
 
 from .control import EventStoreError, SqliteEventStore, ThreadRuntime
 from .execution import (
