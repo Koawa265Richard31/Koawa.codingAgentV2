@@ -1,4 +1,4 @@
-# KoawaAgent V2 agent rules
+# Seccode agent rules
 
 This directory is an independent Python coding-agent runtime built as a 15-day sequence of executable slices.
 

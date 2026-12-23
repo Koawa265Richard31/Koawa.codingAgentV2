@@ -1,4 +1,4 @@
-# KoawaAgent V2
+# Seccode
 
 An auditable, event-sourced local **coding-agent runtime** — built as a sequence
 of executable slices, hardened through a five-round externally-reviewed security
@@ -264,20 +264,20 @@ tests are not passes; audit conclusions are graded 实测确认 / 代码推断 /
 
 ## License
 
-KoawaAgent V2 is free software under the **GNU Affero General Public License,
+Seccode is free software under the **GNU Affero General Public License,
 version 3 or any later version** (SPDX: `AGPL-3.0-or-later`). The full text is
 in [LICENSE](LICENSE); that text governs. In short: you may use, study, share,
 and modify it; if you distribute it, or run a **modified** version as a service
 people interact with over a network, you must offer the corresponding source
 code under the same license. It comes with no warranty (sections 15–16).
 
-Copyright © 2026 KoawaAgent contributors.
+Copyright © 2026 Seccode contributors.
 
 ---
 
 ## 简体中文
 
-KoawaAgent V2 是一个可审计、事件溯源的本地编码代理运行时。状态变更一律是
+Seccode 是一个可审计、事件溯源的本地编码代理运行时。状态变更一律是
 带精确流版本的 typed event，代理回合从事件日志重放而非内存恢复。模型侧有
 分层边界：D7 工具账本、元数据-only 输出门、按 profile 的字段释放契约、
 计划 B 交付门（模型只能读到**已发布且可撤销**的测试结果投影，原回执从不
@@ -314,7 +314,7 @@ KoawaAgent V2 是一个可审计、事件溯源的本地编码代理运行时。
 
 ## 许可证
 
-KoawaAgent V2 以 **GNU Affero 通用公共许可证第 3 版（或任何更新版本）**发布
+Seccode 以 **GNU Affero 通用公共许可证第 3 版（或任何更新版本）**发布
 （SPDX：`AGPL-3.0-or-later`），完整条款见 [LICENSE](LICENSE)，以该文本为准。
 简述：可以依条款使用、学习、共享和修改；再分发时，或者把**修改后**的版本
 作为服务供他人通过网络使用时，必须以同一协议提供对应的源代码。本软件不
