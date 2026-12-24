@@ -257,6 +257,8 @@ class TurnCommands:
             return {"error": exc.code, "reason": exc.reason, **exc.detail}
 
     def _finalize_result(self, result: TurnWorkerResult) -> CommandOutcome:
+        if result.deferred:
+            return self._truth_outcome(result)
         self._record_turn_conclusion(result.turn)
         self._publish_result_projections(result.turn)
         return self._truth_outcome(result)
@@ -292,12 +294,50 @@ class TurnCommands:
                 return result
             status = advance(turn.turn_id)
             if status is not TurnStatus.QUEUED:
+                if turn.status is TurnStatus.PAUSED:
+                    self._register_parent_runner(
+                        execution, build_worker, turn, event_sink,
+                    )
                 return result
             queued = execution.runtime.get_turn(turn.turn_id)
             if queued.status is not TurnStatus.QUEUED:
                 return result
             current_id = queued.turn_id
             current_version = queued.version
+
+    def _register_parent_runner(
+        self,
+        execution,
+        build_worker,
+        turn,
+        event_sink: EventSink | None,
+    ) -> None:
+        """Let a capacity release execute this parked parent to completion.
+
+        The command has already returned the paused result; when the shared
+        slot that blocked the parent is later released, the delegation release
+        path resumes the same Turn and invokes this runner so the Turn cannot
+        stay QUEUED forever while holding the only slot.
+        """
+
+        register = getattr(execution, "register_parent_runner", None)
+        if not callable(register):
+            return
+
+        def run_resumed(turn_id: UUID) -> None:
+            current = execution.runtime.get_turn(turn_id)
+            if current.status is not TurnStatus.QUEUED:
+                return
+            result = self._run_worker(
+                execution, build_worker, current.turn_id, current.version,
+                event_sink,
+            )
+            if result.deferred:
+                return
+            self._record_turn_conclusion(result.turn)
+            self._publish_result_projections(result.turn)
+
+        register(turn.turn_id, run_resumed)
 
     def _execute(
         self,
@@ -323,8 +363,9 @@ class TurnCommands:
         result = self._run_worker(
             execution, build_worker, turn_id, version, event_sink,
         )
-        self._record_turn_conclusion(result.turn)
-        self._publish_result_projections(result.turn)
+        if not result.deferred:
+            self._record_turn_conclusion(result.turn)
+            self._publish_result_projections(result.turn)
         return result
 
     def _standing_context(self) -> tuple:
@@ -363,6 +404,14 @@ class TurnCommands:
         )
 
     def _truth_outcome(self, result: TurnWorkerResult) -> CommandOutcome:
+        if result.deferred:
+            # Capacity refused admission before any execution: surface the
+            # explicit deferred state with the durable Turn identity instead
+            # of returning an untouched QUEUED Turn as if the command ended.
+            payload = _turn_document_from_state(result.turn)
+            payload["deferred"] = True
+            payload["reason"] = "slot_unavailable"
+            return CommandOutcome(False, "turn_slot_unavailable", payload)
         truth = RuntimeTruthVerifier(
             self.assembled.runtime, self.assembled.store
         ).read(result.turn.turn_id)

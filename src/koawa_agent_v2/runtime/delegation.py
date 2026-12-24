@@ -56,9 +56,11 @@ list_files/search_text/read_file/apply_patch 改代码,并在副本上运行父�
 父回合在等待前用 ``begin_child_wait`` 把本次要汇总的子任务集合写成带类型事件
 (每个写入都带精确流版本),随后调度器再持久化 PAUSED 并释放执行名额;
 ``ordered_child_results`` 按持久化的投递时间(同一时间用邮箱序号)给出已就绪
-结果;子任务终态落定后调度器在槽位释放之后回调 ``notify_child_settled``,集合
-内全部子任务都达到终态才把同一个父 Turn 重新排队。恢复路径同样按这份持久
-集合补齐确认与恢复,绝不重复执行子任务。
+结果;子任务终态落定后调度器在槽位释放之后回调 ``notify_child_settled``,单条
+结果可处理即把同一个父 Turn 重新排队先处理它;集合内全部子任务都达到终态且
+RESULT 都到齐才置位 ready。名额释放时还会从持久等待集合重试仍停在
+PAUSED(waiting_for_child) 的父回合并把恢复后的父 Turn 驱动到终态,重启后同样
+能找到它们。恢复路径同样按这份持久集合补齐确认与恢复,绝不重复执行子任务。
 """
 
 from __future__ import annotations
@@ -66,7 +68,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -97,6 +99,7 @@ from ..agents.turn_slots import TurnSlotPool
 from ..agents.turn_wait import (
     DelegationWaitRegistry,
     WaitEntry,
+    persisted_message_positions,
     persisted_message_times,
     result_ready,
 )
@@ -221,6 +224,39 @@ def _parse_start_argument(start: str | None) -> tuple[str, str] | None:
             raise AgentError("delegation_start_invalid")
         return ("commit", reference)
     return ("commit", start)
+
+
+def _wait_entry_from_dispatch(item) -> WaitEntry:
+    """Normalize one ``begin_child_wait`` dispatch reference.
+
+    Accepts a dispatch receipt mapping (``child_agent_id`` / ``message_id``)
+    or a two-item sequence; malformed input is a stable ``delegation_wait_invalid``
+    instead of leaking ``KeyError`` / ``IndexError`` / ``ValueError``.
+    """
+
+    try:
+        if isinstance(item, Mapping):
+            child_raw = item["child_agent_id"]
+            message_raw = item["message_id"]
+        elif isinstance(item, Sequence) and not isinstance(
+            item, (str, bytes, bytearray),
+        ):
+            if len(item) < 2:
+                raise IndexError
+            child_raw, message_raw = item[0], item[1]
+        else:
+            raise TypeError
+        child_id = (
+            child_raw if isinstance(child_raw, UUID)
+            else UUID(str(child_raw))
+        )
+        message_id = (
+            message_raw if isinstance(message_raw, UUID)
+            else UUID(str(message_raw))
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise AgentError("delegation_wait_invalid") from None
+    return WaitEntry(child_id, message_id)
 
 
 def _workspace_identity_ref(root) -> str:
@@ -967,6 +1003,14 @@ class ThreadDelegationRuntime:
         self.recovery = ChildTurnRecovery(
             control, runtime, slots=self.slots, lease_seconds=3600,
         )
+        # 名额释放时重试被名额挡住的等待父回合：释放路径是唯一必然发生的
+        # 容量变化信号；重启后按持久等待集合找回，不依赖进程内索引。
+        self._notifying_slot_release = False
+        # 进程内续跑回调：生产路径的父回合由 TurnCommands 注册，名额释放
+        # 恢复 QUEUED 后由它构造新 worker 把同一个 Turn 执行到终态。
+        self._parent_runners: dict[UUID, Callable[[UUID], object]] = {}
+        if self.slots is not None:
+            self.slots.add_release_listener(self._on_slot_released)
 
     def _child_record(self, agent_id) -> AgentRecord:
         """子 Agent 的持久权限事实(工具面、路径、scopes)从控制面读。"""
@@ -1154,9 +1198,16 @@ class ThreadDelegationRuntime:
         tools: tuple[str, ...],
         mode: str,
         start: str | None,
+        idempotency_key: str | None = None,
     ):
         """Validate every dispatch argument before any Agent or event is written."""
 
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key
+            or len(idempotency_key) > 256
+        ):
+            raise AgentError("invalid_message_idempotency")
         turn = self._runtime.get_turn(turn_id)
         thread_id = turn.thread_id
         if self._is_delegated_turn(turn):
@@ -1186,7 +1237,7 @@ class ThreadDelegationRuntime:
             workspace_start = ("workspace", _workspace_identity_ref(root_path))
         # 没声明工具 = 该模式下的整个工具面(而不是"不限制")。
         tool_scope = tools or tuple(sorted(CODING_TOOLS if coding else DELEGABLE_TOOLS))
-        return turn, thread_id, tool_scope, workspace_start
+        return turn, thread_id, tool_scope, workspace_start, idempotency_key
 
     def _bound_agent_for_turn(self, turn) -> AgentRecord | None:
         """The agent whose mailbox message deterministically binds this Turn."""
@@ -1280,58 +1331,75 @@ class ThreadDelegationRuntime:
         instead of spawning or enqueuing a second one.
         """
 
-        turn, thread_id, tool_scope, workspace_start = self._prepare_dispatch(
-            turn_id=turn_id, task=task, paths=paths, tools=tools,
-            mode=mode, start=start,
+        turn, thread_id, tool_scope, workspace_start, idempotency_key = (
+            self._prepare_dispatch(
+                turn_id=turn_id, task=task, paths=paths, tools=tools,
+                mode=mode, start=start, idempotency_key=idempotency_key,
+            )
         )
         root, root_run_id = self._dispatch_parent(turn)
-        if str(thread_id) not in self._recovered_threads:
-            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派。
-            self.recover_children(root.agent_id)
-            self._recovered_threads.add(str(thread_id))
+        existing = None
+        existing_child = None
+        existing_message = None
         if idempotency_key is not None:
-            if (
-                not isinstance(idempotency_key, str)
-                or not idempotency_key
-                or len(idempotency_key) > 256
-            ):
-                raise AgentError("invalid_message_idempotency")
             dispatch_key = idempotency_key
             existing = self._control.find_spawned(
                 parent_agent_id=root.agent_id,
                 semantic_idempotency_key=dispatch_key,
             )
             if existing is not None:
-                child = self._control.graph.load(existing.agent_id)
+                # Validate the replay identity before recovery can write:
+                # a rejected dispatch must leave the log untouched.
+                existing_child = self._control.graph.load(existing.agent_id)
                 expected_scope = tuple(sorted(set(paths)))
                 if (
-                    child.scopes != tuple(sorted(set(scopes)))
-                    or child.change_scope != expected_scope
-                    or child.tool_scope != tool_scope
-                    or getattr(child, "workspace_start", None) != workspace_start
+                    existing_child.scopes != tuple(sorted(set(scopes)))
+                    or existing_child.change_scope != expected_scope
+                    or existing_child.tool_scope != tool_scope
+                    or getattr(existing_child, "workspace_start", None)
+                    != workspace_start
                 ):
                     raise AgentError("agent_spawn_idempotency_conflict")
-                message = next(
+                existing_message = next(
                     (
                         item
-                        for item in self._control.mailbox.load(child.agent_id)
+                        for item in self._control.mailbox.load(
+                            existing_child.agent_id,
+                        )
                         if item.idempotency_key == dispatch_key
                     ),
                     None,
                 )
-                if message is not None and message.body_ref != task:
+                if (
+                    existing_message is not None
+                    and existing_message.body_ref != task
+                ):
                     raise AgentError("agent_spawn_idempotency_conflict")
-                if message is None:
-                    message = self.dispatcher.dispatch(
-                        parent_agent_id=root.agent_id,
-                        child_agent_id=child.agent_id,
-                        body_ref=task,
-                        idempotency_key=dispatch_key,
-                        parent_run_id=root_run_id,
-                    )
-                return self._dispatch_result(child, message, workspace_start)
         else:
             dispatch_key = f"delegate:{turn_id}:{self._counter + 1}"
+        if str(thread_id) not in self._recovered_threads:
+            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派。
+            self.recover_children(root.agent_id)
+            self._recovered_threads.add(str(thread_id))
+        if existing is not None:
+            child = self._control.graph.load(existing.agent_id)
+            message = next(
+                (
+                    item
+                    for item in self._control.mailbox.load(child.agent_id)
+                    if item.idempotency_key == dispatch_key
+                ),
+                None,
+            )
+            if message is None:
+                message = self.dispatcher.dispatch(
+                    parent_agent_id=root.agent_id,
+                    child_agent_id=child.agent_id,
+                    body_ref=task,
+                    idempotency_key=dispatch_key,
+                    parent_run_id=root_run_id,
+                )
+            return self._dispatch_result(child, message, workspace_start)
         next_counter = self._counter + 1
         child = self._control.spawn_agent(
             parent_agent_id=root.agent_id,
@@ -1493,8 +1561,9 @@ class ThreadDelegationRuntime:
         """Run queued children of a parked parent until it is re-queued.
 
         Returns the parent Turn's current status.  When capacity is exhausted
-        or a child needs external settlement the parent stays PAUSED and the
-        caller reports the waiting outcome; recovery resumes it later.
+        the parent stays PAUSED; the shared slot release path retries it from
+        the durable wait set once capacity frees.  A child needing external
+        settlement also leaves the parent parked for recovery.
         """
 
         resolved_parent = UUID(str(parent_turn_id))
@@ -1510,16 +1579,16 @@ class ThreadDelegationRuntime:
             wait = self.waits.load_latest(resolved_parent)
             if wait is None:
                 return turn.status
-            if self._wait_complete(wait):
-                try:
-                    resumed = self.scheduler.resume_turn(resolved_parent)
-                except AgentError:
-                    resumed = None
-                current = self._runtime.get_turn(resolved_parent)
-                if resumed is not None and current.status is TurnStatus.QUEUED:
-                    return current.status
-                if current.status is not TurnStatus.QUEUED:
-                    return current.status
+            trigger = self._fresh_ready_trigger(wait)
+            if (
+                trigger is not None
+                or wait.ready_at is not None
+                or self._wait_complete(wait)
+            ):
+                if self._resume_paused_parent(
+                    resolved_parent, wait, trigger,
+                ):
+                    return self._runtime.get_turn(resolved_parent).status
             progressed = False
             for entry in wait.entries:
                 child = self._control.graph.load(entry.child_agent_id)
@@ -1540,6 +1609,155 @@ class ThreadDelegationRuntime:
             if not progressed:
                 return current.status
         return self._runtime.get_turn(resolved_parent).status
+
+    def register_parent_runner(
+        self, parent_turn_id, runner: Callable[[UUID], object],
+    ) -> None:
+        """Register how to execute a paused parent Turn once it is resumed.
+
+        Used by the production app path: a parent parked on delegation that
+        could not re-enter because capacity was full is resumed and driven to
+        completion by this callback when a shared slot is released.
+        """
+
+        if not callable(runner):
+            raise TypeError("parent runner must be callable")
+        try:
+            key = UUID(str(parent_turn_id))
+        except (TypeError, ValueError):
+            raise AgentError("delegation_wait_invalid") from None
+        self._parent_runners[key] = runner
+
+    def _on_slot_released(self, key: str) -> None:
+        if self._notifying_slot_release:
+            return
+        self._notifying_slot_release = True
+        try:
+            self.resume_waiting_parents(released_key=key)
+        finally:
+            self._notifying_slot_release = False
+
+    def resume_waiting_parents(self, *, released_key: str | None = None) -> tuple[UUID, ...]:
+        """Retry parents parked on capacity when a shared slot is released.
+
+        Scans the durable wait sets rather than an in-memory index, so a
+        fresh process also finds a parent left PAUSED with a ready result or
+        a complete set.  A release by one of the parent's own children rides
+        the normal scheduler notification path; any other release also drives
+        the resumed parent so it cannot stay QUEUED holding the freed slot.
+        """
+
+        resumed: list[UUID] = []
+        for parent_turn_id in self.waits.waiting_parent_turns():
+            try:
+                turn = self._runtime.get_turn(parent_turn_id)
+            except AggregateNotFound:
+                continue
+            if turn.status is not TurnStatus.PAUSED:
+                continue
+            if self._pause_reason(parent_turn_id) != "waiting_for_child":
+                continue
+            wait = self.waits.load_latest(parent_turn_id)
+            if wait is None:
+                continue
+            trigger = self._fresh_ready_trigger(wait)
+            if (
+                trigger is None
+                and wait.ready_at is None
+                and not self._wait_complete(wait)
+            ):
+                continue
+            own_keys = {str(parent_turn_id)}
+            own_keys.update(
+                str(child_turn_id(entry.child_message_id))
+                for entry in wait.entries
+            )
+            drive = (
+                released_key is not None
+                and str(released_key) not in own_keys
+            )
+            if self._resume_paused_parent(
+                parent_turn_id, wait, trigger, drive=drive,
+            ):
+                resumed.append(parent_turn_id)
+        return tuple(resumed)
+
+    def _fresh_ready_trigger(self, wait) -> UUID | None:
+        """A child whose RESULT arrived after this wait set was registered."""
+
+        positions = persisted_message_positions(
+            self._control.event_store, wait.parent_agent_id,
+        )
+        results = [
+            message
+            for message in self._control.mailbox.load(wait.parent_agent_id)
+            if message.kind is MessageKind.RESULT
+        ]
+        for entry in wait.entries:
+            for message in results:
+                if message.from_agent_id != entry.child_agent_id:
+                    continue
+                position = positions.get(message.message_id)
+                if (
+                    position is not None
+                    and position > wait.registered_position
+                ):
+                    return entry.child_agent_id
+        return None
+
+    def _resume_paused_parent(
+        self, parent_turn_id, wait, trigger_child_id, *, drive: bool = False,
+    ) -> bool:
+        """Re-queue one parked parent; ``False`` when no slot is available."""
+
+        if self._wait_complete(wait) and wait.ready_at is None:
+            self.waits.mark_ready(parent_turn_id)
+        try:
+            resumed_state = self.scheduler.resume_turn(parent_turn_id)
+        except AgentError as error:
+            _logger.warning(
+                "delegation parent resume deferred: %s", error.code,
+            )
+            return False
+        if resumed_state is None:
+            return False
+        self.waits.mark_resumed(
+            parent_turn_id, trigger_child_id=trigger_child_id,
+        )
+        if drive:
+            self._drive_resumed_parent(parent_turn_id)
+        return True
+
+    def _drive_resumed_parent(self, parent_turn_id: UUID) -> None:
+        """Execute a just-resumed parent so it does not hold a slot unused.
+
+        Production app turns run through the runner registered when they
+        parked; scheduler-bound parents (tests / child Turn paths) execute
+        their delivered mailbox message directly.
+        """
+
+        runner = self._parent_runners.pop(parent_turn_id, None)
+        if runner is not None:
+            try:
+                runner(parent_turn_id)
+            except Exception as exc:  # noqa: BLE001 - release path keeps going
+                _logger.warning(
+                    "delegation parent execution failed: %r", exc,
+                )
+            return
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
+            return
+        bound = self._bound_agent_for_turn(turn)
+        if bound is None:
+            return
+        try:
+            self.scheduler.run_turn(bound.agent_id)
+        except Exception as exc:  # noqa: BLE001 - release path keeps going
+            _logger.warning(
+                "delegation parent execution failed: %r", exc,
+            )
 
     def _durable_result(self, child_agent_id: UUID, message_id: UUID) -> ChildResult | None:
         """Rebuild a settled child's result without re-running it.
@@ -1609,20 +1827,24 @@ class ThreadDelegationRuntime:
         idempotent; incremental dispatch extends the open set.
         """
 
-        resolved_parent = UUID(str(parent_turn_id))
+        try:
+            resolved_parent = UUID(str(parent_turn_id))
+        except (TypeError, ValueError):
+            raise AgentError("delegation_wait_invalid") from None
+        try:
+            items = tuple(dispatches)
+        except TypeError:
+            raise AgentError("delegation_wait_invalid") from None
         try:
             turn = self._runtime.get_turn(resolved_parent)
         except AggregateNotFound:
             raise AgentError("delegation_wait_turn_missing") from None
         entries: list[WaitEntry] = []
         parent_ids: set[UUID] = set()
-        for item in dispatches:
-            if isinstance(item, Mapping):
-                child_id = UUID(str(item["child_agent_id"]))
-                message_id = UUID(str(item["message_id"]))
-            else:
-                child_id = UUID(str(item[0]))
-                message_id = UUID(str(item[1]))
+        for item in items:
+            entry = _wait_entry_from_dispatch(item)
+            child_id = entry.child_agent_id
+            message_id = entry.child_message_id
             child = self._control.graph.load(child_id)
             if child is None:
                 raise AgentError("delegation_wait_child_missing")
@@ -1634,7 +1856,7 @@ class ThreadDelegationRuntime:
             ):
                 raise AgentError("delegation_wait_message_missing")
             parent_ids.add(child.parent_agent_id)
-            entries.append(WaitEntry(child_id, message_id))
+            entries.append(entry)
         if not entries or len(parent_ids) != 1:
             raise AgentError("delegation_wait_parent_invalid")
         parent_agent_id = next(iter(parent_ids))
@@ -1745,10 +1967,11 @@ class ThreadDelegationRuntime:
     def notify_child_settled(self, child_agent_id) -> tuple[UUID, ...]:
         """Notify waiting parents after a child reaches a final state.
 
-        A parent Turn is re-queued (the same Turn id) only when every child in
-        its durable wait set is terminal and its RESULT has arrived in the
-        parent mailbox.  When the slot pool is full the set stays marked
-        ready but the Turn stays PAUSED until a later notification/recovery.
+        A single result that has reached the parent mailbox re-queues the
+        same parent Turn so it can process that result first; the whole set
+        is marked ready only once every child is terminal and every RESULT is
+        present.  When the slot pool is full the parent stays PAUSED and the
+        slot release path retries it from the durable wait set.
         """
 
         resolved_child = UUID(str(child_agent_id))
@@ -1767,8 +1990,7 @@ class ThreadDelegationRuntime:
                 self._control, wait.parent_agent_id, resolved_child,
             ):
                 continue
-            complete = self._wait_complete(wait)
-            if complete and wait.ready_at is None:
+            if self._wait_complete(wait) and wait.ready_at is None:
                 self.waits.mark_ready(parent_turn_id)
             try:
                 turn = self._runtime.get_turn(parent_turn_id)
@@ -1777,21 +1999,10 @@ class ThreadDelegationRuntime:
             if turn.status is TurnStatus.PAUSED:
                 if self._pause_reason(parent_turn_id) != "waiting_for_child":
                     continue
-                # 单条结果到达即可唤醒父回合先处理它；整个等待集合的
-                # ``complete``/ready 只在全部子任务终态后才置位。
-                try:
-                    resumed_state = self.scheduler.resume_turn(parent_turn_id)
-                except AgentError as error:
-                    _logger.warning(
-                        "delegation parent resume deferred: %s", error.code,
-                    )
-                    continue
-                if resumed_state is None:
-                    continue
-                self.waits.mark_resumed(
-                    parent_turn_id, trigger_child_id=resolved_child,
-                )
-                resumed.append(parent_turn_id)
+                if self._resume_paused_parent(
+                    parent_turn_id, wait, resolved_child,
+                ):
+                    resumed.append(parent_turn_id)
         return tuple(resumed)
 
     def _notify_child_settled(self, child_agent_id: UUID) -> None:

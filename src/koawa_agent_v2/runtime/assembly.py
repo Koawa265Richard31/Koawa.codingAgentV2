@@ -270,6 +270,16 @@ class AssembledRuntime:
             return None
         return advance(turn_id)
 
+    def register_parent_runner(self, turn_id, runner) -> None:
+        """Register how to execute a paused delegation parent after resume."""
+
+        delegation = self.delegation
+        if delegation is None:
+            return
+        register = getattr(delegation, "register_parent_runner", None)
+        if callable(register):
+            register(turn_id, runner)
+
     def delegation_descriptor(self) -> dict[str, object] | None:
         """Return the mode-owned delegation descriptor, when the mode has one.
 

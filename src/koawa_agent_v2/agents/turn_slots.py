@@ -22,8 +22,12 @@ instance lives (one per Runtime process, shared by every Turn).
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import RLock
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +65,20 @@ class TurnSlotPool:
         self._max_in_flight = max_in_flight
         self._leases: dict[str, SlotLease] = {}
         self._lock = RLock()
+        self._release_listeners: tuple[Callable[[str], None], ...] = ()
+
+    def add_release_listener(self, listener: Callable[[str], None]) -> None:
+        """Register a best-effort callback invoked after a slot is released.
+
+        Listeners run outside the pool lock.  A released Turn may have been
+        holding capacity another durable waiter needs, so the callback can
+        retry that waiter; a listener failure never undoes the release.
+        """
+
+        if not callable(listener):
+            raise TypeError("release listener must be callable")
+        with self._lock:
+            self._release_listeners = (*self._release_listeners, listener)
 
     def try_acquire(self, key: str) -> SlotLease | None:
         """Take the slot for ``key``; return the same lease on a retry."""
@@ -76,17 +94,27 @@ class TurnSlotPool:
             self._leases[key] = lease
             return lease
 
-    def release(self, key: str) -> bool:
+    def release(self, key: str, *, notify: bool = True) -> bool:
         """Free ``key``; unknown keys and repeated releases return ``False``.
 
         Callers must persist the corresponding waiting/terminal fact first;
-        this method only updates the in-memory accounting.
+        this method only updates the in-memory accounting.  ``notify=False``
+        is for teardown, when freed capacity must not wake durable waiters.
         """
 
         if not isinstance(key, str) or not key:
             return False
         with self._lock:
-            return self._leases.pop(key, None) is not None
+            released = self._leases.pop(key, None) is not None
+            listeners = (
+                self._release_listeners if released and notify else ()
+            )
+        for listener in listeners:
+            try:
+                listener(key)
+            except Exception as exc:  # noqa: BLE001 - release already applied
+                _logger.warning("slot release listener failed: %r", exc)
+        return released
 
     @property
     def in_flight(self) -> int:

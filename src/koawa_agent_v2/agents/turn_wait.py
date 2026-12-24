@@ -91,6 +91,10 @@ class ParentWaitSet:
     ready_at: str | None = None
     resumed_at: str | None = None
     version: int = -1
+    #: Global position of the registration event; results delivered after it
+    #: are new work for this open wait epoch (results before it were already
+    #: visible when the parent registered/waited again).
+    registered_position: int = -1
 
     def to_document(self) -> dict[str, object]:
         return {
@@ -167,6 +171,7 @@ def rebuild_wait_sets(
                 entries=entries,
                 registered_at=registered_at,
                 version=event.stream_version,
+                registered_position=event.global_position,
             )
             order.append(parsed_wait_id)
         elif event.event_type == WAIT_READY:
@@ -242,6 +247,40 @@ class DelegationWaitRegistry:
         sets = self.load_sets(parent_turn_id)
         return sets[-1] if sets else None
 
+    def waiting_parent_turns(self) -> tuple[UUID, ...]:
+        """Every parent Turn with a durable wait set, in log order.
+
+        Reads the whole event log so a fresh process (empty in-memory caches)
+        still finds parents that were already parked before a restart.
+        """
+
+        parents: list[UUID] = []
+        seen: set[UUID] = set()
+        after = 0
+        while True:
+            page = self._event_store.read_all(
+                after_position=after, limit=500,
+            )
+            if not page:
+                break
+            for event in page:
+                if (
+                    event.event_type != WAIT_REGISTERED
+                    or event.stream_id.category != WAIT_STREAM_CATEGORY
+                ):
+                    continue
+                try:
+                    parent_turn_id = UUID(str(event.stream_id.aggregate_id))
+                except (TypeError, ValueError):
+                    continue
+                if parent_turn_id not in seen:
+                    seen.add(parent_turn_id)
+                    parents.append(parent_turn_id)
+            if len(page) < 500:
+                break
+            after = page[-1].global_position
+        return tuple(parents)
+
     def waiters_for_child(self, child_agent_id: UUID) -> tuple[UUID, ...]:
         events = _read_all(self._event_store, waiter_stream_id(child_agent_id))
         if not events:
@@ -276,15 +315,18 @@ class DelegationWaitRegistry:
             )
             latest = existing_sets[-1] if existing_sets else None
             if latest is not None and latest.resumed_at is None:
-                if latest.entries == entries:
+                existing_entries = set(latest.entries)
+                incoming = set(entries)
+                if incoming <= existing_entries:
+                    # Equal or subset replay observes the already-registered
+                    # open set; only a real superset opens a new epoch.
                     return latest
                 # Incremental dispatch before the parent starts waiting:
                 # extend the open set into a new registered epoch.
-                merged = tuple(sorted(
-                    set(latest.entries) | set(entries),
+                entries = tuple(sorted(
+                    existing_entries | incoming,
                     key=lambda item: (item.child_agent_id, item.child_message_id),
                 ))
-                entries = merged
             epoch = len(existing_sets) + 1
             wait_id = uuid5(
                 NAMESPACE_URL,
@@ -489,15 +531,25 @@ class DelegationWaitRegistry:
         observed_at: datetime,
         registered_links: set[tuple[str, str]],
     ) -> list[StreamWrite]:
-        writes: list[StreamWrite] = []
+        # A child may be waited on with several messages: every link event to
+        # the same waiter stream must ride one StreamWrite (a batch may carry
+        # each stream at most once) with that stream's exact head version.
+        grouped: dict[StreamId, list] = {}
+        heads: dict[StreamId, tuple] = {}
+        versions: dict[StreamId, int] = {}
         for entry in entries:
             pair = (str(entry.child_agent_id), str(entry.child_message_id))
             if pair in registered_links:
                 continue
             stream = waiter_stream_id(entry.child_agent_id)
-            link_events = _read_all(self._event_store, stream)
+            if stream not in heads:
+                link_events = _read_all(self._event_store, stream)
+                heads[stream] = link_events
+                versions[stream] = (
+                    link_events[-1].stream_version if link_events else -1
+                )
             already_linked = False
-            for event in link_events:
+            for event in heads[stream]:
                 if event.event_type != WAITER_LINKED:
                     continue
                 payload = event.payload
@@ -524,14 +576,11 @@ class DelegationWaitRegistry:
                 correlation_id=_correlation(command_id),
                 turn_id=parent_turn_id,
             )
-            writes.append(
-                StreamWrite(
-                    stream,
-                    link_events[-1].stream_version if link_events else -1,
-                    (link_event,),
-                )
-            )
-        return writes
+            grouped.setdefault(stream, []).append(link_event)
+        return [
+            StreamWrite(stream, versions[stream], tuple(events))
+            for stream, events in grouped.items()
+        ]
 
 
 def persisted_message_times(
@@ -571,6 +620,31 @@ def persisted_message_times(
     return times
 
 
+def persisted_message_positions(
+    event_store, agent_id: UUID,
+) -> dict[UUID, int]:
+    """Return each mailbox message's enqueue ``global_position``.
+
+    Positions are durable log order, so comparing them with a wait
+    registration's position never depends on wall-clock resolution.
+    """
+
+    events = _read_all(event_store, StreamId("mailbox", agent_id))
+    positions: dict[UUID, int] = {}
+    for event in events:
+        if event.event_type != "message.enqueued.v1":
+            continue
+        raw_id = event.payload.get("message_id")
+        if not isinstance(raw_id, str):
+            continue
+        try:
+            message_id = UUID(raw_id)
+        except ValueError:
+            continue
+        positions.setdefault(message_id, event.global_position)
+    return positions
+
+
 def result_ready(control, parent_agent_id: UUID, child_agent_id: UUID) -> bool:
     """Whether the parent mailbox already holds this child's RESULT message."""
 
@@ -591,6 +665,7 @@ __all__ = [
     "WAIT_RESUMED",
     "WAITER_LINKED",
     "WaitEntry",
+    "persisted_message_positions",
     "persisted_message_times",
     "rebuild_wait_sets",
     "rebuild_waiter_links",

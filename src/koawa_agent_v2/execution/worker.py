@@ -236,15 +236,21 @@ def recheck_recovered_context(
 
 @dataclass(frozen=True, slots=True, repr=False)
 class TurnWorkerResult:
-    """D1 终态和可选 D2 进程内结果的组合。"""
+    """D1 终态和可选 D2 进程内结果的组合。
+
+    ``deferred`` 表示共享名额在启动前拒绝了本次执行(零写入、Turn 仍为
+    QUEUED),调用方不得把它当作已结束的结果。
+    """
 
     turn: TurnState
     loop_result: AgentLoopResult | None
+    deferred: bool = False
 
     def __repr__(self) -> str:
         return (
             f"TurnWorkerResult(turn_id={self.turn.turn_id}, "
             f"status={self.turn.status.value!r}, "
+            f"deferred={self.deferred!r}, "
             f"loop_result_present={self.loop_result is not None})"
         )
 
@@ -361,9 +367,11 @@ class TurnWorker:
                 event_sink=event_sink,
             )
         # Parent/session Turns draw from the same Runtime slot pool as child
-        # Turns.  A refused admission leaves the Turn QUEUED with no writes.
+        # Turns.  A refused admission leaves the Turn QUEUED with no writes
+        # and marks the result deferred so the caller reports an explicit
+        # state instead of treating the untouched Turn as finished.
         if not self._slot_gate.acquire_turn_slot(resolved_turn_id):
-            return TurnWorkerResult(queued, None)
+            return TurnWorkerResult(queued, None, deferred=True)
         try:
             return self._execute_leased(
                 resolved_turn_id,

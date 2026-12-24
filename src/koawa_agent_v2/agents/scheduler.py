@@ -284,8 +284,14 @@ class SlotLedger:
         return tuple(self._tokens)
 
     def release_all(self) -> None:
+        # Teardown frees process-local leases; it must not wake durable
+        # waiting parents into acquiring capacity while the scheduler closes.
         for key in tuple(self._tokens):
-            self.release(key)
+            if (
+                self._tokens.pop(key, None) is not None
+                and self._pool is not None
+            ):
+                self._pool.release(key, notify=False)
 
 
 def finish_child_turn(

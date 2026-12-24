@@ -36,6 +36,7 @@ from koawa_agent_v2.agents.turn_wait import (
     WAIT_REGISTERED,
     WAIT_RESUMED,
 )
+from koawa_agent_v2.control.event_store import StreamId
 from koawa_agent_v2.control.models import TURN_PAUSED, TurnStatus
 from koawa_agent_v2.control.runtime import ThreadRuntime
 from koawa_agent_v2.control.sqlite_store import SqliteEventStore
@@ -786,6 +787,267 @@ class AsyncDispatchTest(unittest.TestCase):
         self.assertEqual(2, payload["tests"]["run_count"])
         self.assertIn("真实目录现在还没有任何变化", payload["note"])
         self.assertNotIn("只读调研", payload["note"])
+
+    # -- rework: zero-write rejection, capacity retry, wait replay ------
+
+    def test_rejected_dispatch_invalid_idempotency_key_writes_nothing(self) -> None:
+        delegation = self._delegation(executor=RecordingTurnExecutor())
+        before = self.store.read_all(after_position=0, limit=10_000)
+        for index, bad_key in enumerate(("", "x" * 257)):
+            with self.subTest(index=index):
+                with self.assertRaises(AgentError) as raised:
+                    delegation.dispatch_delegation(
+                        turn_id=self.turn.turn_id,
+                        task="inspect src.py",
+                        idempotency_key=bad_key,
+                    )
+                self.assertEqual(
+                    "invalid_message_idempotency", raised.exception.code,
+                )
+        after = self.store.read_all(after_position=0, limit=10_000)
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(
+            [],
+            [event for event in after if event.stream_id.category == "agent"],
+        )
+
+    def _prepare_settled_child(self, delegation, receipt):
+        child_id = UUID(receipt["child_agent_id"])
+        child_message_id = UUID(receipt["message_id"])
+        child = self.control.graph.load(child_id)
+        started = self.control.start_attempt(
+            child_id, expected_version=child.version, lease_seconds=30,
+        )
+        delivered = self.control.deliver_message(
+            child_id, child_message_id, run_id=started.run_id,
+        )
+        self.control.record_message_result(
+            child_id,
+            child_message_id,
+            run_id=started.run_id,
+            expected_delivery_attempt=delivered.delivery_attempt,
+            outcome="persisted result",
+        )
+        report = delegation.recovery.recover(child_id)
+        self.assertIn("ack_result_recorded", report.actions)
+        return child_id
+
+    def test_slot_release_retries_paused_parent_with_ready_result(self) -> None:
+        executor = ParentDispatchExecutor(None)  # type: ignore[arg-type]
+        delegation = self._delegation(executor=executor, max_in_flight=1)
+        executor.delegation = delegation
+        root, _root_run = self._root(delegation)
+        self._parent_task(root)
+        parent_waiting = delegation.scheduler.run_turn(root.agent_id)
+        self.assertEqual("waiting", parent_waiting.state)
+        parent_turn_id = parent_waiting.turn_id
+        child_id = self._prepare_settled_child(
+            delegation, executor.receipts[0],
+        )
+
+        # An external Turn holds the only slot, so settlement cannot resume
+        # the parent and it stays PAUSED with a ready result.
+        external = delegation.slots.try_acquire("external-turn")
+        self.assertIsNotNone(external)
+        self.assertEqual((), delegation.notify_child_settled(child_id))
+        self.assertEqual(
+            TurnStatus.PAUSED, self.runtime.get_turn(parent_turn_id).status,
+        )
+
+        # Releasing that slot retries from the durable wait set and drives the
+        # same parent Turn to completion with no further external call.
+        self.assertTrue(delegation.slots.release("external-turn"))
+        self.assertEqual(
+            TurnStatus.COMPLETED,
+            self.runtime.get_turn(parent_turn_id).status,
+        )
+        self.assertEqual(0, delegation.slots.in_flight)
+        self.assertEqual((), delegation.slots.snapshot())
+        self.assertEqual(2, executor.parent_calls)
+        self.assertEqual(parent_turn_id, executor.resumed_turn_id)
+        self.assertEqual(
+            "persisted result", executor.resumed_results[0]["result"],
+        )
+        wait = delegation.child_wait_document(parent_turn_id)
+        self.assertTrue(wait["complete"])
+        self.assertIsNotNone(wait["ready_at"])
+        self.assertIsNotNone(wait["resumed_at"])
+
+    def test_restarted_runtime_finds_paused_parent_when_slot_released(self) -> None:
+        executor = ParentDispatchExecutor(None)  # type: ignore[arg-type]
+        delegation = self._delegation(executor=executor, max_in_flight=1)
+        executor.delegation = delegation
+        root, _root_run = self._root(delegation)
+        self._parent_task(root)
+        parent_waiting = delegation.scheduler.run_turn(root.agent_id)
+        self.assertEqual("waiting", parent_waiting.state)
+        parent_turn_id = parent_waiting.turn_id
+        self._prepare_settled_child(delegation, executor.receipts[0])
+        delegation.scheduler.close()
+
+        store2 = SqliteEventStore(self.database)
+        control2 = AgentControlPlane(
+            store2, limits=self.limits, owner_id="operator-51",
+        )
+        runtime2 = ThreadRuntime(
+            store2, actor="async-dispatch-restart", owner_id="operator-51",
+        )
+        executor2 = ParentDispatchExecutor(
+            None, resume_on_first=True,  # type: ignore[arg-type]
+        )
+        delegation2 = ThreadDelegationRuntime(
+            control2,
+            runtime2,
+            client=object(),
+            provider="async-dispatch",
+            model="async-dispatch-model",
+            max_in_flight=1,
+            turn_executor=executor2,
+        )
+        self.addCleanup(delegation2.scheduler.close)
+        executor2.delegation = delegation2
+        external = delegation2.slots.try_acquire("external-turn")
+        self.assertIsNotNone(external)
+        self.assertTrue(delegation2.slots.release("external-turn"))
+
+        self.assertEqual(
+            TurnStatus.COMPLETED, runtime2.get_turn(parent_turn_id).status,
+        )
+        self.assertEqual(0, delegation2.slots.in_flight)
+        self.assertEqual(1, executor2.parent_calls)
+        self.assertEqual(
+            "persisted result", executor2.resumed_results[0]["result"],
+        )
+
+    def test_wait_set_subset_replay_does_not_open_new_epoch(self) -> None:
+        delegation = self._delegation(executor=RecordingTurnExecutor())
+        first = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="task-a",
+        )
+        second = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="task-b",
+        )
+        wait_a = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[first],
+        )
+        wait_ab = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[first, second],
+        )
+        self.assertNotEqual(wait_a["wait_id"], wait_ab["wait_id"])
+        self.assertEqual(2, len(self._events_of_type(WAIT_REGISTERED)))
+
+        replay_a = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[first],
+        )
+        replay_ab = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[first, second],
+        )
+        self.assertEqual(wait_ab["wait_id"], replay_a["wait_id"])
+        self.assertEqual(wait_ab["wait_id"], replay_ab["wait_id"])
+        self.assertEqual(2, len(self._events_of_type(WAIT_REGISTERED)))
+
+        third = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="task-c",
+        )
+        wait_abc = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id,
+            dispatches=[first, second, third],
+        )
+        self.assertNotEqual(wait_ab["wait_id"], wait_abc["wait_id"])
+        self.assertEqual(3, len(self._events_of_type(WAIT_REGISTERED)))
+
+    def test_begin_child_wait_rejects_malformed_dispatches_stably(self) -> None:
+        delegation = self._delegation(executor=RecordingTurnExecutor())
+        dispatch = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="inspect",
+        )
+        cases = [
+            [{}],
+            [{"child_agent_id": dispatch["child_agent_id"]}],
+            [{
+                "child_agent_id": "not-a-uuid",
+                "message_id": dispatch["message_id"],
+            }],
+            [[dispatch["child_agent_id"]]],
+            [[dispatch["child_agent_id"], "bad-uuid"]],
+            ["not-a-dispatch"],
+            [None],
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                with self.assertRaises(AgentError) as raised:
+                    delegation.begin_child_wait(
+                        parent_turn_id=self.turn.turn_id, dispatches=case,
+                    )
+                self.assertEqual("delegation_wait_invalid", raised.exception.code)
+
+    def test_begin_child_wait_groups_two_messages_for_one_child(self) -> None:
+        delegation = self._delegation(executor=RecordingTurnExecutor())
+        first = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="first message",
+        )
+        child_id = UUID(first["child_agent_id"])
+        root = self.control.graph.load(child_id).parent_agent_id
+        second = self.control.send_message(
+            child_id,
+            from_agent_id=root,
+            kind=MessageKind.TASK,
+            body_ref="second message",
+            idempotency_key="second-task-message",
+        )
+        wait = delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id,
+            dispatches=[
+                first,
+                {
+                    "child_agent_id": first["child_agent_id"],
+                    "message_id": str(second.message_id),
+                },
+            ],
+        )
+        self.assertEqual(2, len(wait["entries"]))
+        links = [
+            event
+            for event in self.store.read_stream(
+                StreamId("delegation-waiter", child_id),
+            )
+            if event.event_type == "delegation.waiter-linked.v1"
+        ]
+        self.assertEqual(2, len(links))
+        self.assertEqual(
+            (self.turn.turn_id,),
+            delegation.waits.waiters_for_child(child_id),
+        )
+
+    def test_slot_refused_command_reports_explicit_deferred_state(self) -> None:
+        from tests.test_lane_f_wiring import _DelegatingModel, _config, _init_repo
+        from koawa_agent_v2.runtime.app import AppRuntime
+
+        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-slot-")
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name) / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        config = _config(repo, max_in_flight_turns=1)
+        model = _DelegatingModel()
+        app = AppRuntime(config, model_client=model)
+        self.addCleanup(app.close)
+        execution = app._ensure_execution_plane()
+        delegation = execution.delegation
+        lease = delegation.slots.try_acquire("external-turn")
+        self.assertIsNotNone(lease)
+        try:
+            outcome = app.run("delegate the reading")
+        finally:
+            delegation.slots.release("external-turn")
+        self.assertFalse(outcome.ok)
+        self.assertEqual("turn_slot_unavailable", outcome.code)
+        self.assertTrue(outcome.payload["deferred"])
+        self.assertEqual("slot_unavailable", outcome.payload["reason"])
+        self.assertEqual("queued", outcome.payload["status"])
+        self.assertEqual([], model.labels)
+        turn = execution.runtime.get_turn(UUID(outcome.payload["turn_id"]))
+        self.assertEqual(TurnStatus.QUEUED, turn.status)
 
 
 if __name__ == "__main__":
