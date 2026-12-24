@@ -42,6 +42,7 @@ from .graph import (
     AgentRecord,
     AgentState,
     ContextMode,
+    WORKSPACE_START_KINDS,
     rebuild_agent,
     tool_scope_within,
 )
@@ -103,6 +104,19 @@ def _with_tool_scope(source: dict, tool_scope: tuple[str, ...]) -> dict:
     if not tool_scope:
         return source
     return {**source, "tool_scope": list(tool_scope)}
+
+
+def _with_workspace_start(source: dict, workspace_start: tuple[str, str] | None) -> dict:
+    """Spawn fingerprint source with the chosen start only when one is recorded.
+
+    Undeclared starts (research dispatches, session roots) keep their old
+    fingerprint byte-identical so existing receipts still replay.
+    """
+
+    if workspace_start is None:
+        return source
+    kind, ref = workspace_start
+    return {**source, "workspace_start": {"kind": kind, "ref": ref}}
 
 
 def _spawn_command_id(
@@ -302,6 +316,7 @@ class AgentControlPlane:
         semantic_idempotency_key: str | None = None,
         change_scope: tuple[str, ...] = (),
         tool_scope: tuple[str, ...] = (),
+        workspace_start: tuple[str, str] | None = None,
     ) -> AgentRecord:
         if not isinstance(task_id, str) or not task_id or len(task_id) > 256:
             raise AgentError("invalid_agent_task")
@@ -339,6 +354,19 @@ class AgentControlPlane:
                 or any(character.isspace() for character in name)
             ):
                 raise AgentError("invalid_agent_tool_scope")
+        if workspace_start is not None:
+            if not isinstance(workspace_start, tuple) or len(workspace_start) != 2:
+                raise AgentError("invalid_agent_workspace_start")
+            start_kind, start_ref = workspace_start
+            if (
+                not isinstance(start_kind, str)
+                or start_kind not in WORKSPACE_START_KINDS
+                or not isinstance(start_ref, str)
+                or not start_ref
+                or len(start_ref) > 512
+                or any(ord(char) < 32 or ord(char) == 127 for char in start_ref)
+            ):
+                raise AgentError("invalid_agent_workspace_start")
         if semantic_idempotency_key is not None:
             if (
                 not isinstance(semantic_idempotency_key, str)
@@ -371,8 +399,10 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 change_scope=change_scope,
                 tool_scope=tool_scope,
+                workspace_start=workspace_start,
             )
         return self._spawn_child(
             command_id,
@@ -385,8 +415,10 @@ class AgentControlPlane:
             scopes=scopes,
             context_mode=context_mode,
             turn_id=turn_id,
+            thread_id=thread_id,
             change_scope=change_scope,
             tool_scope=tool_scope,
+            workspace_start=workspace_start,
         )
 
     def find_spawned(
@@ -427,8 +459,10 @@ class AgentControlPlane:
         context_mode: ContextMode,
         turn_id: UUID | None,
         parent_run_id: UUID | None,
+        thread_id: UUID | None,
         change_scope: tuple[str, ...],
         tool_scope: tuple[str, ...],
+        workspace_start: tuple[str, str] | None,
     ) -> AgentRecord:
         """Root spawn: a single spawned.v2 write; no pseudo reserve/release."""
         fingerprint_source = {
@@ -442,7 +476,11 @@ class AgentControlPlane:
             "turn_id": None if turn_id is None else str(turn_id),
             "limits": _limits_document(self.limits),
         }
-        fingerprint = _fingerprint(_with_tool_scope(fingerprint_source, tool_scope))
+        fingerprint = _fingerprint(
+            _with_workspace_start(
+                _with_tool_scope(fingerprint_source, tool_scope), workspace_start,
+            )
+        )
         for _ in range(MAX_CAS_RETRIES):
             if self._receipt_conflict(command_id, fingerprint):
                 raise AgentError("agent_spawn_idempotency_conflict")
@@ -462,11 +500,13 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 observed_at=observed_at,
                 capacity_reservation_id=None,
                 budget_reservation_id=None,
                 change_scope=change_scope,
                 tool_scope=tool_scope,
+                workspace_start=workspace_start,
             )
             try:
                 self.event_store.append_batch(
@@ -498,8 +538,10 @@ class AgentControlPlane:
         scopes: tuple[str, ...],
         context_mode: ContextMode,
         turn_id: UUID | None,
+        thread_id: UUID | None,
         change_scope: tuple[str, ...],
         tool_scope: tuple[str, ...],
+        workspace_start: tuple[str, str] | None,
     ) -> AgentRecord:
         """Atomic four-stream spawn (section 5.5, P0-03).
 
@@ -525,7 +567,11 @@ class AgentControlPlane:
             "turn_id": None if turn_id is None else str(turn_id),
             "limits": _limits_document(self.limits),
         }
-        fingerprint = _fingerprint(_with_tool_scope(fingerprint_source, tool_scope))
+        fingerprint = _fingerprint(
+            _with_workspace_start(
+                _with_tool_scope(fingerprint_source, tool_scope), workspace_start,
+            )
+        )
         for _ in range(MAX_CAS_RETRIES):
             if self._receipt_conflict(command_id, fingerprint):
                 raise AgentError("agent_spawn_idempotency_conflict")
@@ -619,11 +665,13 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 observed_at=observed_at,
                 capacity_reservation_id=reservation_id,
                 budget_reservation_id=reservation_id,
                 change_scope=change_scope,
                 tool_scope=tool_scope,
+                workspace_start=workspace_start,
             )
             writes = (
                 StreamWrite(
@@ -2093,6 +2141,7 @@ class AgentControlPlane:
         correlation_id: UUID,
         turn_id: UUID | None = None,
         run_id: UUID | None = None,
+        thread_id: UUID | None = None,
     ) -> NewEvent:
         return _event(
             command_id,
@@ -2103,6 +2152,7 @@ class AgentControlPlane:
             correlation_id=correlation_id,
             turn_id=turn_id,
             run_id=run_id,
+            thread_id=thread_id,
         )
 
     def _depth(self, agent_id: UUID) -> int:
@@ -2356,47 +2406,55 @@ class AgentControlPlane:
         context_mode: ContextMode,
         turn_id: UUID | None,
         parent_run_id: UUID | None,
+        thread_id: UUID | None,
         observed_at: datetime,
         capacity_reservation_id: UUID | None,
         budget_reservation_id: UUID | None,
         change_scope: tuple[str, ...],
         tool_scope: tuple[str, ...],
+        workspace_start: tuple[str, str] | None,
     ) -> NewEvent:
+        payload = {
+            "agent_id": str(child_id),
+            "parent_agent_id": (
+                None if parent is None else str(parent)
+            ),
+            "root_agent_id": str(root),
+            "task_id": task_id,
+            "attempt": 1,
+            "run_id": None,
+            "principal_id": principal_id,
+            "scopes": list(scopes),
+            "change_scope": list(change_scope),
+            "tool_scope": list(tool_scope),
+            "context_mode": context_mode.value,
+            "created_at": observed_at.isoformat(),
+            "depth": depth,
+            "capacity_reservation_id": (
+                None
+                if capacity_reservation_id is None
+                else str(capacity_reservation_id)
+            ),
+            "budget_reservation_id": (
+                None
+                if budget_reservation_id is None
+                else str(budget_reservation_id)
+            ),
+        }
+        if workspace_start is not None:
+            payload["workspace_start"] = {
+                "kind": workspace_start[0], "ref": workspace_start[1],
+            }
         return self._event(
             command_id,
             "agent-spawned",
             "agent.spawned.v2",
-            {
-                "agent_id": str(child_id),
-                "parent_agent_id": (
-                    None if parent is None else str(parent)
-                ),
-                "root_agent_id": str(root),
-                "task_id": task_id,
-                "attempt": 1,
-                "run_id": None,
-                "principal_id": principal_id,
-                "scopes": list(scopes),
-                "change_scope": list(change_scope),
-                "tool_scope": list(tool_scope),
-                "context_mode": context_mode.value,
-                "created_at": observed_at.isoformat(),
-                "depth": depth,
-                "capacity_reservation_id": (
-                    None
-                    if capacity_reservation_id is None
-                    else str(capacity_reservation_id)
-                ),
-                "budget_reservation_id": (
-                    None
-                    if budget_reservation_id is None
-                    else str(budget_reservation_id)
-                ),
-            },
+            payload,
             occurred_at=observed_at,
             correlation_id=_correlation(command_id),
             turn_id=turn_id,
             run_id=parent_run_id,
+            thread_id=thread_id,
         )
 
     def _parent_capacity(self, parent_agent_id: UUID) -> ParentCapacity:

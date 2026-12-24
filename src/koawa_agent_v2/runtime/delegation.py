@@ -34,16 +34,28 @@ list_files/search_text/read_file/apply_patch 改代码,并在副本上运行父�
 两种子回合都是会话面回合(没有任务完成门):交付物是结论或补丁(附它自己副本
 上的测试证据),所以子回合不该、也不能拿出"真实目录已改并验证过"的证据。
 
+派单起点(#47)
+-------------
+编码子回合的副本默认取派单那一刻父级工作目录;父级也可以用 ``start`` 指定
+``commit:<ref>``(按该提交的树建立副本)或 ``snapshot:<id>``(本会话捕获的含
+未提交改动快照,由 :class:`WorkspaceSnapshotStore` 持有,可回收)。起点不可用
+在签发子 Agent 之前就以稳定错误码拒绝。实际用的起点(类型 + 标识)随
+``agent.spawned.v2`` 的 ``workspace_start`` 落库,执行面只按这份持久事实重建
+副本。从指定起点建立的副本不按父级当前目录核对冲突(#49):补丁的
+``base_sha256`` 指向起点基线,父级落盘时按既有补丁上下文核对。
+
 本模块不读也不改配置上的档位字段——档位相关的判断(比如父级的工具面在哪个
 目录)只在 config / assembly / modes 门面里做。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final
 from uuid import UUID, uuid4
 
@@ -60,6 +72,7 @@ from ..agents.turn_dispatch import TaskDispatcher
 from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
 from ..authorization.policy import Decision
+from ..control.event_store import StreamId
 from ..control.models import TurnStatus
 from ..editing.protocol import PatchLimits
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
@@ -80,9 +93,12 @@ from .child_workspace import (
     build_child_registry,
     export_child_patch,
     open_child_workspace,
+    open_child_workspace_from_commit,
     parent_patch_limits,
+    resolve_commit_ref,
 )
 from .loop_factory import build_agent_loop
+from .workspace_snapshots import WorkspaceSnapshotStore
 
 _logger = logging.getLogger(__name__)
 
@@ -139,6 +155,44 @@ def _session_root_key(thread_id) -> str:
     """会话根的语义键：同一线程只签发一个根 Agent，重启后也按它找回。"""
 
     return f"session-root:{thread_id}"
+
+
+def _parse_start_argument(start: str | None) -> tuple[str, str] | None:
+    """解析派单起点参数:``commit:<ref>`` / ``snapshot:<id>`` / 裸提交引用。
+
+    空串或 ``None`` 表示不指定起点(保持派单那一刻父级工作目录)。格式错误
+    以 ``delegation_start_invalid`` 拒绝,不签发任何东西。
+    """
+
+    if start is None or start == "":
+        return None
+    if (
+        not isinstance(start, str)
+        or len(start) > 512
+        or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in start)
+    ):
+        raise AgentError("delegation_start_invalid")
+    if start.startswith("snapshot:"):
+        reference = start[len("snapshot:"):]
+        if not reference or len(reference) > 128:
+            raise AgentError("delegation_start_invalid")
+        return ("snapshot", reference)
+    if start.startswith("commit:"):
+        reference = start[len("commit:"):]
+        if not reference:
+            raise AgentError("delegation_start_invalid")
+        return ("commit", reference)
+    return ("commit", start)
+
+
+def _workspace_identity_ref(root) -> str:
+    """默认起点(父级当前目录)的稳定标识:不把宿主路径写进事件。"""
+
+    try:
+        resolved = str(Path(root).resolve())
+    except (OSError, TypeError, ValueError):
+        raise AgentError("delegation_start_unavailable") from None
+    return hashlib.sha256(resolved.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _focus_context(change_scope: tuple[str, ...]) -> tuple[InstructionMessage, ...]:
@@ -343,10 +397,15 @@ def _child_test_recorder(assembled, workspace: ChildWorkspace) -> ChildTestRecor
 class CodingChildRunner:
     """给编码子回合准备隔离副本,并在副本上配出工具面。"""
 
-    def __init__(self, assembled) -> None:
+    def __init__(self, assembled, *, snapshots: WorkspaceSnapshotStore | None = None) -> None:
         self._assembled = assembled
+        self._snapshots = snapshots
 
-    def open(self, *, allowed_tools, change_scope) -> _CodingSession:
+    def open(
+        self, *, allowed_tools, change_scope,
+        workspace_start: tuple[str, str] | None = None,
+        owner: str | None = None,
+    ) -> _CodingSession:
         from .modes.facade import tool_surface_root
 
         assembled = self._assembled
@@ -358,7 +417,7 @@ class CodingChildRunner:
         if root is None:
             raise AgentError("delegation_coding_unavailable")
         try:
-            workspace = open_child_workspace(root)
+            workspace = self._open_workspace(root, workspace_start, owner=owner)
         except AgentError:
             raise
         except Exception as error:  # noqa: BLE001
@@ -404,6 +463,29 @@ class CodingChildRunner:
             limits=parent_patch_limits(assembled.registry),
             tests=recorder,
         )
+
+    def _open_workspace(
+        self, root, workspace_start, *, owner: str | None = None,
+    ) -> ChildWorkspace:
+        """按持久起点建立副本:默认父级当前目录,或指定提交/会话快照。"""
+
+        if workspace_start is None:
+            return open_child_workspace(root)
+        if not isinstance(workspace_start, tuple) or len(workspace_start) != 2:
+            raise AgentError("delegation_start_invalid")
+        kind, ref = workspace_start
+        if kind == "workspace":
+            return open_child_workspace(root)
+        if kind == "commit":
+            return open_child_workspace_from_commit(root, ref)
+        if kind == "snapshot":
+            if self._snapshots is None:
+                raise AgentError("delegation_start_snapshot_missing")
+            # 执行期同样核对归属:快照必须属于派单子 Agent 的那个会话线程。
+            if not isinstance(owner, str) or not owner:
+                raise AgentError("delegation_start_snapshot_foreign_session")
+            return self._snapshots.open(ref, owner=owner)
+        raise AgentError("delegation_start_invalid")
 
 
 @contextmanager
@@ -477,6 +559,8 @@ class DelegationArguments:
     scopes: tuple[str, ...] = ()
     #: ``research``(只读调研)或 ``patch``(在隔离副本里改代码)。
     mode: str = MODE_RESEARCH
+    #: 可选起点:``commit:<ref>`` / ``snapshot:<id>``;空串 = 父级当前目录。
+    start: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,10 +598,14 @@ class TurnWorkerChildExecutor:
 
     starts_turn = True
 
-    def __init__(self, runtime, *, child_record, build_worker=None) -> None:
+    def __init__(
+        self, runtime, *, child_record, build_worker=None, session_thread_id=None,
+    ) -> None:
         self._runtime = runtime
         # ``child_record(agent_id) -> AgentRecord``:子 Agent 的持久权限事实。
         self._child_record = child_record
+        # ``session_thread_id(agent_id) -> str``:签发该子 Agent 的会话线程。
+        self._session_thread_id = session_thread_id
         # ``build_worker(*, allowed_tools, initial_context) -> TurnWorker``。
         self._build_worker = build_worker
         self._coding = None
@@ -601,8 +689,18 @@ class TurnWorkerChildExecutor:
             raise AgentError("delegation_coding_turn_not_resumable")
         if self._coding is None:
             raise AgentError("delegation_coding_unavailable")
+        workspace_start = getattr(child, "workspace_start", None)
+        owner = None
+        if (
+            isinstance(workspace_start, tuple)
+            and len(workspace_start) == 2
+            and workspace_start[0] == "snapshot"
+        ):
+            resolver = self._session_thread_id
+            owner = resolver(child.agent_id) if callable(resolver) else None
         session = self._coding.open(
             allowed_tools=tools, change_scope=child.change_scope,
+            workspace_start=workspace_start, owner=owner,
         )
         try:
             outcome, final, status = self._run(request, turn, session.worker)
@@ -668,6 +766,7 @@ class ThreadDelegationRuntime:
         build_worker=None,
         child_workspace=None,
         turn_executor=None,
+        snapshot_root=None,
     ) -> None:
         # ``child_workspace``:装配层调用点仍在传,这里收下不用——编码子回合的
         # 隔离副本由 ``CodingChildRunner`` 在每次执行时现拍,不走那个旧的
@@ -676,6 +775,16 @@ class ThreadDelegationRuntime:
         self._control = control
         self._runtime = runtime
         self._assembled = None
+        if snapshot_root is None:
+            database = getattr(control.event_store, "database_path", None)
+            if database is None:
+                raise TypeError(
+                    "snapshot_root is required when the event store has no database path"
+                )
+            snapshot_root = Path(database).parent / "workspace-snapshots"
+        self._snapshots = WorkspaceSnapshotStore(
+            Path(snapshot_root), event_store=control.event_store,
+        )
         self._roots: dict[str, Any] = {}
         self._root_runs: dict[str, Any] = {}
         self._recovered_threads: set[str] = set()
@@ -695,6 +804,7 @@ class ThreadDelegationRuntime:
                 runtime,
                 child_record=self._child_record,
                 build_worker=build_worker,
+                session_thread_id=self._session_thread_of_child,
             )
             if turn_executor is None
             else turn_executor
@@ -719,6 +829,17 @@ class ThreadDelegationRuntime:
             raise AgentError("agent_missing")
         return record
 
+    def _session_thread_of_child(self, agent_id) -> str:
+        """子 Agent 的签发会话:取 spawn 事件元数据里的会话线程 id。"""
+
+        events = self._control.event_store.read_stream(
+            StreamId("agent", agent_id), limit=1,
+        )
+        thread_id = events[0].metadata.thread_id if events else None
+        if thread_id is None:
+            raise AgentError("delegation_start_snapshot_foreign_session")
+        return str(thread_id)
+
     def attach(self, assembled) -> None:
         """装配完成后回填:子回合执行器改用真实 TurnWorker(完整回合)。
 
@@ -732,7 +853,7 @@ class ThreadDelegationRuntime:
         if set_builder is not None:
             set_builder(
                 _scoped_builder(assembled),
-                coding=CodingChildRunner(assembled),
+                coding=CodingChildRunner(assembled, snapshots=self._snapshots),
                 client=getattr(assembled, "client", None),
             )
 
@@ -814,11 +935,11 @@ class ThreadDelegationRuntime:
         self._root_runs[key] = running
         return fresh, running
 
-    def _require_coding(self) -> None:
+    def _require_coding(self):
         """编码子回合在这套装配上有没有意义;没有就明确拒绝,不签发任何东西。
 
         父级自己落不了盘(策略拒绝补丁,或主体没有写权限)时,编码子回合的补丁
-        没有去处。父级的工具面没有可写的目录时同理。
+        没有去处。父级的工具面没有可写的目录时同理。返回父级工具面的根目录。
         """
 
         from .modes.facade import tool_surface_root
@@ -832,12 +953,41 @@ class ThreadDelegationRuntime:
         ):
             raise AgentError("delegation_coding_unavailable")
         try:
-            available = tool_surface_root(assembled) is not None
+            root = tool_surface_root(assembled)
         except Exception as error:  # noqa: BLE001
             _logger.warning("delegation tool surface root failed: %r", error)
-            available = False
-        if not available:
+            root = None
+        if root is None:
             raise AgentError("delegation_coding_unavailable")
+        return root
+
+    def capture_workspace_snapshot(self, *, turn_id) -> str:
+        """把本会话父级当前目录(含未提交改动)捕获成可引用的快照。
+
+        返回可直接传给 ``dispatch_child_task`` 的 ``snapshot:<id>``。
+        子回合不能再捕获或引用父级会话的快照。
+        """
+
+        turn = self._runtime.get_turn(turn_id)
+        if self._is_delegated_turn(turn):
+            raise AgentError("delegation_nested_unsupported")
+        root = self._require_coding()
+        record = self._snapshots.capture(root, owner=str(turn.thread_id))
+        return f"snapshot:{record.snapshot_id}"
+
+    def reclaim_workspace_snapshot(self, *, turn_id, start: str) -> None:
+        """回收本会话的一条快照;之后的派单引用会得到明确的已回收错误。"""
+
+        turn = self._runtime.get_turn(turn_id)
+        if self._is_delegated_turn(turn):
+            raise AgentError("delegation_nested_unsupported")
+        parsed = _parse_start_argument(start)
+        if parsed is None or parsed[0] != "snapshot":
+            raise AgentError("delegation_start_invalid")
+        self._snapshots.reclaim(parsed[1], owner=str(turn.thread_id))
+
+    def close(self) -> None:
+        self._snapshots.close()
 
     def run_delegation(
         self,
@@ -848,6 +998,7 @@ class ThreadDelegationRuntime:
         tools: tuple[str, ...] = (),
         scopes: tuple[str, ...] = (),
         mode: str = MODE_RESEARCH,
+        start: str | None = None,
     ) -> dict[str, Any]:
         """真委派:签发/复用根 → 派生子 Agent → 阻塞执行子回合 → 回执。
 
@@ -860,7 +1011,10 @@ class ThreadDelegationRuntime:
         模式可委派工具的子集,落成子 Agent 的持久 ``tool_scope``;``task`` 超长
         即拒绝。``mode="patch"`` 是编码子回合:``tools`` 留空时拿到读三个 +
         apply_patch + run_test_profile,``paths`` 是允许改动的范围(留空 = 不限制)。
-        回执里的 ``tests`` 是子回合在自己副本上的测试证据。
+        ``start`` 只在编码模式下有效:``commit:<ref>`` 从指定提交、
+        ``snapshot:<id>`` 从本会话快照建立副本;省略用派单那一刻父级工作目录。
+        实际用的起点(类型 + 标识)随 spawn 事件持久化。回执里的 ``tests`` 是
+        子回合在自己副本上的测试证据。
         """
 
         turn = self._runtime.get_turn(turn_id)
@@ -872,12 +1026,24 @@ class ThreadDelegationRuntime:
         if mode not in DELEGATION_MODES:
             raise AgentError("delegation_mode_invalid")
         coding = mode == MODE_PATCH
-        if coding:
-            self._require_coding()
+        root_path = self._require_coding() if coding else None
         surface = ALL_DELEGABLE_TOOLS if coding else DELEGABLE_TOOLS
         tools = tuple(sorted(set(tools)))
         if any(name not in surface for name in tools):
             raise AgentError("delegation_tool_not_delegable")
+        workspace_start: tuple[str, str] | None = None
+        parsed_start = _parse_start_argument(start)
+        if parsed_start is not None:
+            if not coding:
+                raise AgentError("delegation_start_requires_patch_mode")
+            kind, reference = parsed_start
+            if kind == "commit":
+                workspace_start = ("commit", resolve_commit_ref(root_path, reference))
+            else:
+                record = self._snapshots.require(reference, owner=str(thread_id))
+                workspace_start = ("snapshot", record.snapshot_id)
+        elif coding:
+            workspace_start = ("workspace", _workspace_identity_ref(root_path))
         # 没声明工具 = 该模式下的整个工具面(而不是"不限制")。
         tool_scope = tools or tuple(sorted(CODING_TOOLS if coding else DELEGABLE_TOOLS))
         root, root_run = self._root_for_thread(thread_id)
@@ -889,11 +1055,13 @@ class ThreadDelegationRuntime:
         child = self._control.spawn_agent(
             parent_agent_id=root.agent_id,
             parent_run_id=root_run.run_id,
+            thread_id=thread_id,
             task_id=f"delegate-{self._counter}",
             principal_id=f"delegate-{self._counter}",
             scopes=tuple(sorted(set(scopes))),
             change_scope=tuple(sorted(set(paths))),
             tool_scope=tool_scope,
+            workspace_start=workspace_start,
             context_mode=ContextMode.FRESH,
             semantic_idempotency_key=f"delegate:{turn_id}:{self._counter}",
         )
@@ -933,6 +1101,11 @@ class ThreadDelegationRuntime:
             "slot_held": bool(getattr(outcome, "slot_held", False)),
             "patch": record.patch,
             "tests": record.tests,
+            "start": (
+                None
+                if workspace_start is None
+                else {"kind": workspace_start[0], "ref": workspace_start[1]}
+            ),
         }
 
     def _is_delegated_turn(self, turn) -> bool:
@@ -1007,6 +1180,11 @@ _PATCH_CONFLICT_NOTE: Final[str] = (
     "抛弃;要覆盖时按当前内容构造补丁落盘;也可以基于更新后的候选重新派单。"
     "无冲突的部分照常在 patch_json 里,已试放验证。result 是它的说明。"
 )
+_PATCH_STARTED_HANDOVER_NOTE: Final[str] = (
+    " 这份补丁以你指定的起点({kind}:{ref})为基线生成,不按你当前工作目录"
+    "核对冲突;只有当前候选与起点一致时才能原样落盘,否则请结合 git_diff "
+    "判断后放弃、调整或基于当前候选重新派单。"
+)
 
 
 def _outcome_note(state: str, outcome: dict[str, Any]) -> str:
@@ -1039,14 +1217,18 @@ class DelegationTool:
         context: ToolExecutionContext,
     ) -> ToolExecutionResult:
         try:
-            outcome = self._delegation.run_delegation(
-                turn_id=context.turn_id,
-                task=arguments.task,
-                paths=tuple(arguments.paths) if arguments.paths else (),
-                tools=tuple(arguments.tools) if arguments.tools else (),
-                scopes=tuple(arguments.scopes) if arguments.scopes else (),
-                mode=getattr(arguments, "mode", MODE_RESEARCH) or MODE_RESEARCH,
-            )
+            options: dict[str, Any] = {
+                "turn_id": context.turn_id,
+                "task": arguments.task,
+                "paths": tuple(arguments.paths) if arguments.paths else (),
+                "tools": tuple(arguments.tools) if arguments.tools else (),
+                "scopes": tuple(arguments.scopes) if arguments.scopes else (),
+                "mode": getattr(arguments, "mode", MODE_RESEARCH) or MODE_RESEARCH,
+            }
+            start = getattr(arguments, "start", "")
+            if start:
+                options["start"] = start
+            outcome = self._delegation.run_delegation(**options)
         except AgentError as error:
             return ToolExecutionResult(
                 json.dumps(
@@ -1061,6 +1243,8 @@ class DelegationTool:
             "child_state": state,
             "result": outcome["result"],
         }
+        if outcome.get("start") is not None:
+            payload["start"] = outcome["start"]
         patch = outcome.get("patch")
         if patch is not None:
             payload["changed_files"] = list(patch.changed_files)
@@ -1087,7 +1271,19 @@ class DelegationTool:
         if outcome.get("error_code"):
             # 失败原因交给父级:父级据此决定重试还是换个做法。
             payload["error_code"] = outcome["error_code"]
-        payload["note"] = _outcome_note(state, outcome)
+        note = _outcome_note(state, outcome)
+        start = outcome.get("start")
+        if (
+            isinstance(start, dict)
+            and start.get("kind") in ("commit", "snapshot")
+            and state == "completed"
+            and patch is not None
+            and patch.patch_json
+        ):
+            note += _PATCH_STARTED_HANDOVER_NOTE.format(
+                kind=start["kind"], ref=start["ref"],
+            )
+        payload["note"] = note
         return ToolExecutionResult(
             json.dumps(payload, ensure_ascii=False, sort_keys=True)
         )

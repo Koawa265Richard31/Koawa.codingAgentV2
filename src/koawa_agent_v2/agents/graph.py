@@ -47,6 +47,10 @@ class ContextMode(StrEnum):
     FORK = "fork"
 
 
+#: 派单起点类型：按父级当前工作目录、按指定提交、或按本会话快照。
+WORKSPACE_START_KINDS = frozenset({"workspace", "commit", "snapshot"})
+
+
 @dataclass(frozen=True, slots=True)
 class AgentRecord:
     agent_id: UUID
@@ -78,6 +82,15 @@ class AgentRecord:
     #: 回合只能使用名单内的工具。与 ``change_scope`` 一样是派单时复核的持久
     #: 权限事实：子 Agent 的名单必须是父名单的子集。
     tool_scope: tuple[str, ...] = ()
+    #: 派单实际用的起点：类型 + 标识；无副本的派单为空。
+    workspace_start_kind: str | None = None
+    workspace_start_ref: str | None = None
+
+    @property
+    def workspace_start(self) -> tuple[str, str] | None:
+        if self.workspace_start_kind is None or self.workspace_start_ref is None:
+            return None
+        return (self.workspace_start_kind, self.workspace_start_ref)
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -127,6 +140,15 @@ class AgentRecord:
             "legacy_spawn": self.legacy_spawn,
             "change_scope": list(self.change_scope),
             "tool_scope": list(self.tool_scope),
+            "workspace_start": (
+                None
+                if self.workspace_start_kind is None
+                or self.workspace_start_ref is None
+                else {
+                    "kind": self.workspace_start_kind,
+                    "ref": self.workspace_start_ref,
+                }
+            ),
         }
 
 
@@ -187,6 +209,28 @@ def _require_uuid_list(payload: Mapping[str, Any], key: str) -> tuple[UUID, ...]
         except ValueError:
             raise AgentError("corrupt_agent_stream") from None
     return tuple(result)
+
+
+def _workspace_start_document(
+    payload: Mapping[str, Any], key: str,
+) -> tuple[str | None, str | None]:
+    """解析可选的起点文档：恰好 ``kind`` + ``ref``，类型必须是已知之一。"""
+
+    value = payload.get(key)
+    if not isinstance(value, Mapping):
+        raise AgentError("corrupt_agent_stream")
+    if set(value.keys()) != {"kind", "ref"}:
+        raise AgentError("corrupt_agent_stream")
+    kind = value.get("kind")
+    ref = value.get("ref")
+    if (
+        not isinstance(kind, str)
+        or kind not in WORKSPACE_START_KINDS
+        or not isinstance(ref, str)
+        or not ref
+    ):
+        raise AgentError("corrupt_agent_stream")
+    return kind, ref
 
 
 def _exact_keys(payload: Mapping[str, Any], keys: set[str]) -> None:
@@ -276,12 +320,20 @@ def rebuild_agent(
             # default ()), the same way spawned.v1 replay leaves the newer fields
             # on their dataclass defaults.  Any other unknown or missing field
             # still corrupts the stream.
+            has_start = "workspace_start" in payload
             _exact_keys(
                 payload,
                 _SPAWNED_V2_KEYS
                 | ({"change_scope"} if "change_scope" in payload else set())
-                | ({"tool_scope"} if "tool_scope" in payload else set()),
+                | ({"tool_scope"} if "tool_scope" in payload else set())
+                | ({"workspace_start"} if has_start else set()),
             )
+            if has_start:
+                start_kind, start_ref = _workspace_start_document(
+                    payload, "workspace_start",
+                )
+            else:
+                start_kind, start_ref = None, None
             parent = _require_uuid(payload, "parent_agent_id")
             root = _require_uuid(payload, "root_agent_id")
             depth = int(payload["depth"])
@@ -317,6 +369,8 @@ def rebuild_agent(
                 budget_reservation_id=budget_reservation,
                 change_scope=tuple(sorted(payload.get("change_scope", ()))),
                 tool_scope=tuple(sorted(payload.get("tool_scope", ()))),
+                workspace_start_kind=start_kind,
+                workspace_start_ref=start_ref,
             )
             continue
         if record is None or event.stream_version != record.version + 1:

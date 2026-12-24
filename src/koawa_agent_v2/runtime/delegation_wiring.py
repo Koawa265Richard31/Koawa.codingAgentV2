@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from ..agents.graph import AgentError
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..tools.schema import ToolSpec
 from .delegation import (
@@ -40,7 +41,8 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "范围（目录以 / 结尾，或完整的相对路径；留空 = 不限制），范围外的改动会让"
     "整份补丁被拒。\n"
     "task 写清要做什么、要什么形式的结论；tools 是允许它使用的工具子集，"
-    "留空表示该模式下的全部；scopes 必须是父权限的子集。",
+    "留空表示该模式下的全部；scopes 必须是父权限的子集。start 可选指定子回合"
+    "副本的起点：commit 提交引用或本会话快照引用；省略保持当前父级工作目录。",
     DelegationArguments,
     {
         "type": "object",
@@ -74,8 +76,43 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
                 "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 "maxItems": 16,
             },
+            "start": {
+                "type": "string",
+                "maxLength": 512,
+                "description": (
+                    "可选起点（只对 mode=patch 有效）。省略或空串 = 派单那一刻"
+                    "父级工作目录。\"commit:<ref>\"（或裸的 Git 引用）从指定"
+                    "提交建立副本；\"snapshot:<id>\" 从本会话已捕获、含父级"
+                    "未提交改动的快照建立副本。引用不可用、不是提交、快照已"
+                    "回收或不属于本会话时派单被拒，不会启动子回合。"
+                ),
+            },
         },
         "required": ["task"],
+        "additionalProperties": False,
+    },
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureWorkspaceSnapshotArguments:
+    """``capture_workspace_snapshot`` 无参数。"""
+
+    pass
+
+
+CAPTURE_WORKSPACE_SNAPSHOT_SPEC = ToolSpec(
+    "capture_workspace_snapshot",
+    "把本会话父级当前工作目录(含未提交改动)捕获成一份工作区快照，供后续 "
+    "dispatch_child_task 的 start 参数引用。无参数；返回的 start 字段形如 "
+    "\"snapshot:<id>\"，其中 id 由本次调用生成并只属于本会话——把返回的 "
+    "start 原样填进 dispatch_child_task 的 start 即可让编码子回合从这份快照"
+    "(含你此刻未提交的改动)建立副本。子 Agent 不能捕获快照。",
+    CaptureWorkspaceSnapshotArguments,
+    {
+        "type": "object",
+        "properties": {},
+        "required": [],
         "additionalProperties": False,
     },
 )
@@ -125,6 +162,62 @@ class _HolderDelegationHandler:
         return DelegationTool(delegation)(arguments, context=context)
 
 
+class _CaptureWorkspaceSnapshotTool:
+    """``capture_workspace_snapshot`` 工具处理器:调用本会话运行时捕获快照。"""
+
+    def __init__(self, delegation: ThreadDelegationRuntime) -> None:
+        self._delegation = delegation
+
+    def __call__(
+        self,
+        arguments: CaptureWorkspaceSnapshotArguments,
+        *,
+        context: ToolExecutionContext,
+    ) -> ToolExecutionResult:
+        try:
+            start = self._delegation.capture_workspace_snapshot(
+                turn_id=context.turn_id,
+            )
+        except AgentError as error:
+            return ToolExecutionResult(
+                json.dumps(
+                    {"error": {"code": error.code}},
+                    ensure_ascii=False, sort_keys=True,
+                ),
+                is_error=True,
+            )
+        return ToolExecutionResult(
+            json.dumps({"start": start}, ensure_ascii=False, sort_keys=True)
+        )
+
+
+class _HolderCaptureSnapshotHandler:
+    """注册期 handler:每次调用都从 holder 读取装配完成后的运行时。"""
+
+    def __init__(self, holder: DelegationHolder) -> None:
+        self._holder = holder
+
+    def __call__(
+        self,
+        arguments: CaptureWorkspaceSnapshotArguments,
+        *,
+        context: ToolExecutionContext,
+    ) -> ToolExecutionResult:
+        delegation = self._holder.resolve()
+        if delegation is None:
+            return ToolExecutionResult(
+                json.dumps(
+                    {"error": {"code": "delegation_unavailable"}},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                is_error=True,
+            )
+        return _CaptureWorkspaceSnapshotTool(delegation)(
+            arguments, context=context,
+        )
+
+
 def delegation_registrar(holder: DelegationHolder):
     """返回 registry 构建期 registrar（必须在 seal 之前调用一次）。"""
 
@@ -132,6 +225,10 @@ def delegation_registrar(holder: DelegationHolder):
         registry.register(
             DISPATCH_CHILD_TASK_SPEC,
             _HolderDelegationHandler(holder),
+        )
+        registry.register(
+            CAPTURE_WORKSPACE_SNAPSHOT_SPEC,
+            _HolderCaptureSnapshotHandler(holder),
         )
 
     return register
@@ -147,6 +244,7 @@ def build_delegation(
     max_in_flight: int | None,
     build_worker=None,
     child_workspace=None,
+    snapshot_root=None,
 ) -> ThreadDelegationRuntime:
     """构造线程级委派运行时；不签发 Agent、不产生任何事件。
 
@@ -167,10 +265,12 @@ def build_delegation(
         provider=provider,
         model=model,
         max_in_flight=max_in_flight,
+        snapshot_root=snapshot_root,
     )
 
 
 __all__ = [
+    "CAPTURE_WORKSPACE_SNAPSHOT_SPEC",
     "DISPATCH_CHILD_TASK_SPEC",
     "DelegationHolder",
     "build_delegation",
