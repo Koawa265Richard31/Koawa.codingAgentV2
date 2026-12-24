@@ -25,6 +25,7 @@ def _summary_text(
     *,
     disclosure_mode: DisclosureMode,
     recipient: DisclosureRecipient | None,
+    produced_mode: DisclosureMode | None,
 ) -> str:
     decision = decide_disclosure(
         disclosure_mode,
@@ -35,6 +36,7 @@ def _summary_text(
         ),
         purpose=DisclosurePurpose.SUMMARY_REUSE,
         recipient=recipient,
+        produced_mode=produced_mode,
     )
     return summary if decision.allowed_body else _SUMMARY_WITHHELD_NOTICE
 
@@ -100,7 +102,12 @@ class Compactor:
         summary: str,
         projection: AuthoritativeProjection,
         pairs: tuple[ToolCallPair, ...],
+        produced_mode: DisclosureMode | None = None,
     ) -> str:
+        if produced_mode is not None and not isinstance(
+            produced_mode, DisclosureMode
+        ):
+            raise TypeError("produced_mode must be DisclosureMode or None")
         for pair in pairs:
             if not pair.has_result:
                 raise AgentError("unresolved_tool_call")
@@ -111,6 +118,7 @@ class Compactor:
             summary,
             disclosure_mode=self.disclosure_mode,
             recipient=self.recipient,
+            produced_mode=produced_mode,
         )
         return "\n".join(
             (
@@ -136,16 +144,22 @@ def rebuild_after_restart(
     tail_events: tuple[str, ...],
     disclosure_mode: DisclosureMode = DisclosureMode.FULL,
     recipient: DisclosureRecipient | None = None,
+    produced_mode: DisclosureMode | None = None,
 ) -> str:
     """Deterministic restart reconstruction: projection never derives from text."""
     if not isinstance(disclosure_mode, DisclosureMode):
         raise TypeError("disclosure_mode must be DisclosureMode")
     if recipient is not None and not isinstance(recipient, DisclosureRecipient):
         raise TypeError("recipient must be DisclosureRecipient or None")
+    if produced_mode is not None and not isinstance(
+        produced_mode, DisclosureMode
+    ):
+        raise TypeError("produced_mode must be DisclosureMode or None")
     summary = _summary_text(
         summary,
         disclosure_mode=disclosure_mode,
         recipient=recipient,
+        produced_mode=produced_mode,
     )
     return "\n".join(
         (

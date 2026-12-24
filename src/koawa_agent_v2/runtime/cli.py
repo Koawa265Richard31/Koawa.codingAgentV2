@@ -925,7 +925,11 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         history.plan_projection = plan_board.authoritative_projection
 
     # D24 W2: repo-root AGENTS.md enters as untrusted, redacted project data.
-    project_note = load_project_note(config.repo)
+    project_note = load_project_note(
+        config.repo,
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient,
+    )
     if project_note is not None:
         history.project_note = project_note
 

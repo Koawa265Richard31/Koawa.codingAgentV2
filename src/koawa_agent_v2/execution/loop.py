@@ -49,6 +49,12 @@ from ..model.stream import ModelStreamAssembler, StreamLimits
 
 _ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
+# Tool result provenance used by in-run compaction: repository read tools
+# return already file-rule-filtered source; test receipts are fixed fields;
+# everything else (MCP or unknown) is external body.
+_AUTHORIZED_SOURCE_TOOLS = frozenset({"read_file", "search_text", "list_files"})
+_FIXED_FIELD_TOOLS = frozenset({"run_test_profile"})
+
 
 class AgentLoopError(Exception):
     """可以安全写入 D1 failure outcome 的稳定 Loop 错误。"""
@@ -487,14 +493,29 @@ class AgentLoop:
             # cannot become indistinguishable from a success.
             semantic_lines: list[str] = []
             for group in batch:
+                result_names = {
+                    call.call_ref: call.item.name for call in group.calls
+                }
                 for result in group.results:
                     marker = "error" if result.is_error else "ok"
+                    tool_name = result_names.get(result.call_ref)
+                    if tool_name in _AUTHORIZED_SOURCE_TOOLS:
+                        content_class = ContentClass.AUTHORIZED_SOURCE
+                        source = DisclosureSource.TOOL
+                    elif tool_name in _FIXED_FIELD_TOOLS:
+                        content_class = ContentClass.FIXED_FIELDS
+                        source = DisclosureSource.TOOL
+                    else:
+                        content_class = ContentClass.EXTERNAL_BODY
+                        source = (
+                            DisclosureSource.MCP
+                            if tool_name is not None and "__" in tool_name
+                            else DisclosureSource.UNKNOWN
+                        )
                     decision = decide_disclosure(
                         self._disclosure_mode,
                         content=DisclosureContent(
-                            ContentClass.EXTERNAL_BODY,
-                            DisclosureSource.TOOL,
-                            authorized=True,
+                            content_class, source, authorized=True,
                         ),
                         purpose=DisclosurePurpose.HISTORY_REUSE,
                         recipient=self._recipient,

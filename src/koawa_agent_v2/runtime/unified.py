@@ -90,6 +90,8 @@ class UnifiedAgentRuntime:
         self.compactor = Compactor(
             system_instructions="system",
             developer_instructions="developer",
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
         )
 
     def execute(self, goal: str) -> UnifiedResult:
@@ -159,11 +161,15 @@ class UnifiedAgentRuntime:
             summary=f"worked on {goal}",
             projection=projection,
             pairs=(ToolCallPair("call-1", "read_file", True),),
+            produced_mode=self.disclosure_mode,
         )
         rebuild_after_restart(
             summary=f"worked on {goal}",
             projection=projection,
             tail_events=("agent.completed.v1",),
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
+            produced_mode=self.disclosure_mode,
         )
         truth = self._durable_turn(goal)
         streams = tuple(

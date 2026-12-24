@@ -503,6 +503,7 @@ class _RepositoryTools:
             recipient=self._recipient,
             source=DisclosureSource.REPOSITORY,
             full_content=decoded,
+            line_offset=start_index,
         )
         content = file_disclosure.content
         payload: dict[str, Any] = {
@@ -682,7 +683,19 @@ class _RepositoryTools:
                 else:
                     skipped_invalid_utf8 += 1
                 continue
-            for line_number, line in enumerate(_iter_text_lines(decoded), 1):
+            file_disclosure = decide_file_disclosure(
+                self._disclosure_mode,
+                path=file_read.path,
+                content=decoded,
+                purpose=DisclosurePurpose.TOOL_RECEIPT,
+                recipient=self._recipient,
+                source=DisclosureSource.REPOSITORY,
+            )
+            if not file_disclosure.allowed_body:
+                continue
+            for line_number, line in enumerate(
+                _iter_text_lines(file_disclosure.content), 1
+            ):
                 for column in _literal_columns(
                     line,
                     arguments.query,

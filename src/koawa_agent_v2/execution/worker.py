@@ -18,6 +18,7 @@ from .loop import (
 )
 from ..control.event_store import StreamId, WrongExpectedVersion
 from ..disclosure import (
+    FILE_CONTENT_WITHHELD_NOTICE,
     ContentClass,
     DisclosureContent,
     DisclosureMode,
@@ -25,6 +26,7 @@ from ..disclosure import (
     DisclosureRecipient,
     DisclosureSource,
     decide_disclosure,
+    decide_file_disclosure,
 )
 from ..model.protocol import (
     AssistantMessage,
@@ -122,8 +124,28 @@ def recheck_recovered_context(
         recipient=recipient,
         produced_mode=produced_mode,
     )
+    def recheck_project_note(item: UserMessage) -> UserMessage:
+        note = decide_file_disclosure(
+            current_mode,
+            path="AGENTS.md",
+            content=item.content,
+            purpose=DisclosurePurpose.CONTEXT_ASSEMBLY,
+            recipient=recipient,
+            source=DisclosureSource.REPOSITORY,
+        )
+        body = note.content if note.allowed_body else FILE_CONTENT_WITHHELD_NOTICE
+        if not body.strip():
+            body = FILE_CONTENT_WITHHELD_NOTICE
+        return UserMessage(item.input_id, body, item.source_interrupt_id)
+
     if decision.allowed_body:
-        return tuple(context)
+        return tuple(
+            recheck_project_note(item)
+            if isinstance(item, UserMessage)
+            and item.input_id == "project:agents-md"
+            else item
+            for item in context
+        )
 
     direct_ids: set[str] = set()
     if turn_id is not None:
@@ -139,7 +161,9 @@ def recheck_recovered_context(
         if isinstance(item, InstructionMessage):
             checked.append(item)
         elif isinstance(item, UserMessage):
-            if item.input_id in runtime_fixed_ids:
+            if item.input_id == "project:agents-md":
+                checked.append(recheck_project_note(item))
+            elif item.input_id in runtime_fixed_ids:
                 checked.append(item)
             elif item.input_id in direct_ids or (
                 turn_id is not None

@@ -31,6 +31,7 @@ from ..control.durable_json import (
 from ..disclosure import (
     FILE_CONTENT_WITHHELD_NOTICE,
     ContentClass,
+    DisclosureContent,
     DisclosureMode,
     DisclosurePurpose,
     DisclosureRecipient,
@@ -42,7 +43,6 @@ from ..disclosure import (
     recorded_recipient,
     reuse_recorded_decision,
 )
-from ..recovery.redaction import redact_text
 from ..model.protocol import (
     AssistantMessage,
     AssistantTextItem,
@@ -380,18 +380,6 @@ class SessionHistory:
         )
         return produced, recipient, known
 
-    def _runtime_fixed_decision(self, purpose: DisclosurePurpose):
-        return decide_disclosure(
-            self._disclosure_mode,
-            content=DisclosureContent(
-                ContentClass.RUNTIME_FIXED,
-                DisclosureSource.RUNTIME,
-                authorized=True,
-            ),
-            purpose=purpose,
-            recipient=self._recipient,
-        )
-
     def append(
         self, turn: SessionTurn, *,
         disclosure_mode: DisclosureMode | None = None,
@@ -573,20 +561,13 @@ class SessionHistory:
             )
         if self._plan_projection is not None:
             plan_text = self._plan_projection()
-            plan_decision = self._runtime_fixed_decision(
-                DisclosurePurpose.CONTEXT_ASSEMBLY,
-            )
-            if plan_decision.allowed_body and plan_text.strip():
+            if plan_text.strip():
                 items.append(
                     UserMessage(input_id="session:plan", content=plan_text)
                 )
         reminder = self._journal_reminder()
         if reminder is not None:
-            reminder_decision = self._runtime_fixed_decision(
-                DisclosurePurpose.CONTEXT_ASSEMBLY,
-            )
-            if reminder_decision.allowed_body:
-                items.append(reminder)
+            items.append(reminder)
         rendered = []
         total = 0
         for index, block in enumerate(self._compacted):
@@ -874,8 +855,9 @@ def load_project_note(
     Bounded, strict-UTF-8, and redacted before it reaches any caller. Absent,
     oversized or undecodable files degrade to None; the note never gains
     instruction authority anywhere downstream — it only ever enters a marked
-    user-level context item.  When a disclosure mode is supplied the shared
-    file rule is applied here as well (injection re-checks it at assembly).
+    user-level context item.  The shared file disclosure rule is applied here
+    (injection re-checks it at assembly); a missing mode uses full, the
+    legacy default.
     """
     try:
         data = (Path(repo) / "AGENTS.md").read_bytes()
@@ -887,21 +869,19 @@ def load_project_note(
         text = data.decode("utf-8", "strict")
     except UnicodeDecodeError:
         return None
-    text = redact_text(text)
     if not text.strip():
         return None
-    if disclosure_mode is not None:
-        result = decide_file_disclosure(
-            disclosure_mode,
-            path="AGENTS.md",
-            content=text.strip(),
-            purpose=DisclosurePurpose.CONTEXT_ASSEMBLY,
-            recipient=recipient,
-            source=DisclosureSource.REPOSITORY,
-        )
-        text = result.content
-        if not text.strip():
-            return None
+    result = decide_file_disclosure(
+        disclosure_mode or DisclosureMode.FULL,
+        path="AGENTS.md",
+        content=text,
+        purpose=DisclosurePurpose.CONTEXT_ASSEMBLY,
+        recipient=recipient,
+        source=DisclosureSource.REPOSITORY,
+    )
+    text = result.content
+    if not text.strip():
+        return None
     return text.strip()
 
 
