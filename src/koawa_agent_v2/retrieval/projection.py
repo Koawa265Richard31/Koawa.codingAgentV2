@@ -52,7 +52,7 @@ from ..control.event_store import (
     StreamWrite,
     WrongExpectedVersion,
 )
-from ..disclosure import DisclosureMode
+from ..disclosure import DisclosureMode, DisclosureRecipient
 from ..verification.output_policy import BODY_VISIBILITY, POLICY_VERSION
 from ..verification.release_contracts import (
     ReleaseMode,
@@ -183,18 +183,23 @@ def build_published_payload(
     diagnostics: dict,
     body_ref: dict,
     disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    recipient: DisclosureRecipient | None = None,
 ) -> dict:
     """The exact stored payload of a published projection event (the
     delivered receipt content is this document's canonical JSON text).
 
     ``disclosure_mode`` records the mode active when the fact was published;
     reusing the projection later intersects it with the current mode, so a
-    restricted-origin result never becomes full-disclosure content.
+    restricted-origin result never becomes full-disclosure content.  The
+    producing recipient (provider + model, endpoint recorded only) rides the
+    payload too; records without it are legacy/unknown provenance.
     """
 
     if not isinstance(disclosure_mode, DisclosureMode):
         raise TypeError("disclosure_mode must be DisclosureMode")
-    return {
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    payload = {
         "source_kind": source_kind,
         "visibility": BODY_VISIBILITY,
         "policy_version": POLICY_VERSION,
@@ -204,6 +209,9 @@ def build_published_payload(
         "body_ref": body_ref,
         "disclosure_mode": disclosure_mode.value,
     }
+    if recipient is not None:
+        payload["recipient"] = recipient.to_document()
+    return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,6 +413,7 @@ class ResultProjectionStore:
         diagnostics: dict,
         body_ref: dict,
         disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+        recipient: DisclosureRecipient | None = None,
     ) -> str:
         """Append one projection event; idempotent per identity inputs.
 
@@ -420,6 +429,7 @@ class ResultProjectionStore:
             diagnostics=diagnostics,
             body_ref=body_ref,
             disclosure_mode=disclosure_mode,
+            recipient=recipient,
         )
         identity = (
             f"{turn_id}:{body_ref.get('model_turn_id')}:"
@@ -695,7 +705,9 @@ def scan_test_results(store, turn_id: UUID) -> TestFactScan:
 
 
 def build_test_fact_payload(
-    fact, *, disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    fact, *,
+    disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    recipient: DisclosureRecipient | None = None,
 ) -> dict:
     """The exact published-payload document for one trusted test fact.
 
@@ -718,12 +730,14 @@ def build_test_fact_payload(
             "source_content_sha256": fact["source_content_sha256"],
         },
         disclosure_mode=disclosure_mode,
+        recipient=recipient,
     )
 
 
 def publish_test_fact(
     store, *, turn_id, thread_id, run_id, fact,
     disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    recipient: DisclosureRecipient | None = None,
 ) -> str:
     """Single publish path for one trusted test fact (R2/plan B).
 
@@ -734,7 +748,9 @@ def publish_test_fact(
     contract-filtered receipt.
     """
 
-    payload = build_test_fact_payload(fact, disclosure_mode=disclosure_mode)
+    payload = build_test_fact_payload(
+        fact, disclosure_mode=disclosure_mode, recipient=recipient,
+    )
     body_ref = payload["body_ref"]
     return ResultProjectionStore(store).publish(
         turn_id=turn_id,
@@ -745,6 +761,7 @@ def publish_test_fact(
         diagnostics=payload["diagnostics"],
         body_ref=body_ref,
         disclosure_mode=disclosure_mode,
+        recipient=recipient,
     )
 
 
@@ -1055,6 +1072,7 @@ def decide_delivery(
 def make_test_receipt_publisher(
     store, ledger, runtime, *,
     disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+    recipient: DisclosureRecipient | None = None,
 ) -> Callable:
     """Build the in-loop publication + delivery hook (plan B).
 
@@ -1127,7 +1145,9 @@ def make_test_receipt_publisher(
                 "receipt": receipt,
                 "source_content_sha256": body_ref["source_content_sha256"],
             }
-            payload = build_test_fact_payload(fact, disclosure_mode=disclosure_mode)
+            payload = build_test_fact_payload(
+                fact, disclosure_mode=disclosure_mode, recipient=recipient,
+            )
             turn = runtime.get_turn(turn_id)
             try:
                 publish_test_fact(
@@ -1137,6 +1157,7 @@ def make_test_receipt_publisher(
                     run_id=execution_context.run_id,
                     fact=fact,
                     disclosure_mode=disclosure_mode,
+                    recipient=recipient,
                 )
             except Exception as publish_error:
                 try:

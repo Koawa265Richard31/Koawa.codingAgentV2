@@ -206,10 +206,11 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         if "workspace_mode" in document
         else None
     )
-    # 缺失 = restricted（失败关闭，旧配置保持既有受限许可）；显式 null 非法。
+    # 缺失 = full（保持升级前行为，受限模式是用户主动选择）；显式 null 非法。
+    disclosure_mode_explicit = "disclosure_mode" in document
     disclosure_mode = (
         _parse_disclosure_mode(document["disclosure_mode"])
-        if "disclosure_mode" in document
+        if disclosure_mode_explicit
         else DEFAULT_DISCLOSURE_MODE
     )
     read_only = workspace_mode is WorkspaceMode.READ_ONLY
@@ -325,6 +326,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         user_trust_mounts=user_trust_mounts,
         workspace_write=workspace_write,
         disclosure_mode=disclosure_mode,
+        disclosure_mode_explicit=disclosure_mode_explicit,
     )
 
 
@@ -356,7 +358,7 @@ def _parse_workspace_mode(value: Any) -> WorkspaceMode:
 def _parse_disclosure_mode(value: Any) -> DisclosureMode:
     """配置边界的披露模式解析：只接受 full / restricted 两个精确字符串。
 
-    调用方负责区分“缺失”（默认 restricted）。null、布尔、数字、容器、
+    调用方负责区分“缺失”（默认 full）。null、布尔、数字、容器、
     未知字符串与大小写变体一律拒绝，错误码固定且不回显原值。
     """
     if not isinstance(value, str):

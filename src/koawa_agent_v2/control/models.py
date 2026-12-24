@@ -13,7 +13,12 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Protocol
 from uuid import UUID
 
-from ..disclosure import DisclosureMode, recorded_disclosure_mode
+from ..disclosure import (
+    DisclosureMode,
+    DisclosureRecipient,
+    recorded_disclosure_mode,
+    recorded_recipient,
+)
 
 if TYPE_CHECKING:
     from .event_store import StreamId
@@ -208,6 +213,9 @@ class TurnState:
     recovery_claim_token: UUID | None = None
     # 创建该 Turn 时配置的模型披露模式；None = 旧记录未知来源。
     disclosure_mode: DisclosureMode | None = None
+    # 创建该 Turn 时的实际模型接收方（provider + model，endpoint 仅记录）；
+    # None = 旧记录没有接收方（复用按未知来源处理）。
+    recipient: DisclosureRecipient | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -519,6 +527,7 @@ def _apply_turn_event(
             outcome=None,
             error=None,
             disclosure_mode=recorded_disclosure_mode(event.payload),
+            recipient=recorded_recipient(event.payload),
             version=event.stream_version,
             created_at=event.occurred_at,
             updated_at=event.occurred_at,

@@ -51,6 +51,7 @@ class TurnCommands:
                 task,
                 expected_thread_version=thread.version,
                 disclosure_mode=self.config.disclosure_mode,
+                recipient=self.config.disclosure_recipient,
             )
             facade = getattr(execution, "mode_facade", None)
             if facade is not None and facade.uses_task_worker:
@@ -101,6 +102,7 @@ class TurnCommands:
                 message,
                 expected_thread_version=thread.version,
                 disclosure_mode=self.config.disclosure_mode,
+                recipient=self.config.disclosure_recipient,
             )
             self._chat_turn_ids.add(queued.turn_id)
             execution = self._ensure_execution_plane()

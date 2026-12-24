@@ -34,6 +34,7 @@ from koawa_agent_v2.disclosure import (
     intersect_disclosure_modes,
     recipient_from_provider,
     recorded_disclosure_mode,
+    recorded_recipient,
     reuse_recorded_decision,
 )
 from koawa_agent_v2.retrieval.projection import (
@@ -95,11 +96,12 @@ class DisclosureModeConfigTest(unittest.TestCase):
             "policy": {"patch_decision": "ask"},
         }
 
-    def test_missing_disclosure_mode_defaults_to_restricted(self) -> None:
+    def test_missing_disclosure_mode_defaults_to_full(self) -> None:
         document = self._base_document()
         config = load_runtime_config(_write_config(self.root, document))
-        self.assertIs(config.disclosure_mode, DisclosureMode.RESTRICTED)
-        self.assertIs(DEFAULT_DISCLOSURE_MODE, DisclosureMode.RESTRICTED)
+        self.assertIs(config.disclosure_mode, DisclosureMode.FULL)
+        self.assertIs(DEFAULT_DISCLOSURE_MODE, DisclosureMode.FULL)
+        self.assertFalse(config.disclosure_mode_explicit)
         # Other existing fields keep their defaults / parsed values.
         self.assertEqual(32, config.model_rounds)
         self.assertIsNone(config.workspace_mode)
@@ -107,7 +109,8 @@ class DisclosureModeConfigTest(unittest.TestCase):
         document["workspace_mode"] = "user_trust"
         document["user_trust_mounts"] = [str(self.root / "repo")]
         config = load_runtime_config(_write_config(self.root, document))
-        self.assertIs(config.disclosure_mode, DisclosureMode.RESTRICTED)
+        self.assertIs(config.disclosure_mode, DisclosureMode.FULL)
+        self.assertFalse(config.disclosure_mode_explicit)
         self.assertIs(config.workspace_mode, WorkspaceMode.USER_TRUST)
 
     def test_each_mode_string_parses(self) -> None:
@@ -118,6 +121,7 @@ class DisclosureModeConfigTest(unittest.TestCase):
                 config = load_runtime_config(_write_config(self.root, document))
                 self.assertIsInstance(config.disclosure_mode, DisclosureMode)
                 self.assertIs(config.disclosure_mode, mode)
+                self.assertTrue(config.disclosure_mode_explicit)
 
     def test_invalid_modes_are_rejected_content_free(self) -> None:
         for value in (
@@ -396,6 +400,73 @@ class DisclosureDecisionTest(unittest.TestCase):
         self.assertIs(unverified.verdict, DisclosureVerdict.WITHHOLD)
         self.assertEqual("recipient_unverified", unverified.reason)
 
+    def test_recipient_endpoint_is_recorded_but_not_compared(self) -> None:
+        other_endpoint = DisclosureRecipient(
+            provider="siliconflow",
+            model="Qwen/Qwen3-8B",
+            endpoint="https://other.example/v1",
+        )
+        decision = self._decide(
+            DisclosureMode.FULL,
+            ContentClass.AUTHORIZED_SOURCE,
+            recipient=other_endpoint,
+            bound_recipient=self.recipient,
+        )
+        self.assertIs(decision.verdict, DisclosureVerdict.ALLOW)
+        self.assertEqual(
+            other_endpoint.to_document(),
+            {"provider": "siliconflow", "model": "Qwen/Qwen3-8B",
+             "endpoint": "https://other.example/v1"},
+        )
+
+    def test_reuse_recipient_mismatch_keeps_fixed_fields_only(self) -> None:
+        decision = decide_disclosure(
+            DisclosureMode.FULL,
+            content=DisclosureContent(
+                ContentClass.DERIVED_CONTENT,
+                DisclosureSource.HISTORY,
+                authorized=True,
+                bound_recipient=self.other,
+            ),
+            purpose=DisclosurePurpose.HISTORY_REUSE,
+            recipient=self.recipient,
+        )
+        self.assertIs(decision.verdict, DisclosureVerdict.FIXED_FIELDS)
+        self.assertTrue(decision.allowed_fixed_fields)
+        self.assertFalse(decision.allowed_body)
+        self.assertEqual("recipient_mismatch", decision.reason)
+
+    def test_legacy_record_without_recipient_is_unknown_provenance(self) -> None:
+        record = {"disclosure_mode": "restricted"}
+        self.assertIsNone(recorded_recipient(record))
+        restricted = reuse_recorded_decision(
+            record,
+            DisclosureMode.RESTRICTED,
+            content_class=ContentClass.DERIVED_CONTENT,
+            purpose=DisclosurePurpose.SUMMARY_REUSE,
+            source=DisclosureSource.SUMMARY,
+            recipient=self.recipient,
+        )
+        self.assertIs(restricted.verdict, DisclosureVerdict.FIXED_FIELDS)
+        self.assertFalse(restricted.allowed_body)
+        full = reuse_recorded_decision(
+            record,
+            DisclosureMode.FULL,
+            content_class=ContentClass.DERIVED_CONTENT,
+            purpose=DisclosurePurpose.SUMMARY_REUSE,
+            source=DisclosureSource.SUMMARY,
+            recipient=self.recipient,
+        )
+        self.assertIs(full.verdict, DisclosureVerdict.ALLOW)
+        self.assertIs(full.mode, DisclosureMode.RESTRICTED)
+        self.assertEqual(
+            {"provider": "siliconflow", "model": "Qwen/Qwen3-8B",
+             "endpoint": "https://api.siliconflow.cn/v1"},
+            recorded_recipient({"recipient": self.recipient.to_document()})
+            .to_document(),
+        )
+        self.assertIsNone(recorded_recipient({"recipient": {"provider": ""}}))
+
     def test_recorded_mode_helpers_fail_closed(self) -> None:
         self.assertIsNone(recorded_disclosure_mode(None))
         self.assertIsNone(recorded_disclosure_mode({}))
@@ -457,12 +528,14 @@ class PersistedDisclosureModeTest(unittest.TestCase):
     def _terminal_turn(
         self, label: str, *,
         disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+        recipient: DisclosureRecipient | None = None,
     ):
         thread = self.runtime.create_thread("repo")
         queued = self.runtime.create_turn(
             thread.thread_id, label,
             expected_thread_version=thread.version,
             disclosure_mode=disclosure_mode,
+            recipient=recipient,
         )
         running = self.runtime.start_turn(queued.turn_id, queued.version)
         self.runtime.complete_turn(
@@ -472,6 +545,30 @@ class PersistedDisclosureModeTest(unittest.TestCase):
             run_id=running.current_run_id,
         )
         return thread, running.turn_id
+
+    def _recipient(self, model: str = "Qwen/Qwen3-8B") -> DisclosureRecipient:
+        return DisclosureRecipient(
+            provider="siliconflow",
+            model=model,
+            endpoint="https://api.siliconflow.cn/v1",
+        )
+
+    def test_turn_created_and_state_record_recipient(self) -> None:
+        from koawa_agent_v2.control.event_store import StreamId
+
+        recipient = self._recipient()
+        _thread, turn_id = self._terminal_turn(
+            "task", disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        created = self.store.read_stream(StreamId("turn", turn_id))[0]
+        self.assertEqual("full", created.payload["disclosure_mode"])
+        self.assertEqual(
+            recipient.to_document(), created.payload["recipient"]
+        )
+        state = self.runtime.get_turn(turn_id)
+        self.assertIs(state.disclosure_mode, DisclosureMode.FULL)
+        self.assertEqual(recipient, state.recipient)
 
     def test_turn_conclusion_persists_producing_mode(self) -> None:
         _thread, turn_id = self._terminal_turn("task")
@@ -490,6 +587,264 @@ class PersistedDisclosureModeTest(unittest.TestCase):
         legacy_document.pop("disclosure_mode")
         legacy = TurnConclusion.from_document(legacy_document)
         self.assertIsNone(legacy.disclosure_mode)
+
+    def test_turn_conclusion_persists_recipient(self) -> None:
+        recipient = self._recipient()
+        _thread, turn_id = self._terminal_turn("task")
+        store = TurnConclusionStore(
+            self.store, self.runtime,
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        conclusion = store.build(turn_id)
+        self.assertEqual(recipient, conclusion.recipient)
+        document = conclusion.document()
+        self.assertEqual(recipient.to_document(), document["recipient"])
+        store.persist(conclusion)
+        loaded = TurnConclusionStore(self.store, self.runtime).load(turn_id)
+        self.assertEqual(recipient, loaded[-1].recipient)
+        legacy_document = dict(document)
+        legacy_document.pop("recipient")
+        legacy = TurnConclusion.from_document(legacy_document)
+        self.assertIsNone(legacy.recipient)
+
+    def test_history_reuse_checks_recipient(self) -> None:
+        canary = "recipient-history-canary-1357"
+        recipient = self._recipient()
+        other = self._recipient("Qwen/Qwen3-5B")
+        for current, expected in (
+            (other, False),
+            (recipient, True),
+            (
+                DisclosureRecipient(
+                    provider=recipient.provider,
+                    model=recipient.model,
+                    endpoint="https://other.example/v1",
+                ),
+                True,
+            ),
+        ):
+            with self.subTest(current=current):
+                history = SessionHistory(
+                    provider="test",
+                    disclosure_mode=DisclosureMode.FULL,
+                    recipient=current,
+                )
+                history.append(
+                    SessionTurn(
+                        user_input=canary,
+                        final_text="answer " + canary,
+                    ),
+                    disclosure_mode=DisclosureMode.FULL,
+                    recipient=recipient,
+                )
+                rendered = "\n".join(
+                    getattr(item, "content", "")
+                    or getattr(getattr(item, "item", None), "text", "")
+                    for item in history.context_items()
+                )
+                if expected:
+                    self.assertIn(canary, rendered)
+                else:
+                    self.assertNotIn(canary, rendered)
+                    self.assertIn("[session-history-withheld]", rendered)
+
+    def test_from_thread_history_checks_recipient(self) -> None:
+        canary = "thread-recipient-canary-2468"
+        recipient = self._recipient()
+        other = self._recipient("Qwen/Qwen3-5B")
+        thread, _turn_id = self._terminal_turn(
+            canary, disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        mismatched = SessionHistory.from_thread(
+            self.store, self.runtime, thread.thread_id,
+            provider="test",
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=other,
+        )
+        rendered = "\n".join(
+            getattr(item, "content", "")
+            for item in mismatched.context_items()
+        )
+        self.assertNotIn(canary, rendered)
+        self.assertIn("[session-history-withheld]", rendered)
+
+        same = SessionHistory.from_thread(
+            self.store, self.runtime, thread.thread_id,
+            provider="test",
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        rendered_same = "\n".join(
+            getattr(item, "content", "")
+            or getattr(getattr(item, "item", None), "text", "")
+            for item in same.context_items()
+        )
+        self.assertIn(canary, rendered_same)
+
+    def test_conclusion_reuse_checks_recipient(self) -> None:
+        canary = "recipient-conclusion-canary-8642"
+        recipient = self._recipient()
+        other = self._recipient("Qwen/Qwen3-5B")
+        _thread, turn_id = self._terminal_turn(canary)
+        store = TurnConclusionStore(
+            self.store, self.runtime,
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        conclusion = replace(
+            store.build(turn_id), untrusted_summary=canary,
+        )
+        store.persist(conclusion)
+
+        for current, expected in ((other, False), (recipient, True)):
+            with self.subTest(current=current):
+                history = SessionHistory(
+                    provider="test",
+                    limits=SessionHistoryLimits(max_turns=1, max_chars=32_000),
+                    conclusions=TurnConclusionStore(self.store, self.runtime),
+                    disclosure_mode=DisclosureMode.FULL,
+                    recipient=current,
+                )
+                history.append(SessionTurn(
+                    user_input=canary, final_text=None, turn_id=turn_id,
+                    status="completed",
+                ))
+                history.append(SessionTurn(user_input="current", final_text="ok"))
+                rendered = "\n".join(
+                    getattr(item, "content", "")
+                    for item in history.context_items()
+                )
+                if expected:
+                    self.assertIn(canary, rendered)
+                else:
+                    self.assertNotIn(canary, rendered)
+                    self.assertIn("[session-conclusion-withheld]", rendered)
+
+    def test_summary_reuse_checks_recipient(self) -> None:
+        recipient = self._recipient()
+        other = self._recipient("Qwen/Qwen3-5B")
+        for current, expected in ((other, False), (recipient, True)):
+            with self.subTest(current=current):
+                seen: list[str] = []
+                history = SessionHistory(
+                    provider="test",
+                    limits=SessionHistoryLimits(
+                        max_turns=1, max_chars=32_000, compact_min_turns=2,
+                    ),
+                    summarize=lambda text: (
+                        seen.append(text) or "fresh summary"
+                    ),
+                    disclosure_mode=DisclosureMode.FULL,
+                    recipient=current,
+                )
+                history.preload_summaries([
+                    SummaryRecord(
+                        "recipient-summary-canary-9753",
+                        DisclosureMode.FULL,
+                        recipient,
+                    ),
+                ])
+                for index in range(4):
+                    history.append(
+                        SessionTurn(
+                            user_input=f"q{index}", final_text=f"a{index}",
+                        ),
+                        disclosure_mode=DisclosureMode.FULL,
+                        recipient=current,
+                    )
+                rendered = "\n".join(
+                    getattr(item, "content", "")
+                    for item in history.context_items()
+                )
+                if expected:
+                    self.assertIn("recipient-summary-canary-9753", rendered)
+                else:
+                    self.assertNotIn("recipient-summary-canary-9753", rendered)
+                    self.assertIn("fresh summary", rendered)
+
+    def test_legacy_summary_without_recipient_withheld_under_restricted(self) -> None:
+        seen: list[str] = []
+        recipient = self._recipient()
+        history = SessionHistory(
+            provider="test",
+            limits=SessionHistoryLimits(
+                max_turns=1, max_chars=32_000, compact_min_turns=2,
+            ),
+            summarize=lambda text: (
+                seen.append(text) or "fresh restricted summary"
+            ),
+            disclosure_mode=DisclosureMode.RESTRICTED,
+            recipient=recipient,
+        )
+        history.preload_summaries([
+            SummaryRecord("legacy-summary-no-recipient", DisclosureMode.RESTRICTED),
+        ])
+        for index in range(4):
+            history.append(
+                SessionTurn(user_input=f"q{index}", final_text=f"a{index}"),
+                disclosure_mode=DisclosureMode.RESTRICTED,
+                recipient=recipient,
+            )
+        rendered = "\n".join(
+            getattr(item, "content", "")
+            for item in history.context_items()
+        )
+        self.assertNotIn("legacy-summary-no-recipient", rendered)
+        self.assertIn("fresh restricted summary", rendered)
+
+    def test_summary_producing_mode_is_intersection_of_turn_modes(self) -> None:
+        recipient = self._recipient()
+        history = SessionHistory(
+            provider="test",
+            limits=SessionHistoryLimits(
+                max_turns=1, max_chars=32_000, compact_min_turns=2,
+            ),
+            summarize=lambda _text: "fresh summary",
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        for index in range(3):
+            history.append(
+                SessionTurn(user_input=f"q{index}", final_text=f"a{index}"),
+                disclosure_mode=DisclosureMode.RESTRICTED,
+                recipient=recipient,
+            )
+        history.context_items()
+        records = history.export_summary_records()
+        self.assertTrue(records)
+        self.assertIs(records[0].disclosure_mode, DisclosureMode.RESTRICTED)
+        self.assertEqual(recipient, records[0].recipient)
+
+        unknown_history = SessionHistory(
+            provider="test",
+            limits=SessionHistoryLimits(
+                max_turns=1, max_chars=32_000, compact_min_turns=2,
+            ),
+            summarize=lambda _text: "legacy-origin summary",
+            disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
+        )
+        for index in range(3):
+            unknown_history.append(
+                SessionTurn(user_input=f"u{index}", final_text=f"b{index}"),
+                disclosure_mode=None,
+                recipient=recipient,
+            )
+        unknown_history.context_items()
+        unknown_records = unknown_history.export_summary_records()
+        self.assertTrue(unknown_records)
+        self.assertIs(
+            unknown_records[0].disclosure_mode, DisclosureMode.RESTRICTED,
+        )
+
+    def test_summary_record_document_round_trip_with_recipient(self) -> None:
+        recipient = self._recipient()
+        record = SummaryRecord("text", DisclosureMode.FULL, recipient)
+        document = record.document()
+        self.assertEqual(recipient.to_document(), document["recipient"])
+        self.assertEqual(record, SummaryRecord.from_document(document))
 
     def test_full_origin_conclusion_is_withheld_when_current_mode_restricted(self) -> None:
         canary = "full-origin-conclusion-canary-9012"
@@ -817,6 +1172,7 @@ class PersistedDisclosureModeTest(unittest.TestCase):
     def test_result_projection_persists_producing_mode(self) -> None:
         turn_id, thread_id = uuid4(), uuid4()
         projections = ResultProjectionStore(self.store)
+        recipient = self._recipient()
         body_ref = {
             "stream": "run-execution",
             "turn_id": str(turn_id),
@@ -832,6 +1188,7 @@ class PersistedDisclosureModeTest(unittest.TestCase):
             diagnostics={"outcome": "passed"},
             body_ref=body_ref,
             disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
         )
         looked = lookup_projection(
             self.store, turn_id, "full-call",
@@ -840,6 +1197,9 @@ class PersistedDisclosureModeTest(unittest.TestCase):
         self.assertEqual("published", looked["availability"])
         self.assertEqual(
             "full", looked["projection"]["disclosure_mode"]
+        )
+        self.assertEqual(
+            recipient.to_document(), looked["projection"]["recipient"]
         )
         self.assertEqual(
             "full",
@@ -868,6 +1228,14 @@ class PersistedDisclosureModeTest(unittest.TestCase):
                 fact, disclosure_mode=DisclosureMode.FULL,
             )["disclosure_mode"],
         )
+        self.assertEqual(
+            recipient.to_document(),
+            build_test_fact_payload(
+                fact,
+                disclosure_mode=DisclosureMode.FULL,
+                recipient=recipient,
+            )["recipient"],
+        )
         publish_test_fact(
             self.store,
             turn_id=turn_id,
@@ -875,6 +1243,7 @@ class PersistedDisclosureModeTest(unittest.TestCase):
             run_id=uuid4(),
             fact=fact,
             disclosure_mode=DisclosureMode.FULL,
+            recipient=recipient,
         )
         looked_fact = lookup_projection(
             self.store, turn_id, "fact-call",
@@ -882,6 +1251,9 @@ class PersistedDisclosureModeTest(unittest.TestCase):
         )
         self.assertEqual(
             "full", looked_fact["projection"]["disclosure_mode"]
+        )
+        self.assertEqual(
+            recipient.to_document(), looked_fact["projection"]["recipient"]
         )
 
 

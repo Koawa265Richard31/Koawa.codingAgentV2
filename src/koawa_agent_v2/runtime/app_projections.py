@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from ..control.event_store import StreamId
-from ..disclosure import DisclosureMode
+from ..disclosure import DisclosureMode, DisclosureRecipient
 from .app_base import _turn_document_from_state
 
 
@@ -92,9 +92,14 @@ class ProjectionCommands:
             ):
                 continue
             fact["turn_id"] = str(turn.turn_id)
-            turn_mode = getattr(turn, "disclosure_mode", None)
+            turn_mode = turn.disclosure_mode
             if not isinstance(turn_mode, DisclosureMode):
                 turn_mode = self.config.disclosure_mode
+            turn_recipient = (
+                turn.recipient
+                if isinstance(turn.recipient, DisclosureRecipient)
+                else self.config.disclosure_recipient
+            )
             try:
                 publish_test_fact(
                     self.assembled.store,
@@ -103,6 +108,7 @@ class ProjectionCommands:
                     run_id=turn.current_run_id,
                     fact=fact,
                     disclosure_mode=turn_mode,
+                    recipient=turn_recipient,
                 )
                 status["published"] += 1
             except Exception as exc:
@@ -167,13 +173,19 @@ class ProjectionCommands:
         try:
             from .turn_conclusion import TurnConclusionStore
 
-            turn_mode = getattr(turn, "disclosure_mode", None)
+            turn_mode = turn.disclosure_mode
             if not isinstance(turn_mode, DisclosureMode):
                 turn_mode = self.config.disclosure_mode
+            turn_recipient = (
+                turn.recipient
+                if isinstance(turn.recipient, DisclosureRecipient)
+                else self.config.disclosure_recipient
+            )
             store = TurnConclusionStore(
                 self.assembled.store,
                 self.assembled.runtime,
                 disclosure_mode=turn_mode,
+                recipient=turn_recipient,
             )
             conclusion = store.build(turn.turn_id)
             store.persist(conclusion)

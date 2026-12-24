@@ -74,6 +74,11 @@ from ..agents.turn_slots import TurnSlotPool
 from ..authorization.policy import Decision
 from ..control.event_store import StreamId
 from ..control.models import TurnStatus
+from ..disclosure import (
+    DEFAULT_DISCLOSURE_MODE,
+    DisclosureMode,
+    DisclosureRecipient,
+)
 from ..editing.protocol import PatchLimits
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..execution.worker import TurnWorker
@@ -767,7 +772,13 @@ class ThreadDelegationRuntime:
         child_workspace=None,
         turn_executor=None,
         snapshot_root=None,
+        disclosure_mode=DEFAULT_DISCLOSURE_MODE,
+        recipient=None,
     ) -> None:
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         # ``child_workspace``:装配层调用点仍在传,这里收下不用——编码子回合的
         # 隔离副本由 ``CodingChildRunner`` 在每次执行时现拍,不走那个旧的
         # provider。
@@ -816,6 +827,8 @@ class ThreadDelegationRuntime:
             slots=self.slots,
             turn_executor=self.turn_executor,
             lease_seconds=3600,
+            disclosure_mode=disclosure_mode,
+            recipient=recipient,
         )
         self.recovery = ChildTurnRecovery(
             control, runtime, slots=self.slots, lease_seconds=3600,

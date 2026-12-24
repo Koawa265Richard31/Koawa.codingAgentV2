@@ -36,7 +36,12 @@ from ..control.event_store import (
 )
 from ..control.models import CompletionEvidenceRef, RunState, TurnState
 from ..control.run_effects import RunEffectIndex, RunEffectInspection
-from ..disclosure import DisclosureMode, recorded_disclosure_mode
+from ..disclosure import (
+    DisclosureMode,
+    DisclosureRecipient,
+    recorded_disclosure_mode,
+    recorded_recipient,
+)
 from ..recovery.redaction import redact_text
 
 MEMORY_STREAM_CATEGORY = "turn-memory"
@@ -90,16 +95,23 @@ class TurnConclusion:
     # 记录构造该结论时的披露模式；None = 旧记录未知来源（受限模式下不复用
     # 正文；复用时取与当前许可的交集，受限来源不自动获得全量权限）。
     disclosure_mode: DisclosureMode | None = None
+    # 记录构造该结论时的实际模型接收方（provider + model；endpoint 仅记录）；
+    # None = 旧记录没有接收方（复用按未知来源处理）。
+    recipient: DisclosureRecipient | None = None
 
     def __post_init__(self) -> None:
         if self.disclosure_mode is not None and not isinstance(
             self.disclosure_mode, DisclosureMode
         ):
             raise TurnConclusionError("invalid_disclosure_mode")
+        if self.recipient is not None and not isinstance(
+            self.recipient, DisclosureRecipient
+        ):
+            raise TurnConclusionError("invalid_recipient")
 
     def document(self) -> dict[str, Any]:
         """Canonical bounded payload (never raw args/results/reasoning)."""
-        return {
+        document = {
             "thread_id": str(self.thread_id),
             "turn_id": str(self.turn_id),
             "run_id": str(self.run_id) if self.run_id is not None else None,
@@ -128,6 +140,9 @@ class TurnConclusion:
                 None if self.disclosure_mode is None else self.disclosure_mode.value
             ),
         }
+        if self.recipient is not None:
+            document["recipient"] = self.recipient.to_document()
+        return document
 
     @classmethod
     def from_document(cls, payload: Mapping[str, Any]) -> "TurnConclusion":
@@ -161,6 +176,7 @@ class TurnConclusion:
                 untrusted_summary=payload.get("untrusted_summary"),
                 source_heads_digest=payload["source_heads_digest"],
                 disclosure_mode=recorded_disclosure_mode(payload),
+                recipient=recorded_recipient(payload),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise TurnConclusionError("turn_conclusion_payload_invalid") from None
@@ -245,6 +261,7 @@ class TurnConclusionStore:
     def __init__(
         self, event_store, runtime, *,
         disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         if not hasattr(event_store, "append_batch") or not hasattr(
             event_store, "read_stream"
@@ -252,9 +269,12 @@ class TurnConclusionStore:
             raise TypeError("event_store must implement EventStore")
         if not isinstance(disclosure_mode, DisclosureMode):
             raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self.event_store = event_store
         self.runtime = runtime
         self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
 
     # -- streams -----------------------------------------------------------
 
@@ -483,6 +503,7 @@ class TurnConclusionStore:
             untrusted_summary=None,
             source_heads_digest=heads_digest,
             disclosure_mode=self._disclosure_mode,
+            recipient=self._recipient,
         )
         document = conclusion.document()
         document["untrusted_summary"] = None

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from ..disclosure import DisclosureMode
+from ..disclosure import DisclosureMode, DisclosureRecipient
 from .event_store import (
     AppendReceipt,
     EventMetadata,
@@ -187,6 +187,7 @@ class ThreadRuntime:
         turn_id: UUID | str | None = None,
         command_id: UUID | str | None = None,
         disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
+        recipient: DisclosureRecipient | None = None,
     ) -> TurnState:
         """在 Thread 中创建唯一活跃 Turn，并原子更新 Thread/Turn 两条流。
 
@@ -197,6 +198,8 @@ class ThreadRuntime:
         resolved_thread_id = _as_uuid(thread_id, "thread_id")
         if not isinstance(disclosure_mode, DisclosureMode):
             raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         canonical_input = self._canonical_required(
             user_input,
             self._text_policy.user_input_max_utf8_bytes,
@@ -219,6 +222,9 @@ class ThreadRuntime:
                 "user_input": canonical_input.value,
                 "expected_thread_version": expected_thread_version,
                 "disclosure_mode": disclosure_mode.value,
+                "recipient": (
+                    None if recipient is None else recipient.to_document()
+                ),
                 **_canonical_args(canonical_input),
             },
         )
@@ -264,6 +270,11 @@ class ThreadRuntime:
                 "thread_id": str(resolved_thread_id),
                 "user_input": canonical_input.value,
                 "disclosure_mode": disclosure_mode.value,
+                **(
+                    {}
+                    if recipient is None
+                    else {"recipient": recipient.to_document()}
+                ),
             },
             event_slot="turn-created",
             **metadata_args,

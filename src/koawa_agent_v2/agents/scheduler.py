@@ -48,6 +48,11 @@ from .messages import (
     summarize_outcome,
 )
 from .turn_slots import TurnSlotPool
+from ..disclosure import (
+    DEFAULT_DISCLOSURE_MODE,
+    DisclosureMode,
+    DisclosureRecipient,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, keeps import graph small
     from ..control.runtime import ThreadRuntime
@@ -619,11 +624,17 @@ class AgentScheduler:
         slots: TurnSlotPool | None = None,
         turn_executor: ChildTurnExecutor | None = None,
         verifier=None,
+        disclosure_mode: DisclosureMode = DEFAULT_DISCLOSURE_MODE,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         if not isinstance(lease_seconds, int) or lease_seconds < 1:
             raise ValueError("lease_seconds must be a positive integer")
         if not callable(faults):
             raise TypeError("faults must be callable")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self._control = control
         self._provider = provider
         self._tool_allowlist = tool_allowlist
@@ -647,6 +658,11 @@ class AgentScheduler:
             getattr(self._turn_executor, "starts_turn", False)
         )
         self._verifier = verifier
+        # Child turns inherit the runtime's configured disclosure mode and
+        # recipient; a missing value would mark full-configuration children
+        # as restricted-origin history.
+        self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
         # Slots are keyed by str(turn_id); the ledger only keeps the token for
         # idempotent release.  Keeper threads are retained across suspend so a
         # waiting Turn keeps its existing agent run alive without a new attempt.
@@ -1514,6 +1530,8 @@ class AgentScheduler:
                 expected_thread_version=thread.version,
                 turn_id=turn_id,
                 command_id=child_command_id("child-turn", message.message_id),
+                disclosure_mode=self._disclosure_mode,
+                recipient=self._recipient,
             )
         except InvalidTransition:
             turn = runtime.get_turn(turn_id)

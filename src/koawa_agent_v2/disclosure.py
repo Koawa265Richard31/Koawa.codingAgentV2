@@ -24,7 +24,8 @@ full disclosure permission later.  Records without a recorded mode carry an
 unknown provenance: in restricted mode their free-text body is withheld and
 only fixed fields remain (fail closed); in full mode authorized legacy
 content may still be sent, but it is never upgraded to full provenance.
-Existing configs that omit ``disclosure_mode`` default to restricted.
+Existing configs that omit ``disclosure_mode`` default to full (the
+pre-upgrade behavior); restricted is an explicit user choice.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ __all__ = [
     "intersect_disclosure_modes",
     "recipient_from_provider",
     "recorded_disclosure_mode",
+    "recorded_recipient",
     "reuse_recorded_decision",
 ]
 
@@ -59,9 +61,9 @@ class DisclosureMode(StrEnum):
     RESTRICTED = "restricted"
 
 
-# Missing/legacy configuration keeps the restrictive side (fail closed):
-# existing configs that do not set ``disclosure_mode`` behave as before.
-DEFAULT_DISCLOSURE_MODE = DisclosureMode.RESTRICTED
+# Missing configuration keeps the pre-upgrade behavior (full); restricted is
+# the user's explicit choice.
+DEFAULT_DISCLOSURE_MODE = DisclosureMode.FULL
 
 
 class DisclosurePurpose(StrEnum):
@@ -139,6 +141,15 @@ class DisclosureRecipient:
         ):
             raise ValueError("endpoint must be non-empty text or None")
 
+    def same_identity(self, other: "DisclosureRecipient | None") -> bool:
+        """Recipient identity is provider + model; endpoint never participates."""
+
+        return (
+            isinstance(other, DisclosureRecipient)
+            and self.provider == other.provider
+            and self.model == other.model
+        )
+
     def to_document(self) -> dict[str, str]:
         document = {"provider": self.provider, "model": self.model}
         if self.endpoint is not None:
@@ -154,8 +165,12 @@ class DisclosureContent:
     source: DisclosureSource = DisclosureSource.UNKNOWN
     authorized: bool = False
     # Recipient bound by an approval/record; when set the actual recipient
-    # must match exactly.  None means the content itself is not recipient-bound.
+    # must match by provider + model.  None means the content itself is not
+    # recipient-bound when ``recipient_known`` is true; for a reused legacy
+    # record without a recorded recipient, ``recipient_known`` is false and
+    # the missing recipient is treated like unknown provenance.
     bound_recipient: DisclosureRecipient | None = None
+    recipient_known: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.content_class, ContentClass):
@@ -168,6 +183,8 @@ class DisclosureContent:
             self.bound_recipient, DisclosureRecipient
         ):
             raise TypeError("bound_recipient must be DisclosureRecipient or None")
+        if not isinstance(self.recipient_known, bool):
+            raise TypeError("recipient_known must be bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +259,35 @@ def recipient_from_provider(provider: object) -> DisclosureRecipient:
     )
 
 
+def recorded_recipient(
+    document: Mapping[str, Any] | None,
+) -> DisclosureRecipient | None:
+    """Read the persisted producing recipient; missing/invalid means unknown."""
+
+    if not isinstance(document, Mapping):
+        return None
+    raw = document.get("recipient")
+    if isinstance(raw, DisclosureRecipient):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    provider = raw.get("provider")
+    model = raw.get("model")
+    endpoint = raw.get("endpoint")
+    if not isinstance(provider, str) or not provider.strip():
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    if endpoint is not None and (
+        not isinstance(endpoint, str) or not endpoint.strip()
+    ):
+        return None
+    try:
+        return DisclosureRecipient(provider, model, endpoint)
+    except (TypeError, ValueError):
+        return None
+
+
 def decide_disclosure(
     current_mode: DisclosureMode,
     *,
@@ -253,10 +299,13 @@ def decide_disclosure(
     """The single arbitration point for sending content to the model.
 
     ``produced_mode`` is the mode recorded when persisted content was
-    produced.  For history/summary reuse a missing recorded mode is treated
-    as restricted (legacy records keep their existing restricted permission
-    only).  The effective mode is the intersection of current and recorded
-    permissions, so restricted-origin content never becomes full content.
+    produced.  For history/summary reuse a missing recorded mode or a
+    missing recorded recipient (``recipient_known=False``) is treated as
+    unknown provenance: restricted withholds the body, full allows legacy
+    content without upgrading it to full origin.  A bound recipient is
+    compared by provider + model only (endpoint never participates).  The
+    effective mode is the intersection of current and recorded permissions,
+    so restricted-origin content never becomes full content.
     """
 
     if not isinstance(current_mode, DisclosureMode):
@@ -290,10 +339,17 @@ def decide_disclosure(
                 DisclosureVerdict.WITHHOLD, effective, "recipient_unverified",
                 purpose,
             )
-        if recipient != content.bound_recipient:
+        if not recipient.same_identity(content.bound_recipient):
+            # Reusing a recorded history/summary/conclusion for another
+            # provider or model keeps only the fixed fields; ad-hoc context
+            # assembly with a bound recipient withholds the content entirely.
+            verdict = (
+                DisclosureVerdict.FIXED_FIELDS
+                if reuse
+                else DisclosureVerdict.WITHHOLD
+            )
             return DisclosureDecision(
-                DisclosureVerdict.WITHHOLD, effective, "recipient_mismatch",
-                purpose,
+                verdict, effective, "recipient_mismatch", purpose,
             )
 
     if not content.authorized:
@@ -309,7 +365,8 @@ def decide_disclosure(
         )
 
     if content.content_class is ContentClass.DERIVED_CONTENT:
-        if unknown_origin:
+        unknown_recipient = reuse and not content.recipient_known
+        if unknown_origin or unknown_recipient:
             if current_mode is DisclosureMode.RESTRICTED:
                 return DisclosureDecision(
                     DisclosureVerdict.FIXED_FIELDS,
@@ -380,14 +437,20 @@ def reuse_recorded_decision(
     recipient: DisclosureRecipient | None = None,
     authorized: bool = True,
     bound_recipient: DisclosureRecipient | None = None,
+    recipient_known: bool | None = None,
 ) -> DisclosureDecision:
-    """Decide reuse of one persisted record using its recorded mode."""
+    """Decide reuse of one persisted record using its recorded mode/recipient."""
 
+    if bound_recipient is None:
+        bound_recipient = recorded_recipient(record)
+    if recipient_known is None:
+        recipient_known = bound_recipient is not None
     return decide_disclosure(
         current_mode,
         content=DisclosureContent(
             content_class, source, authorized=authorized,
             bound_recipient=bound_recipient,
+            recipient_known=recipient_known,
         ),
         purpose=purpose,
         recipient=recipient,

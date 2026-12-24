@@ -752,7 +752,11 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         summarize_via_client,
     )
     from .turn_conclusion import TurnConclusionStore
-    from ..disclosure import DisclosureMode, recipient_from_provider
+    from ..disclosure import (
+        DisclosureMode,
+        recipient_from_provider,
+        recorded_recipient,
+    )
     from ..plan import PlanDurableJournal, PlanError
 
     config = app.config
@@ -766,11 +770,18 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         app.assembled.store,
         app.assembled.runtime,
         disclosure_mode=config.disclosure_mode,
+        recipient=recipient,
     )
-    summarize = None
-    if hasattr(app.assembled.client, "_endpoint"):
-        summarize = lambda text: summarize_via_client(
-            app.assembled.client,
+    def summarize(text: str) -> str:
+        # The execution plane is assembled lazily on the first chat turn, so
+        # the client is resolved at summarization time rather than startup.
+        client = app.assembled.client
+        if client is None:
+            client = app._ensure_execution_plane().client
+        if not hasattr(client, "_endpoint"):
+            raise SessionHistoryError("summary_client_unavailable")
+        return summarize_via_client(
+            client,
             provider=config.provider.provider,
             model=config.provider.model,
             text=text,
@@ -789,6 +800,7 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             document = _json.loads(marker.read_text(encoding="utf-8"))
             saved = document.get("summaries")
             saved_modes = document.get("summary_disclosure_modes")
+            saved_recipients = document.get("summary_recipients")
             if isinstance(saved, list):
                 for index, item in enumerate(saved):
                     if isinstance(item, dict):
@@ -811,24 +823,42 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                             mode = DisclosureMode(saved_modes[index])
                         except ValueError:
                             mode = None
-                    preloaded_summaries.append(SummaryRecord(item, mode))
+                    recipient_record = (
+                        {"recipient": saved_recipients[index]}
+                        if isinstance(saved_recipients, list)
+                        and index < len(saved_recipients)
+                        else None
+                    )
+                    preloaded_summaries.append(SummaryRecord(
+                        item, mode, recorded_recipient(recipient_record),
+                    ))
         except Exception:
             preloaded_summaries = []
 
     def save_marker() -> None:
         if thread_id is None:
             return
+        summary_records = history.export_summary_records()
         marker.write_text(
             _json.dumps(
                 {
                     "thread_id": str(thread_id),
                     # D13-D23-005: persist cross-turn summaries so a restart
                     # replays them instead of re-calling the summary model.
-                    # The producing disclosure mode rides each summary so a
-                    # restricted summary is never replayed as full content.
+                    # The producing disclosure mode and recipient ride each
+                    # summary so a restricted summary is never replayed as
+                    # full content or to another model recipient.
                     "summaries": list(history.export_summaries()),
                     "summary_disclosure_modes": [
                         mode.value for mode in history.export_summary_modes()
+                    ],
+                    "summary_recipients": [
+                        (
+                            None
+                            if record.recipient is None
+                            else record.recipient.to_document()
+                        )
+                        for record in summary_records
                     ],
                 },
                 ensure_ascii=False,
@@ -1086,6 +1116,7 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                     changed_files=_turn_changed_files(app, before_position),
                 ),
                 disclosure_mode=config.disclosure_mode,
+                recipient=recipient,
             )
             drain_approvals()
         elif payload.get("status") == "waiting_for_approval":
@@ -1103,6 +1134,7 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                         error=payload.get("error"),
                     ),
                     disclosure_mode=config.disclosure_mode,
+                    recipient=recipient,
                 )
             error_text = payload.get("error") or ""
             print(f"  [turn failed: {outcome.code}]")
