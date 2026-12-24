@@ -126,6 +126,9 @@ READ_TOOL_NAMES = (
     # Lane F: 委派入口由父回合调用。它只签发受限子 Agent 并排队 TASK，
     # 子权限必须 ⊆ 父权限；不直接改写工作区，故按 READ_ONLY 授权/恢复。
     "dispatch_child_task",
+    # 起点快照捕获:只读父级工作目录生成会话快照,不改真实目录;与派单入口
+    # 同一类只签发/准备受限子回合资源的入口。
+    "capture_workspace_snapshot",
 )
 WRITE_TOOL_NAMES = ("apply_patch",)
 TEST_TOOL_NAMES = ("run_test_profile", "request_dependency_preparation")
@@ -147,6 +150,7 @@ _USER_TRUST_BUILTIN_TOOL_IDS = (
     # Lane F: user_trust 也接委派；子 Agent 的工作区准备仍由档位会话 gate
     # 约束，工具面必须显式列入，否则会被 tool_surface_gate 拒绝。
     "dispatch_child_task",
+    "capture_workspace_snapshot",
 )
 
 
@@ -1150,6 +1154,7 @@ _WORKSPACE_WRITE_ALWAYS_TOOLS = frozenset(
         # 委派入口与检索元数据同类：只签发受限子 Agent，子权限必须
         # ⊆ 父权限，工具面仍受本任务 grant 约束，不直接改写工作区。
         "dispatch_child_task",
+        "capture_workspace_snapshot",
     }
 )
 
@@ -1464,7 +1469,7 @@ def _finish_delegation(assembled: AssembledRuntime, control: ControlPlaneRuntime
         max_in_flight=assembled.config.max_in_flight_turns,
         build_worker=assembled.build_worker,
         child_workspace=_child_workspace,
-        snapshot_root=Path(control.staging_root) / "workspace-snapshots",
+        snapshot_root=Path(control.config.db).parent / "workspace-snapshots",
     )
     delegation.attach(assembled)
     holder.attach(delegation)

@@ -399,6 +399,7 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 change_scope=change_scope,
                 tool_scope=tool_scope,
                 workspace_start=workspace_start,
@@ -414,6 +415,7 @@ class AgentControlPlane:
             scopes=scopes,
             context_mode=context_mode,
             turn_id=turn_id,
+            thread_id=thread_id,
             change_scope=change_scope,
             tool_scope=tool_scope,
             workspace_start=workspace_start,
@@ -457,6 +459,7 @@ class AgentControlPlane:
         context_mode: ContextMode,
         turn_id: UUID | None,
         parent_run_id: UUID | None,
+        thread_id: UUID | None,
         change_scope: tuple[str, ...],
         tool_scope: tuple[str, ...],
         workspace_start: tuple[str, str] | None,
@@ -497,6 +500,7 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 observed_at=observed_at,
                 capacity_reservation_id=None,
                 budget_reservation_id=None,
@@ -534,6 +538,7 @@ class AgentControlPlane:
         scopes: tuple[str, ...],
         context_mode: ContextMode,
         turn_id: UUID | None,
+        thread_id: UUID | None,
         change_scope: tuple[str, ...],
         tool_scope: tuple[str, ...],
         workspace_start: tuple[str, str] | None,
@@ -660,6 +665,7 @@ class AgentControlPlane:
                 context_mode=context_mode,
                 turn_id=turn_id,
                 parent_run_id=parent_run_id,
+                thread_id=thread_id,
                 observed_at=observed_at,
                 capacity_reservation_id=reservation_id,
                 budget_reservation_id=reservation_id,
@@ -2135,6 +2141,7 @@ class AgentControlPlane:
         correlation_id: UUID,
         turn_id: UUID | None = None,
         run_id: UUID | None = None,
+        thread_id: UUID | None = None,
     ) -> NewEvent:
         return _event(
             command_id,
@@ -2145,6 +2152,7 @@ class AgentControlPlane:
             correlation_id=correlation_id,
             turn_id=turn_id,
             run_id=run_id,
+            thread_id=thread_id,
         )
 
     def _depth(self, agent_id: UUID) -> int:
@@ -2398,6 +2406,7 @@ class AgentControlPlane:
         context_mode: ContextMode,
         turn_id: UUID | None,
         parent_run_id: UUID | None,
+        thread_id: UUID | None,
         observed_at: datetime,
         capacity_reservation_id: UUID | None,
         budget_reservation_id: UUID | None,
@@ -2445,6 +2454,7 @@ class AgentControlPlane:
             correlation_id=_correlation(command_id),
             turn_id=turn_id,
             run_id=parent_run_id,
+            thread_id=thread_id,
         )
 
     def _parent_capacity(self, parent_agent_id: UUID) -> ParentCapacity:

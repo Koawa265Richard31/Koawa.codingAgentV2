@@ -72,6 +72,7 @@ from ..agents.turn_dispatch import TaskDispatcher
 from ..agents.turn_recovery import ChildTurnRecovery
 from ..agents.turn_slots import TurnSlotPool
 from ..authorization.policy import Decision
+from ..control.event_store import StreamId
 from ..control.models import TurnStatus
 from ..editing.protocol import PatchLimits
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
@@ -403,6 +404,7 @@ class CodingChildRunner:
     def open(
         self, *, allowed_tools, change_scope,
         workspace_start: tuple[str, str] | None = None,
+        owner: str | None = None,
     ) -> _CodingSession:
         from .modes.facade import tool_surface_root
 
@@ -415,7 +417,7 @@ class CodingChildRunner:
         if root is None:
             raise AgentError("delegation_coding_unavailable")
         try:
-            workspace = self._open_workspace(root, workspace_start)
+            workspace = self._open_workspace(root, workspace_start, owner=owner)
         except AgentError:
             raise
         except Exception as error:  # noqa: BLE001
@@ -462,7 +464,9 @@ class CodingChildRunner:
             tests=recorder,
         )
 
-    def _open_workspace(self, root, workspace_start) -> ChildWorkspace:
+    def _open_workspace(
+        self, root, workspace_start, *, owner: str | None = None,
+    ) -> ChildWorkspace:
         """按持久起点建立副本:默认父级当前目录,或指定提交/会话快照。"""
 
         if workspace_start is None:
@@ -477,8 +481,10 @@ class CodingChildRunner:
         if kind == "snapshot":
             if self._snapshots is None:
                 raise AgentError("delegation_start_snapshot_missing")
-            # 归属在派单时已核对;执行时只核对快照仍有效(未被回收)。
-            return self._snapshots.open(ref, owner=None)
+            # 执行期同样核对归属:快照必须属于派单子 Agent 的那个会话线程。
+            if not isinstance(owner, str) or not owner:
+                raise AgentError("delegation_start_snapshot_foreign_session")
+            return self._snapshots.open(ref, owner=owner)
         raise AgentError("delegation_start_invalid")
 
 
@@ -592,10 +598,14 @@ class TurnWorkerChildExecutor:
 
     starts_turn = True
 
-    def __init__(self, runtime, *, child_record, build_worker=None) -> None:
+    def __init__(
+        self, runtime, *, child_record, build_worker=None, session_thread_id=None,
+    ) -> None:
         self._runtime = runtime
         # ``child_record(agent_id) -> AgentRecord``:子 Agent 的持久权限事实。
         self._child_record = child_record
+        # ``session_thread_id(agent_id) -> str``:签发该子 Agent 的会话线程。
+        self._session_thread_id = session_thread_id
         # ``build_worker(*, allowed_tools, initial_context) -> TurnWorker``。
         self._build_worker = build_worker
         self._coding = None
@@ -679,9 +689,18 @@ class TurnWorkerChildExecutor:
             raise AgentError("delegation_coding_turn_not_resumable")
         if self._coding is None:
             raise AgentError("delegation_coding_unavailable")
+        workspace_start = getattr(child, "workspace_start", None)
+        owner = None
+        if (
+            isinstance(workspace_start, tuple)
+            and len(workspace_start) == 2
+            and workspace_start[0] == "snapshot"
+        ):
+            resolver = self._session_thread_id
+            owner = resolver(child.agent_id) if callable(resolver) else None
         session = self._coding.open(
             allowed_tools=tools, change_scope=child.change_scope,
-            workspace_start=getattr(child, "workspace_start", None),
+            workspace_start=workspace_start, owner=owner,
         )
         try:
             outcome, final, status = self._run(request, turn, session.worker)
@@ -756,8 +775,15 @@ class ThreadDelegationRuntime:
         self._control = control
         self._runtime = runtime
         self._assembled = None
+        if snapshot_root is None:
+            database = getattr(control.event_store, "database_path", None)
+            if database is None:
+                raise TypeError(
+                    "snapshot_root is required when the event store has no database path"
+                )
+            snapshot_root = Path(database).parent / "workspace-snapshots"
         self._snapshots = WorkspaceSnapshotStore(
-            Path(snapshot_root) if snapshot_root is not None else None,
+            Path(snapshot_root), event_store=control.event_store,
         )
         self._roots: dict[str, Any] = {}
         self._root_runs: dict[str, Any] = {}
@@ -778,6 +804,7 @@ class ThreadDelegationRuntime:
                 runtime,
                 child_record=self._child_record,
                 build_worker=build_worker,
+                session_thread_id=self._session_thread_of_child,
             )
             if turn_executor is None
             else turn_executor
@@ -801,6 +828,17 @@ class ThreadDelegationRuntime:
         if record is None:
             raise AgentError("agent_missing")
         return record
+
+    def _session_thread_of_child(self, agent_id) -> str:
+        """子 Agent 的签发会话:取 spawn 事件元数据里的会话线程 id。"""
+
+        events = self._control.event_store.read_stream(
+            StreamId("agent", agent_id), limit=1,
+        )
+        thread_id = events[0].metadata.thread_id if events else None
+        if thread_id is None:
+            raise AgentError("delegation_start_snapshot_foreign_session")
+        return str(thread_id)
 
     def attach(self, assembled) -> None:
         """装配完成后回填:子回合执行器改用真实 TurnWorker(完整回合)。
@@ -930,21 +968,10 @@ class ThreadDelegationRuntime:
         子回合不能再捕获或引用父级会话的快照。
         """
 
-        from .modes.facade import tool_surface_root
-
         turn = self._runtime.get_turn(turn_id)
         if self._is_delegated_turn(turn):
             raise AgentError("delegation_nested_unsupported")
-        assembled = self._assembled
-        if assembled is None:
-            raise AgentError("delegation_coding_unavailable")
-        try:
-            root = tool_surface_root(assembled)
-        except Exception as error:  # noqa: BLE001
-            _logger.warning("delegation tool surface root failed: %r", error)
-            root = None
-        if root is None:
-            raise AgentError("delegation_coding_unavailable")
+        root = self._require_coding()
         record = self._snapshots.capture(root, owner=str(turn.thread_id))
         return f"snapshot:{record.snapshot_id}"
 
@@ -1028,6 +1055,7 @@ class ThreadDelegationRuntime:
         child = self._control.spawn_agent(
             parent_agent_id=root.agent_id,
             parent_run_id=root_run.run_id,
+            thread_id=thread_id,
             task_id=f"delegate-{self._counter}",
             principal_id=f"delegate-{self._counter}",
             scopes=tuple(sorted(set(scopes))),

@@ -93,6 +93,7 @@ def _event(
     correlation_id: UUID,
     turn_id: UUID | None = None,
     run_id: UUID | None = None,
+    thread_id: UUID | None = None,
 ) -> NewEvent:
     return NewEvent(
         uuid5(command_id, "event:" + slot),
@@ -103,7 +104,7 @@ def _event(
         EventMetadata(
             command_id,
             correlation_id,
-            thread_id=None,
+            thread_id=thread_id,
             turn_id=turn_id,
             run_id=run_id,
             actor="agent-control",

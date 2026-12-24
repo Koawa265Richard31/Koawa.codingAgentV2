@@ -96,13 +96,12 @@ class ChildWorkspace:
         manifest: dict[str, str],
         *,
         check_parent_conflicts: bool = True,
-        owned_base: Path | None = None,
     ) -> None:
         self.root = root
         self.source_root = source_root
         self.manifest = dict(manifest)
         self.check_parent_conflicts = bool(check_parent_conflicts)
-        self._owned_base = owned_base
+        self._owned_base: Path | None = None
         self.closed = False
         #: 测试运行期间被测试进程新建或改写的路径(缓存、产物)。它们不是
         #: 子回合的改动:不导出,也不参与"被测的是哪一版"的比对。
@@ -434,8 +433,6 @@ def _materialize_commit(
         if _COMMIT_OID.fullmatch(identifier) is None:
             raise AgentError("delegation_start_unavailable")
         blobs.append((relative.as_posix(), identifier, size))
-    if len(blobs) > max_files:
-        raise AgentError("delegation_workspace_too_large")
     contents = _git_blobs(
         source,
         [identifier for _path, identifier, _size in blobs],
