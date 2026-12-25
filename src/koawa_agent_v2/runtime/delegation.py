@@ -1021,7 +1021,11 @@ class ThreadDelegationRuntime:
         self._continuations_lock = threading.Lock()
         self._continuations: set[threading.Thread] = set()
         self._continuation_started: dict[threading.Thread, threading.Event] = {}
-        self._parent_continuations: dict[UUID, threading.Thread] = {}
+        # 每个父回合同一时刻只有一个推进者：命令线程的推进与后台续跑线程
+        # 一样登记在 _parent_drivers；推进期间到来的请求记在 _parent_redrive，
+        # 由当前推进者结束前再跑一轮，不另起线程、也不 join 命令线程。
+        self._parent_drivers: dict[UUID, threading.Thread] = {}
+        self._parent_redrive: set[UUID] = set()
         # 装配层登记、与命令闭包无关的父回合执行者；进程重启装配好即可用。
         self._parent_executor: Callable[[UUID], object] | None = None
         # 显式登记的按回合执行者（嵌入方可覆盖默认执行者）；生产命令路径
@@ -1583,20 +1587,76 @@ class ThreadDelegationRuntime:
         the parent stays PAUSED; the shared slot release path retries it from
         the durable wait set once capacity frees.  A child needing external
         settlement also leaves the parent parked for recovery.
+
+        The command thread registers as this parent's active driver just like
+        a background continuation: a release arriving meanwhile records a
+        pending pass instead of launching a second advancer, and this call
+        runs one more pass before it returns.
         """
 
         resolved_parent = UUID(str(parent_turn_id))
+        current = threading.current_thread()
         # 后台已在推进同一个父回合时先等它结束，避免两个线程同时跑同一个
         # 子回合；后台线程自己回调到这里时不会自等。线程可能已登记但尚未
         # start()，此时不能直接 join（Python 会抛 RuntimeError），把推进留给
-        # 那个即将启动的后台续跑。
+        # 那个即将启动的后台续跑。命令线程之间的推进不互相 join：另一个
+        # 命令线程同样只是请求它结束前再推进一轮。
         active = self._active_parent_thread(resolved_parent)
-        if active is not None and active is not threading.current_thread():
-            if not self._join_active_continuation(active):
-                try:
-                    return self._runtime.get_turn(resolved_parent).status
-                except AggregateNotFound:
-                    return None
+        if active is not None and active is not current:
+            with self._continuations_lock:
+                background = active in self._continuation_started
+            if background:
+                if not self._join_active_continuation(active):
+                    return self._parent_turn_status(resolved_parent)
+            else:
+                self._request_parent_redrive(resolved_parent)
+                return self._parent_turn_status(resolved_parent)
+        owned = False
+        try:
+            while True:
+                with self._continuations_lock:
+                    holder = self._parent_drivers.get(resolved_parent)
+                    if holder is None:
+                        self._parent_drivers[resolved_parent] = current
+                        owned = True
+                    elif holder is not current:
+                        # A background continuation claimed the parent between
+                        # the check above and this lock.
+                        self._parent_redrive.add(resolved_parent)
+                        return self._parent_turn_status(resolved_parent)
+                    self._parent_redrive.discard(resolved_parent)
+                status = self._advance_waiting_parent_pass(resolved_parent)
+                with self._continuations_lock:
+                    if resolved_parent in self._parent_redrive:
+                        continue
+                    if owned and self._parent_drivers.get(
+                        resolved_parent
+                    ) is current:
+                        self._parent_drivers.pop(resolved_parent, None)
+                        owned = False
+                    return status
+        except BaseException:
+            pending = False
+            with self._continuations_lock:
+                if owned and self._parent_drivers.get(
+                    resolved_parent
+                ) is current:
+                    self._parent_drivers.pop(resolved_parent, None)
+                    pending = resolved_parent in self._parent_redrive
+                    self._parent_redrive.discard(resolved_parent)
+            if pending:
+                self._schedule_parent_advance(resolved_parent)
+            raise
+
+    def _parent_turn_status(self, parent_turn_id: UUID):
+        try:
+            return self._runtime.get_turn(parent_turn_id).status
+        except AggregateNotFound:
+            return None
+
+    def _advance_waiting_parent_pass(self, resolved_parent: UUID):
+        """One serialized advance pass for a parked parent."""
+
         for _ in range(16):
             try:
                 turn = self._runtime.get_turn(resolved_parent)
@@ -1643,6 +1703,15 @@ class ThreadDelegationRuntime:
             if not progressed:
                 return current.status
         return self._runtime.get_turn(resolved_parent).status
+
+    def _request_parent_redrive(self, parent_turn_id: UUID) -> bool:
+        """Ask an active driver to run one more pass before it exits."""
+
+        with self._continuations_lock:
+            if parent_turn_id not in self._parent_drivers:
+                return False
+            self._parent_redrive.add(parent_turn_id)
+            return True
 
     def register_parent_executor(self, executor: Callable[[UUID], object]) -> None:
         """Register the assembly-level way to continue a parked parent Turn.
@@ -1895,6 +1964,12 @@ class ThreadDelegationRuntime:
         self._forget_waiting_parent(parent_turn_id)
         if drive:
             self._start_parent_execution(parent_turn_id, executor)
+        else:
+            # A driver that owns this parent (on this thread or another) must
+            # re-check the now-QUEUED Turn before it finishes.
+            with self._continuations_lock:
+                if parent_turn_id in self._parent_drivers:
+                    self._parent_redrive.add(parent_turn_id)
         return True
 
     def _drive_resumed_parent(self, parent_turn_id: UUID, *, inline: bool = False) -> None:
@@ -1928,13 +2003,42 @@ class ThreadDelegationRuntime:
         inline: bool = False,
     ) -> None:
         kind, run = executor
-        active = self._active_parent_thread(parent_turn_id)
-        if kind == "scheduler" or inline or active is threading.current_thread():
+        current = threading.current_thread()
+        with self._continuations_lock:
+            active = self._parent_drivers.get(parent_turn_id)
+            if active is not None and active is not current:
+                # Another driver (command advance or continuation) owns this
+                # parent.  Do not drop the resumed parent: mark a pending pass
+                # so that driver re-checks the QUEUED Turn before it finishes.
+                self._parent_redrive.add(parent_turn_id)
+                return
+        if kind == "scheduler" or inline or active is current:
             self._run_parent_executor(parent_turn_id, run)
             return
-        if active is not None:
+        self._schedule_parent_work(
+            parent_turn_id,
+            "continue",
+            lambda: self._drive_parent_background(parent_turn_id),
+        )
+
+    def _continue_resumed_parent(self, parent_turn_id: UUID) -> None:
+        """Drive one queued parent pass, resolved when the pass actually runs."""
+
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
             return
-        self._schedule_parent_work(parent_turn_id, "continue", run)
+        if turn.status is not TurnStatus.QUEUED:
+            return
+        executor = self._resolve_parent_executor(parent_turn_id, turn)
+        if executor is None:
+            _logger.warning(
+                "delegation parent execution skipped: no executor for %s",
+                parent_turn_id,
+            )
+            return
+        _kind, run = executor
+        self._run_parent_executor(parent_turn_id, run)
 
     def _run_parent_executor(
         self, parent_turn_id: UUID, run: Callable[[], object],
@@ -1950,12 +2054,12 @@ class ThreadDelegationRuntime:
         return self._schedule_parent_work(
             parent_turn_id,
             "advance",
-            lambda: self._advance_parked_parent(parent_turn_id),
+            lambda: self._drive_parent_background(parent_turn_id),
         )
 
     def _active_parent_thread(self, parent_turn_id: UUID) -> threading.Thread | None:
         with self._continuations_lock:
-            return self._parent_continuations.get(parent_turn_id)
+            return self._parent_drivers.get(parent_turn_id)
 
     def _join_active_continuation(self, thread: threading.Thread) -> bool:
         """Join a registered continuation; ``False`` if it is not started yet.
@@ -1987,32 +2091,76 @@ class ThreadDelegationRuntime:
         task: Callable[[], None],
     ) -> bool:
         with self._continuations_lock:
-            if parent_turn_id in self._parent_continuations:
+            if parent_turn_id in self._parent_drivers:
+                # A request arriving while a driver is active is remembered
+                # instead of spawning a concurrent advancer.
+                self._parent_redrive.add(parent_turn_id)
                 return False
             started = threading.Event()
 
             def target() -> None:
+                current = threading.current_thread()
                 started.set()
+                passes = 0
                 try:
-                    task()
-                except Exception as exc:  # noqa: BLE001 - background work
-                    _logger.warning(
-                        "delegation background %s failed: %r", label, exc,
-                    )
+                    while True:
+                        with self._continuations_lock:
+                            self._parent_redrive.discard(parent_turn_id)
+                        try:
+                            task()
+                        except Exception as exc:  # noqa: BLE001 - background work
+                            _logger.warning(
+                                "delegation background %s failed: %r",
+                                label, exc,
+                            )
+                            with self._continuations_lock:
+                                self._parent_redrive.discard(parent_turn_id)
+                            break
+                        passes += 1
+                        with self._continuations_lock:
+                            redrive = parent_turn_id in self._parent_redrive
+                            if not redrive:
+                                self._parent_redrive.discard(parent_turn_id)
+                        if redrive and passes < 16:
+                            continue
+                        break
                 finally:
-                    current = threading.current_thread()
+                    handoff = False
                     with self._continuations_lock:
-                        self._continuations.discard(current)
-                        self._continuation_started.pop(current, None)
-                        if self._parent_continuations.get(parent_turn_id) is current:
-                            self._parent_continuations.pop(parent_turn_id, None)
+                        if self._parent_drivers.get(parent_turn_id) is current:
+                            self._parent_drivers.pop(parent_turn_id, None)
+                            # Atomically re-check the pending marker when the
+                            # driver unregisters: a request arriving after the
+                            # pre-exit check must be handed to a next driver.
+                            if parent_turn_id in self._parent_redrive:
+                                handoff = True
+                        if not handoff:
+                            self._continuations.discard(current)
+                            self._continuation_started.pop(current, None)
+                    if handoff:
+                        try:
+                            self._schedule_parent_work(
+                                parent_turn_id, label, task,
+                            )
+                        finally:
+                            with self._continuations_lock:
+                                self._continuations.discard(current)
+                                self._continuation_started.pop(current, None)
+                    try:
+                        final_turn = self._runtime.get_turn(parent_turn_id)
+                    except AggregateNotFound:
+                        final_turn = None
+                    if final_turn is not None and final_turn.is_terminal:
+                        # A terminal Turn must never keep a shared slot; a
+                        # custom executor may return after settling the Turn.
+                        self.scheduler.release_turn_slot(parent_turn_id)
 
             thread = threading.Thread(
                 target=target,
                 name=f"delegation-{label}-{str(parent_turn_id)[:8]}",
                 daemon=True,
             )
-            self._parent_continuations[parent_turn_id] = thread
+            self._parent_drivers[parent_turn_id] = thread
             self._continuations.add(thread)
             self._continuation_started[thread] = started
         try:
@@ -2021,8 +2169,8 @@ class ThreadDelegationRuntime:
             with self._continuations_lock:
                 self._continuations.discard(thread)
                 self._continuation_started.pop(thread, None)
-                if self._parent_continuations.get(parent_turn_id) is thread:
-                    self._parent_continuations.pop(parent_turn_id, None)
+                if self._parent_drivers.get(parent_turn_id) is thread:
+                    self._parent_drivers.pop(parent_turn_id, None)
             raise
         return True
 
@@ -2066,6 +2214,24 @@ class ThreadDelegationRuntime:
                     return True
             if deadline is not None and time.monotonic() >= deadline:
                 return False
+
+    def _drive_parent_background(self, parent_turn_id: UUID) -> None:
+        """Service one background pass from the parent's current durable state.
+
+        A driver may be re-run because either an advance or a continue request
+        arrived meanwhile; choosing by state keeps both kinds of pending
+        requests from being swallowed by the driver's original task.
+        """
+
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
+            return
+        if turn.status is TurnStatus.PAUSED:
+            self._advance_parked_parent(parent_turn_id)
+            return
+        if turn.status is TurnStatus.QUEUED:
+            self._continue_resumed_parent(parent_turn_id)
 
     def _advance_parked_parent(self, parent_turn_id: UUID) -> None:
         """Background advance for a parked parent whose child never started."""
