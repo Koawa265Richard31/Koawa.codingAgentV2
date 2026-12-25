@@ -58,9 +58,12 @@ list_files/search_text/read_file/apply_patch 改代码,并在副本上运行父�
 ``ordered_child_results`` 按持久化的投递时间(同一时间用邮箱序号)给出已就绪
 结果;子任务终态落定后调度器在槽位释放之后回调 ``notify_child_settled``,单条
 结果可处理即把同一个父 Turn 重新排队先处理它;集合内全部子任务都达到终态且
-RESULT 都到齐才置位 ready。名额释放时还会从持久等待集合重试仍停在
-PAUSED(waiting_for_child) 的父回合并把恢复后的父 Turn 驱动到终态,重启后同样
-能找到它们。恢复路径同样按这份持久集合补齐确认与恢复,绝不重复执行子任务。
+RESULT 都到齐才置位 ready。名额释放时按进程内维护的等待父回合索引(首次使用
+才从持久等待集合加载,重启后同样能找到)重试停在 PAUSED(waiting_for_child)
+的父回合:集合已就绪/有新结果就恢复名额,有尚未开跑(QUEUED)的子任务就推进
+这些子任务,子任务结束后沿既有路径恢复父回合;恢复前先确认存在执行者,恢复
+后的父回合交给独立后台线程(或调度器执行通道)跑完,不在释放名额的线程上同步
+执行。恢复路径同样按这份持久集合补齐确认与恢复,绝不重复执行子任务。
 """
 
 from __future__ import annotations
@@ -68,6 +71,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -83,7 +88,7 @@ from ..agents.graph import (
     AgentState,
     ContextMode,
 )
-from ..agents.messages import MessageKind
+from ..agents.messages import MessageKind, MessageStatus
 from ..agents.scheduler import (
     CHILD_THREAD_WORKSPACE_PREFIX,
     D11_READ_ONLY_TOOLS,
@@ -1004,10 +1009,23 @@ class ThreadDelegationRuntime:
             control, runtime, slots=self.slots, lease_seconds=3600,
         )
         # 名额释放时重试被名额挡住的等待父回合：释放路径是唯一必然发生的
-        # 容量变化信号；重启后按持久等待集合找回，不依赖进程内索引。
-        self._notifying_slot_release = False
-        # 进程内续跑回调：生产路径的父回合由 TurnCommands 注册，名额释放
-        # 恢复 QUEUED 后由它构造新 worker 把同一个 Turn 执行到终态。
+        # 容量变化信号；待唤起父回合索引进程内维护（登记等待时加入、恢复或
+        # 终态时移除），首次扫描才读持久等待集合，重启后也能找回。
+        self._release_scan_lock = threading.Lock()
+        self._release_scan_active = False
+        self._release_scan_pending_keys: set[str] = set()
+        self._waiting_parents: set[UUID] | None = None
+        self._waiting_parents_lock = threading.Lock()
+        # 释放路径只做恢复 + 交给执行者：父回合续跑与排队子回合推进放到独立
+        # 线程，不在释放名额的线程上同步执行。
+        self._continuations_lock = threading.Lock()
+        self._continuations: set[threading.Thread] = set()
+        self._continuation_started: dict[threading.Thread, threading.Event] = {}
+        self._parent_continuations: dict[UUID, threading.Thread] = {}
+        # 装配层登记、与命令闭包无关的父回合执行者；进程重启装配好即可用。
+        self._parent_executor: Callable[[UUID], object] | None = None
+        # 显式登记的按回合执行者（嵌入方可覆盖默认执行者）；生产命令路径
+        # 不再在暂停时注册带 event_sink 的闭包。
         self._parent_runners: dict[UUID, Callable[[UUID], object]] = {}
         if self.slots is not None:
             self.slots.add_release_listener(self._on_slot_released)
@@ -1187,6 +1205,7 @@ class ThreadDelegationRuntime:
         self._snapshots.reclaim(parsed[1], owner=str(turn.thread_id))
 
     def close(self) -> None:
+        self.wait_for_continuations(timeout=10.0)
         self._snapshots.close()
 
     def _prepare_dispatch(
@@ -1567,14 +1586,29 @@ class ThreadDelegationRuntime:
         """
 
         resolved_parent = UUID(str(parent_turn_id))
+        # 后台已在推进同一个父回合时先等它结束，避免两个线程同时跑同一个
+        # 子回合；后台线程自己回调到这里时不会自等。线程可能已登记但尚未
+        # start()，此时不能直接 join（Python 会抛 RuntimeError），把推进留给
+        # 那个即将启动的后台续跑。
+        active = self._active_parent_thread(resolved_parent)
+        if active is not None and active is not threading.current_thread():
+            if not self._join_active_continuation(active):
+                try:
+                    return self._runtime.get_turn(resolved_parent).status
+                except AggregateNotFound:
+                    return None
         for _ in range(16):
             try:
                 turn = self._runtime.get_turn(resolved_parent)
             except AggregateNotFound:
+                self._forget_waiting_parent(resolved_parent)
                 return None
             if turn.status is not TurnStatus.PAUSED:
+                if turn.is_terminal:
+                    self._forget_waiting_parent(resolved_parent)
                 return turn.status
             if self._pause_reason(resolved_parent) != "waiting_for_child":
+                self._forget_waiting_parent(resolved_parent)
                 return turn.status
             wait = self.waits.load_latest(resolved_parent)
             if wait is None:
@@ -1610,15 +1644,22 @@ class ThreadDelegationRuntime:
                 return current.status
         return self._runtime.get_turn(resolved_parent).status
 
+    def register_parent_executor(self, executor: Callable[[UUID], object]) -> None:
+        """Register the assembly-level way to continue a parked parent Turn.
+
+        Unlike a per-command closure this is independent of the command that
+        parked the parent and is wired when the execution plane is assembled,
+        so a fresh process can drive a recovered parent as soon as it is up.
+        """
+
+        if not callable(executor):
+            raise TypeError("parent executor must be callable")
+        self._parent_executor = executor
+
     def register_parent_runner(
         self, parent_turn_id, runner: Callable[[UUID], object],
     ) -> None:
-        """Register how to execute a paused parent Turn once it is resumed.
-
-        Used by the production app path: a parent parked on delegation that
-        could not re-enter because capacity was full is resumed and driven to
-        completion by this callback when a shared slot is released.
-        """
+        """Register an explicit per-Turn override for the parent executor."""
 
         if not callable(runner):
             raise TypeError("parent runner must be callable")
@@ -1628,59 +1669,145 @@ class ThreadDelegationRuntime:
             raise AgentError("delegation_wait_invalid") from None
         self._parent_runners[key] = runner
 
+    def pause_reason(self, turn_id) -> str | None:
+        """Durable last PAUSED reason for a Turn (None when never paused)."""
+
+        return self._pause_reason(UUID(str(turn_id)))
+
     def _on_slot_released(self, key: str) -> None:
-        if self._notifying_slot_release:
-            return
-        self._notifying_slot_release = True
-        try:
-            self.resume_waiting_parents(released_key=key)
-        finally:
-            self._notifying_slot_release = False
+        """Run a release scan, remembering releases that arrive mid-scan.
 
-    def resume_waiting_parents(self, *, released_key: str | None = None) -> tuple[UUID, ...]:
-        """Retry parents parked on capacity when a shared slot is released.
-
-        Scans the durable wait sets rather than an in-memory index, so a
-        fresh process also finds a parent left PAUSED with a ready result or
-        a complete set.  A release by one of the parent's own children rides
-        the normal scheduler notification path; any other release also drives
-        the resumed parent so it cannot stay QUEUED holding the freed slot.
+        Re-entrant releases triggered by the scan itself must not recurse, but
+        a release from another thread (or one that lands while the scan runs)
+        cannot be dropped: it is remembered and the scan runs once more after
+        the current pass finishes.
         """
 
+        with self._release_scan_lock:
+            self._release_scan_pending_keys.add(str(key))
+            if self._release_scan_active:
+                return
+            self._release_scan_active = True
+        try:
+            while True:
+                with self._release_scan_lock:
+                    if not self._release_scan_pending_keys:
+                        self._release_scan_active = False
+                        return
+                    released_keys = tuple(self._release_scan_pending_keys)
+                    self._release_scan_pending_keys.clear()
+                try:
+                    self.resume_waiting_parents(released_keys=released_keys)
+                except Exception as exc:  # noqa: BLE001 - release already applied
+                    _logger.warning(
+                        "delegation slot release scan failed: %r", exc,
+                    )
+        except BaseException:
+            with self._release_scan_lock:
+                self._release_scan_active = False
+            raise
+
+    def resume_waiting_parents(
+        self,
+        *,
+        released_key: str | None = None,
+        released_keys: Sequence[str] | None = None,
+    ) -> tuple[UUID, ...]:
+        """Retry parents parked on capacity when a shared slot is released.
+
+        The in-process index of waiting parents is loaded from the durable wait
+        sets on first use (so a fresh process still finds a parent left PAUSED
+        after a restart) and maintained on registration/resume/terminal side.
+        A release by one of the parent's own children rides the normal
+        scheduler notification path; any other release also advances queued
+        children and drives the resumed parent so it cannot stay parked or
+        QUEUED holding the freed slot.  When several releases land before a
+        rescan runs, any foreign key among them keeps ``drive`` enabled.
+        """
+
+        keys: set[str] = set()
+        if released_key is not None:
+            keys.add(str(released_key))
+        if released_keys is not None:
+            keys.update(str(key) for key in released_keys)
         resumed: list[UUID] = []
-        for parent_turn_id in self.waits.waiting_parent_turns():
+        for parent_turn_id in self._waiting_parent_ids():
             try:
                 turn = self._runtime.get_turn(parent_turn_id)
             except AggregateNotFound:
+                self._forget_waiting_parent(parent_turn_id)
                 continue
             if turn.status is not TurnStatus.PAUSED:
+                # A scan can run between begin_child_wait and the worker
+                # persisting PAUSED: a non-terminal Turn is still in flight,
+                # so keep it in the index until it pauses or terminates.
+                if turn.is_terminal:
+                    self._forget_waiting_parent(parent_turn_id)
                 continue
             if self._pause_reason(parent_turn_id) != "waiting_for_child":
+                self._forget_waiting_parent(parent_turn_id)
                 continue
             wait = self.waits.load_latest(parent_turn_id)
             if wait is None:
-                continue
-            trigger = self._fresh_ready_trigger(wait)
-            if (
-                trigger is None
-                and wait.ready_at is None
-                and not self._wait_complete(wait)
-            ):
+                self._forget_waiting_parent(parent_turn_id)
                 continue
             own_keys = {str(parent_turn_id)}
             own_keys.update(
                 str(child_turn_id(entry.child_message_id))
                 for entry in wait.entries
             )
-            drive = (
-                released_key is not None
-                and str(released_key) not in own_keys
-            )
-            if self._resume_paused_parent(
-                parent_turn_id, wait, trigger, drive=drive,
+            drive = any(key not in own_keys for key in keys)
+            trigger = self._fresh_ready_trigger(wait)
+            if (
+                trigger is not None
+                or wait.ready_at is not None
+                or self._wait_complete(wait)
             ):
-                resumed.append(parent_turn_id)
+                if self._resume_paused_parent(
+                    parent_turn_id, wait, trigger, drive=drive,
+                ):
+                    resumed.append(parent_turn_id)
+                continue
+            if drive and self._queued_children(wait):
+                # A child that never started (its mailbox message is still
+                # QUEUED) is only reachable through a capacity signal; hand its
+                # execution to the background executor and let the normal
+                # child-settled path resume and drive the parent afterwards.
+                self._schedule_parent_advance(parent_turn_id)
         return tuple(resumed)
+
+    def _waiting_parent_ids(self) -> tuple[UUID, ...]:
+        with self._waiting_parents_lock:
+            if self._waiting_parents is None:
+                self._waiting_parents = set(self.waits.waiting_parent_turns())
+            return tuple(self._waiting_parents)
+
+    def _remember_waiting_parent(self, parent_turn_id: UUID) -> None:
+        with self._waiting_parents_lock:
+            if self._waiting_parents is not None:
+                self._waiting_parents.add(parent_turn_id)
+
+    def _forget_waiting_parent(self, parent_turn_id: UUID) -> None:
+        with self._waiting_parents_lock:
+            if self._waiting_parents is not None:
+                self._waiting_parents.discard(parent_turn_id)
+
+    def _queued_children(self, wait) -> tuple[WaitEntry, ...]:
+        """Entries whose child is not terminal and whose message is QUEUED."""
+
+        queued: list[WaitEntry] = []
+        for entry in wait.entries:
+            child = self._control.graph.load(entry.child_agent_id)
+            if child is None or child.state in TERMINAL_AGENT_STATES:
+                continue
+            messages = self._control.mailbox.load(entry.child_agent_id)
+            if any(
+                message.message_id == entry.child_message_id
+                and message.status is MessageStatus.QUEUED
+                for message in messages
+            ):
+                queued.append(entry)
+        return tuple(queued)
 
     def _fresh_ready_trigger(self, wait) -> UUID | None:
         """A child whose RESULT arrived after this wait set was registered."""
@@ -1705,59 +1832,287 @@ class ThreadDelegationRuntime:
                     return entry.child_agent_id
         return None
 
+    def _resolve_parent_executor(
+        self, parent_turn_id: UUID, turn,
+    ) -> tuple[str, Callable[[], object]] | None:
+        """How this parent Turn will be executed after it is re-queued."""
+
+        if parent_turn_id in self._parent_runners:
+            def run_registered():
+                runner = self._parent_runners.pop(parent_turn_id, None)
+                if runner is not None:
+                    runner(parent_turn_id)
+            return ("runner", run_registered)
+        # A Turn deterministically bound to a scheduler-managed agent keeps
+        # executing through that mailbox path; session Turns (no bound agent)
+        # use the assembly-registered executor.
+        bound = self._bound_agent_for_turn(turn)
+        if bound is not None:
+            return ("scheduler", lambda: self.scheduler.run_turn(bound.agent_id))
+        executor = self._parent_executor
+        if executor is not None:
+            return ("runner", lambda: executor(parent_turn_id))
+        return None
+
     def _resume_paused_parent(
         self, parent_turn_id, wait, trigger_child_id, *, drive: bool = False,
     ) -> bool:
-        """Re-queue one parked parent; ``False`` when no slot is available."""
+        """Re-queue one parked parent; ``False`` when it cannot be resumed.
+
+        The Turn is only moved out of PAUSED when an executor exists for it:
+        otherwise it would sit QUEUED holding a slot nobody ever runs.
+        """
 
         if self._wait_complete(wait) and wait.ready_at is None:
             self.waits.mark_ready(parent_turn_id)
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
+            self._forget_waiting_parent(parent_turn_id)
+            return False
+        executor = self._resolve_parent_executor(parent_turn_id, turn)
+        if executor is None:
+            self._remember_waiting_parent(parent_turn_id)
+            _logger.warning(
+                "delegation parent resume skipped: no executor for %s",
+                parent_turn_id,
+            )
+            return False
         try:
             resumed_state = self.scheduler.resume_turn(parent_turn_id)
         except AgentError as error:
             _logger.warning(
                 "delegation parent resume deferred: %s", error.code,
             )
+            self._remember_waiting_parent(parent_turn_id)
             return False
         if resumed_state is None:
+            self._remember_waiting_parent(parent_turn_id)
             return False
         self.waits.mark_resumed(
             parent_turn_id, trigger_child_id=trigger_child_id,
         )
+        self._forget_waiting_parent(parent_turn_id)
         if drive:
-            self._drive_resumed_parent(parent_turn_id)
+            self._start_parent_execution(parent_turn_id, executor)
         return True
 
-    def _drive_resumed_parent(self, parent_turn_id: UUID) -> None:
+    def _drive_resumed_parent(self, parent_turn_id: UUID, *, inline: bool = False) -> None:
         """Execute a just-resumed parent so it does not hold a slot unused.
 
-        Production app turns run through the runner registered when they
-        parked; scheduler-bound parents (tests / child Turn paths) execute
-        their delivered mailbox message directly.
+        Production app turns run through the assembly-registered executor in a
+        background thread; scheduler-bound parents (tests / child Turn paths)
+        execute their delivered mailbox message through the scheduler.  A
+        background continuation that already resumed the parent can run the
+        executor inline on its own thread.
         """
 
-        runner = self._parent_runners.pop(parent_turn_id, None)
-        if runner is not None:
-            try:
-                runner(parent_turn_id)
-            except Exception as exc:  # noqa: BLE001 - release path keeps going
-                _logger.warning(
-                    "delegation parent execution failed: %r", exc,
-                )
-            return
         try:
             turn = self._runtime.get_turn(parent_turn_id)
         except AggregateNotFound:
             return
-        bound = self._bound_agent_for_turn(turn)
-        if bound is None:
+        executor = self._resolve_parent_executor(parent_turn_id, turn)
+        if executor is None:
+            _logger.warning(
+                "delegation parent execution skipped: no executor for %s",
+                parent_turn_id,
+            )
             return
+        self._start_parent_execution(parent_turn_id, executor, inline=inline)
+
+    def _start_parent_execution(
+        self,
+        parent_turn_id: UUID,
+        executor: tuple[str, Callable[[], object]],
+        *,
+        inline: bool = False,
+    ) -> None:
+        kind, run = executor
+        active = self._active_parent_thread(parent_turn_id)
+        if kind == "scheduler" or inline or active is threading.current_thread():
+            self._run_parent_executor(parent_turn_id, run)
+            return
+        if active is not None:
+            return
+        self._schedule_parent_work(parent_turn_id, "continue", run)
+
+    def _run_parent_executor(
+        self, parent_turn_id: UUID, run: Callable[[], object],
+    ) -> None:
         try:
-            self.scheduler.run_turn(bound.agent_id)
+            run()
         except Exception as exc:  # noqa: BLE001 - release path keeps going
             _logger.warning(
                 "delegation parent execution failed: %r", exc,
             )
+
+    def _schedule_parent_advance(self, parent_turn_id: UUID) -> bool:
+        return self._schedule_parent_work(
+            parent_turn_id,
+            "advance",
+            lambda: self._advance_parked_parent(parent_turn_id),
+        )
+
+    def _active_parent_thread(self, parent_turn_id: UUID) -> threading.Thread | None:
+        with self._continuations_lock:
+            return self._parent_continuations.get(parent_turn_id)
+
+    def _join_active_continuation(self, thread: threading.Thread) -> bool:
+        """Join a registered continuation; ``False`` if it is not started yet.
+
+        A thread is registered just before ``start()`` so concurrent waiters
+        can find it.  Joining it before it starts raises RuntimeError, so wait
+        for the target's start event first and let the caller skip its own
+        pass when the thread has not even begun starting.
+        """
+
+        with self._continuations_lock:
+            started = self._continuation_started.get(thread)
+        if started is None:
+            if thread.ident is None:
+                return False
+            thread.join()
+            return True
+        if not started.is_set():
+            if thread.ident is None:
+                return False
+            started.wait()
+        thread.join()
+        return True
+
+    def _schedule_parent_work(
+        self,
+        parent_turn_id: UUID,
+        label: str,
+        task: Callable[[], None],
+    ) -> bool:
+        with self._continuations_lock:
+            if parent_turn_id in self._parent_continuations:
+                return False
+            started = threading.Event()
+
+            def target() -> None:
+                started.set()
+                try:
+                    task()
+                except Exception as exc:  # noqa: BLE001 - background work
+                    _logger.warning(
+                        "delegation background %s failed: %r", label, exc,
+                    )
+                finally:
+                    current = threading.current_thread()
+                    with self._continuations_lock:
+                        self._continuations.discard(current)
+                        self._continuation_started.pop(current, None)
+                        if self._parent_continuations.get(parent_turn_id) is current:
+                            self._parent_continuations.pop(parent_turn_id, None)
+
+            thread = threading.Thread(
+                target=target,
+                name=f"delegation-{label}-{str(parent_turn_id)[:8]}",
+                daemon=True,
+            )
+            self._parent_continuations[parent_turn_id] = thread
+            self._continuations.add(thread)
+            self._continuation_started[thread] = started
+        try:
+            thread.start()
+        except BaseException:
+            with self._continuations_lock:
+                self._continuations.discard(thread)
+                self._continuation_started.pop(thread, None)
+                if self._parent_continuations.get(parent_turn_id) is thread:
+                    self._parent_continuations.pop(parent_turn_id, None)
+            raise
+        return True
+
+    def wait_for_continuations(self, timeout: float | None = None) -> bool:
+        """Wait until all background parent continuations finish.
+
+        Returns ``True`` when no continuation is left running, ``False`` on
+        timeout.  Used by probes/tests and teardown; production never waits on
+        the releasing thread.  A continuation is registered just before its
+        thread starts, so waiters first wait for the start event instead of
+        joining a not-yet-started Thread.
+        """
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._continuations_lock:
+                pending = tuple(
+                    (thread, started)
+                    for thread, started in self._continuation_started.items()
+                    if thread is not threading.current_thread()
+                )
+            if not pending:
+                return True
+            for thread, started in pending:
+                if deadline is None:
+                    started.wait()
+                    thread.join()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not started.wait(remaining):
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and thread.is_alive():
+                    return False
+                thread.join(max(0.0, remaining))
+            with self._continuations_lock:
+                if not any(
+                    thread is not threading.current_thread()
+                    for thread in self._continuations
+                ):
+                    return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+
+    def _advance_parked_parent(self, parent_turn_id: UUID) -> None:
+        """Background advance for a parked parent whose child never started."""
+
+        for _ in range(16):
+            try:
+                turn = self._runtime.get_turn(parent_turn_id)
+            except AggregateNotFound:
+                return
+            if turn.status is TurnStatus.QUEUED:
+                self._drive_resumed_parent(parent_turn_id, inline=True)
+                return
+            if turn.status is not TurnStatus.PAUSED:
+                return
+            if self._pause_reason(parent_turn_id) != "waiting_for_child":
+                return
+            wait = self.waits.load_latest(parent_turn_id)
+            if wait is None:
+                return
+            trigger = self._fresh_ready_trigger(wait)
+            if (
+                trigger is not None
+                or wait.ready_at is not None
+                or self._wait_complete(wait)
+            ):
+                self._resume_paused_parent(
+                    parent_turn_id, wait, trigger, drive=True,
+                )
+                return
+            progressed = False
+            for entry in self._queued_children(wait):
+                result = self.scheduler.run_turn(entry.child_agent_id)
+                progressed = True
+                current = self._runtime.get_turn(parent_turn_id)
+                if current.status is TurnStatus.QUEUED:
+                    self._drive_resumed_parent(parent_turn_id, inline=True)
+                    return
+                if result.state in (
+                    "deferred", "waiting", "approval", "outcome_unknown",
+                ):
+                    return
+            current = self._runtime.get_turn(parent_turn_id)
+            if current.status is TurnStatus.QUEUED:
+                self._drive_resumed_parent(parent_turn_id, inline=True)
+                return
+            if not progressed:
+                return
 
     def _durable_result(self, child_agent_id: UUID, message_id: UUID) -> ChildResult | None:
         """Rebuild a settled child's result without re-running it.
@@ -1868,6 +2223,7 @@ class ThreadDelegationRuntime:
             parent_agent_id=parent_agent_id,
             entries=tuple(entries),
         )
+        self._remember_waiting_parent(resolved_parent)
         return wait.to_document()
 
     def _wait_complete(self, wait) -> bool:
@@ -1999,6 +2355,10 @@ class ThreadDelegationRuntime:
             if turn.status is TurnStatus.PAUSED:
                 if self._pause_reason(parent_turn_id) != "waiting_for_child":
                     continue
+                # The parent may have re-paused after an earlier resume without
+                # re-registering its wait set; keep it reachable from the slot
+                # release scan when the resume below is refused for capacity.
+                self._remember_waiting_parent(parent_turn_id)
                 if self._resume_paused_parent(
                     parent_turn_id, wait, resolved_child,
                 ):

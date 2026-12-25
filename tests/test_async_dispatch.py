@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,14 +31,22 @@ from uuid import UUID, uuid4
 from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
 from koawa_agent_v2.agents.graph import AgentError, AgentState
 from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import ChildTurnOutcome, ChildTurnRequest
+from koawa_agent_v2.agents.scheduler import (
+    ChildTurnOutcome,
+    ChildTurnRequest,
+    child_turn_id,
+)
 from koawa_agent_v2.agents.turn_wait import (
     WAIT_READY,
     WAIT_REGISTERED,
     WAIT_RESUMED,
 )
 from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.models import TURN_PAUSED, TurnStatus
+from koawa_agent_v2.control.models import (
+    TERMINAL_TURN_STATUSES,
+    TURN_PAUSED,
+    TurnStatus,
+)
 from koawa_agent_v2.control.runtime import ThreadRuntime
 from koawa_agent_v2.control.sqlite_store import SqliteEventStore
 from koawa_agent_v2.model.protocol import ModelCallRef
@@ -1048,6 +1057,480 @@ class AsyncDispatchTest(unittest.TestCase):
         self.assertEqual([], model.labels)
         turn = execution.runtime.get_turn(UUID(outcome.payload["turn_id"]))
         self.assertEqual(TurnStatus.QUEUED, turn.status)
+
+    # -- rework round 2: liveness of parked parents --------------------
+
+    def _delegating_app(self, *, max_in_flight_turns: int = 2):
+        from tests.test_lane_f_wiring import (
+            _DelegatingModel,
+            _config,
+            _init_repo,
+        )
+        from koawa_agent_v2.runtime.app import AppRuntime
+
+        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-prod-")
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name) / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        config = _config(repo, max_in_flight_turns=max_in_flight_turns)
+        model = _DelegatingModel()
+        app = AppRuntime(config, model_client=model)
+        self.addCleanup(app.close)
+        return app, model, config
+
+    def _park_production_parent(self, app, model):
+        """Park the parent after its child settled while an external Turn
+        grabs the slot the parent would need to resume."""
+
+        max_in_flight = app.config.max_in_flight_turns
+        execution = app._ensure_execution_plane()
+        delegation = execution.delegation
+        scheduler = delegation.scheduler
+        slots = delegation.slots
+        self.assertIsNotNone(slots.try_acquire("external-a"))
+        original_resume_turn = scheduler.resume_turn
+        grabbed = {"done": False}
+
+        def resume_turn(turn_id):
+            if not grabbed["done"] and slots.in_flight < max_in_flight:
+                grabbed["done"] = True
+                self.assertIsNotNone(slots.try_acquire("external-b"))
+            return original_resume_turn(turn_id)
+
+        scheduler.resume_turn = resume_turn
+        try:
+            outcome = app.run("delegate the reading")
+        finally:
+            scheduler.resume_turn = original_resume_turn
+        self.assertTrue(grabbed["done"])
+        parent_turn_id = UUID(outcome.payload["turn_id"])
+        self.assertEqual(
+            TurnStatus.PAUSED,
+            execution.runtime.get_turn(parent_turn_id).status,
+        )
+        return delegation, slots, parent_turn_id, outcome
+
+    def _session_parent_waiting_ready(self, delegation, receipt):
+        """A session (non-scheduler-bound) parent Turn parked on a settled
+        child, ready to resume as soon as capacity frees."""
+
+        delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[receipt],
+        )
+        current = self.runtime.get_turn(self.turn.turn_id)
+        paused = self.runtime.pause_turn(
+            current.turn_id, current.version, "waiting_for_child",
+        )
+        self.assertEqual(TurnStatus.PAUSED, paused.status)
+        return self._prepare_settled_child(delegation, receipt)
+
+    def test_slot_release_starts_queued_child_and_drives_parked_parent(self) -> None:
+        app, model, _config = self._delegating_app(max_in_flight_turns=2)
+        execution = app._ensure_execution_plane()
+        delegation = execution.delegation
+        scheduler = delegation.scheduler
+        slots = delegation.slots
+        self.assertIsNotNone(slots.try_acquire("external-a"))
+        original_run_ready = scheduler.run_ready
+
+        def run_ready(agent_id):
+            slots.try_acquire("external-b")
+            return original_run_ready(agent_id)
+
+        scheduler.run_ready = run_ready
+        try:
+            outcome = app.run("delegate the reading")
+        finally:
+            scheduler.run_ready = original_run_ready
+
+        # #5: the command reports a parked parent waiting for its child, with
+        # the child identities, instead of runtime_outcome_unknown.
+        self.assertFalse(outcome.ok)
+        self.assertEqual("turn_waiting_for_child", outcome.code)
+        self.assertEqual("paused", outcome.payload["status"])
+        self.assertEqual("waiting_for_child", outcome.payload["reason"])
+        self.assertEqual(1, len(outcome.payload["children"]))
+        child = outcome.payload["children"][0]
+        self.assertTrue(child["child_agent_id"])
+        self.assertTrue(child["child_turn_id"])
+        parent_turn_id = UUID(outcome.payload["turn_id"])
+        self.assertEqual(
+            TurnStatus.PAUSED,
+            execution.runtime.get_turn(parent_turn_id).status,
+        )
+        self.assertEqual(["parent#1"], model.labels)
+        # The production path no longer parks a per-command closure runner.
+        self.assertEqual({}, delegation._parent_runners)
+
+        # Releasing the slot is the only trigger; nothing calls
+        # advance_waiting_parent.  The queued child starts, settles, and the
+        # normal path resumes and drives the same parent Turn to terminal.
+        self.assertTrue(slots.release("external-b"))
+        self.assertTrue(delegation.wait_for_continuations(timeout=15))
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "parent#2"], model.labels,
+        )
+        parent = execution.runtime.get_turn(parent_turn_id)
+        self.assertIn(parent.status, TERMINAL_TURN_STATUSES)
+        self.assertEqual(("external-a",), slots.snapshot())
+        self.assertTrue(slots.release("external-a"))
+        self.assertEqual(0, slots.in_flight)
+
+    def test_restart_resumes_parent_without_command_closure(self) -> None:
+        from tests.test_lane_f_wiring import _DelegatingModel
+        from koawa_agent_v2.runtime.app import AppRuntime
+
+        app, model, config = self._delegating_app(max_in_flight_turns=2)
+        _delegation, _slots, parent_turn_id, _ = self._park_production_parent(
+            app, model,
+        )
+        self.assertEqual(["parent#1", "child#1", "child#2"], model.labels)
+        app.close()
+
+        model2 = _DelegatingModel()
+        app2 = AppRuntime(config, model_client=model2)
+        self.addCleanup(app2.close)
+        execution2 = app2._ensure_execution_plane()
+        delegation2 = execution2.delegation
+        slots2 = delegation2.slots
+        self.assertEqual(0, slots2.in_flight)
+
+        # A slot release in the fresh process must find the assembly-level
+        # executor, resume the parked parent, and run it to terminal.
+        self.assertIsNotNone(slots2.try_acquire("external"))
+        self.assertTrue(slots2.release("external"))
+        self.assertTrue(delegation2.wait_for_continuations(timeout=15))
+        self.assertEqual(["parent#1", "parent#2"], model2.labels)
+        parent = execution2.runtime.get_turn(parent_turn_id)
+        self.assertIn(parent.status, TERMINAL_TURN_STATUSES)
+        self.assertEqual(0, slots2.in_flight)
+        self.assertEqual((), slots2.snapshot())
+
+    def test_paused_parent_without_executor_is_not_moved_to_queued(self) -> None:
+        delegation = self._delegation(
+            executor=RecordingTurnExecutor(), max_in_flight=2,
+        )
+        receipt = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="child",
+        )
+        self._session_parent_waiting_ready(delegation, receipt)
+        self.assertIsNotNone(delegation.slots.try_acquire("external"))
+
+        # No parent executor registered and the session Turn is not
+        # scheduler-bound: resuming would leave it QUEUED holding a slot.
+        self.assertEqual(
+            (), delegation.resume_waiting_parents(released_key="external"),
+        )
+        self.assertEqual(
+            TurnStatus.PAUSED,
+            self.runtime.get_turn(self.turn.turn_id).status,
+        )
+        self.assertEqual(("external",), delegation.slots.snapshot())
+        self.assertTrue(delegation.slots.release("external"))
+        self.assertEqual(
+            TurnStatus.PAUSED,
+            self.runtime.get_turn(self.turn.turn_id).status,
+        )
+        self.assertEqual((), delegation.slots.snapshot())
+
+    def test_slot_release_during_scan_is_not_swallowed(self) -> None:
+        app, model, _config = self._delegating_app(max_in_flight_turns=2)
+        delegation, slots, parent_turn_id, _ = self._park_production_parent(
+            app, model,
+        )
+        original_resume = delegation._resume_paused_parent
+        injected = {"done": False}
+
+        def resume_paused_parent(turn_id, wait, trigger, *, drive=False):
+            if not injected["done"]:
+                injected["done"] = True
+                # Capacity is taken again, so this resume attempt fails ...
+                self.assertIsNotNone(slots.try_acquire("external-c"))
+                resumed = original_resume(
+                    turn_id, wait, trigger, drive=drive,
+                )
+                # ... and another slot is released while the scan still runs.
+                self.assertTrue(slots.release("external-b"))
+                return resumed
+            return original_resume(turn_id, wait, trigger, drive=drive)
+
+        delegation._resume_paused_parent = resume_paused_parent
+        try:
+            self.assertTrue(slots.release("external-a"))
+        finally:
+            delegation._resume_paused_parent = original_resume
+        self.assertTrue(injected["done"])
+        # The re-scan in the same release pass already re-queued the parent;
+        # no further release is needed to make progress.
+        parent = app.assembled.runtime.get_turn(parent_turn_id)
+        self.assertNotEqual(TurnStatus.PAUSED, parent.status)
+        self.assertTrue(delegation.wait_for_continuations(timeout=15))
+        parent = app.assembled.runtime.get_turn(parent_turn_id)
+        self.assertIn(parent.status, TERMINAL_TURN_STATUSES)
+        self.assertEqual(
+            ["parent#1", "child#1", "child#2", "parent#2"], model.labels,
+        )
+        self.assertEqual(("external-c",), slots.snapshot())
+        self.assertTrue(slots.release("external-c"))
+
+    def test_slot_release_runs_parent_continuation_off_release_thread(self) -> None:
+        delegation = self._delegation(
+            executor=RecordingTurnExecutor(), max_in_flight=2,
+        )
+        receipt = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="child",
+        )
+        self._session_parent_waiting_ready(delegation, receipt)
+        release_returned = threading.Event()
+        seen: dict = {}
+
+        def executor(turn_id):
+            seen["thread"] = threading.current_thread()
+            seen["turn_id"] = turn_id
+            # A synchronous continuation would block the releasing caller
+            # until this wait times out.
+            seen["finished_after_release"] = release_returned.wait(timeout=2.0)
+
+        delegation.register_parent_executor(executor)
+        self.assertIsNotNone(delegation.slots.try_acquire("external"))
+        self.assertTrue(delegation.slots.release("external"))
+        release_returned.set()
+        self.assertTrue(delegation.wait_for_continuations(timeout=5))
+        self.assertEqual(self.turn.turn_id, seen["turn_id"])
+        self.assertIsNot(seen["thread"], threading.current_thread())
+        self.assertTrue(seen["finished_after_release"])
+        self.assertEqual(
+            TurnStatus.QUEUED,
+            self.runtime.get_turn(self.turn.turn_id).status,
+        )
+
+    def test_interactive_cli_reports_waiting_and_shows_resumed_answer(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+
+        app, _model, _config = self._delegating_app(max_in_flight_turns=2)
+        execution = app._ensure_execution_plane()
+        delegation = execution.delegation
+        scheduler = delegation.scheduler
+        slots = delegation.slots
+        self.assertIsNotNone(slots.try_acquire("external-a"))
+        original_run_ready = scheduler.run_ready
+
+        def run_ready(agent_id):
+            slots.try_acquire("external-b")
+            return original_run_ready(agent_id)
+
+        scheduler.run_ready = run_ready
+
+        def release_and_status():
+            scheduler.run_ready = original_run_ready
+            self.assertTrue(slots.release("external-b"))
+            self.assertTrue(slots.release("external-a"))
+            self.assertTrue(delegation.wait_for_continuations(timeout=15))
+            return "/status"
+
+        commands = ["delegate the reading", release_and_status, "/exit"]
+
+        def reply(prompt=""):
+            item = commands.pop(0)
+            return item() if callable(item) else item
+
+        output = StringIO()
+        with patch("builtins.input", side_effect=reply), redirect_stdout(output):
+            exit_code = _interactive_main(app, thinking=_ThinkingDisplay())
+        self.assertEqual(0, exit_code)
+        text = output.getvalue()
+        self.assertIn("waiting for child:", text)
+        self.assertRegex(text, r"waiting for child: [^\n]+\(turn [0-9a-f-]+\)")
+        self.assertNotIn("turn failed", text)
+        self.assertNotIn("turn_waiting_for_child", text)
+        self.assertIn("agent> done", text)
+
+    # -- rework round 3: index retention + pending release keys --------
+
+    def test_begin_child_wait_survives_unrelated_scan_before_pause(self) -> None:
+        executor = RecordingTurnExecutor()
+        delegation = self._delegation(executor=executor, max_in_flight=2)
+        receipt = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="child",
+        )
+        child_id = UUID(receipt["child_agent_id"])
+        # The worker has registered the wait set but has not persisted PAUSED
+        # yet; the parent Turn is still QUEUED.
+        delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[receipt],
+        )
+        self.assertEqual(
+            TurnStatus.QUEUED, self.runtime.get_turn(self.turn.turn_id).status,
+        )
+        self.assertIsNotNone(delegation.slots.try_acquire("external-a"))
+        self.assertTrue(delegation.slots.release("external-a"))
+
+        current = self.runtime.get_turn(self.turn.turn_id)
+        paused = self.runtime.pause_turn(
+            current.turn_id, current.version, "waiting_for_child",
+        )
+        self.assertEqual(TurnStatus.PAUSED, paused.status)
+
+        # Capacity releases after the pause must still find the parent and
+        # start the never-started child Turn.
+        self.assertIsNotNone(delegation.slots.try_acquire("external-b"))
+        self.assertTrue(delegation.slots.release("external-b"))
+        self.assertTrue(delegation.wait_for_continuations(timeout=10))
+        self.assertEqual(1, len(executor.requests))
+        child = self.control.graph.load(child_id)
+        self.assertEqual("completed", child.state.value)
+
+    def test_pending_foreign_release_keeps_drive_for_rescan(self) -> None:
+        delegation = self._delegation(
+            executor=RecordingTurnExecutor(), max_in_flight=2,
+        )
+        executed: list = []
+        delegation.register_parent_executor(lambda turn_id: executed.append(turn_id))
+        receipt = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="child",
+        )
+        child_key = str(child_turn_id(UUID(receipt["message_id"])))
+        self._session_parent_waiting_ready(delegation, receipt)
+        self.assertIsNotNone(delegation.slots.try_acquire("external-a"))
+        self.assertIsNotNone(delegation.slots.try_acquire("external-b"))
+
+        original_resume = delegation._resume_paused_parent
+        injected = {"done": False}
+        drives: list[bool] = []
+
+        def resume_paused_parent(turn_id, wait, trigger, *, drive=False):
+            drives.append(drive)
+            if not injected["done"]:
+                injected["done"] = True
+                # Pool is full again, so this attempt fails for capacity ...
+                self.assertIsNotNone(delegation.slots.try_acquire("external-c"))
+                resumed = original_resume(turn_id, wait, trigger, drive=drive)
+                # ... then a foreign release and finally an own-key release
+                # both land while the scan is still running.
+                self.assertTrue(delegation.slots.release("external-b"))
+                self.assertIsNotNone(delegation.slots.try_acquire(child_key))
+                self.assertTrue(delegation.slots.release(child_key))
+                return resumed
+            return original_resume(turn_id, wait, trigger, drive=drive)
+
+        delegation._resume_paused_parent = resume_paused_parent
+        try:
+            self.assertTrue(delegation.slots.release("external-a"))
+        finally:
+            delegation._resume_paused_parent = original_resume
+        self.assertTrue(delegation.wait_for_continuations(timeout=5))
+        self.assertEqual([True, True], drives)
+        self.assertEqual([self.turn.turn_id], executed)
+        self.assertEqual(
+            TurnStatus.QUEUED, self.runtime.get_turn(self.turn.turn_id).status,
+        )
+
+    def test_advance_waiting_parent_skips_unstarted_continuation_thread(self) -> None:
+        executor = RecordingTurnExecutor()
+        delegation = self._delegation(executor=executor, max_in_flight=2)
+        receipt = delegation.dispatch_delegation(
+            turn_id=self.turn.turn_id, task="child",
+        )
+        child_id = UUID(receipt["child_agent_id"])
+        delegation.begin_child_wait(
+            parent_turn_id=self.turn.turn_id, dispatches=[receipt],
+        )
+        current = self.runtime.get_turn(self.turn.turn_id)
+        self.runtime.pause_turn(
+            current.turn_id, current.version, "waiting_for_child",
+        )
+        self.assertIsNotNone(delegation.slots.try_acquire("external-a"))
+
+        start_entered = threading.Event()
+        release_start = threading.Event()
+        original_thread = threading.Thread
+
+        class SlowStartThread(original_thread):
+            def start(self):
+                start_entered.set()
+                release_start.wait(5)
+                super().start()
+
+        def releaser():
+            delegation.slots.release("external-a")
+
+        threading.Thread = SlowStartThread
+        try:
+            releaser_thread = original_thread(target=releaser)
+            releaser_thread.start()
+            self.assertTrue(start_entered.wait(5))
+            try:
+                # The background advance for this parent is registered but its
+                # Thread.start() has not run yet.  Joining it would raise
+                # RuntimeError and interrupt the command path.
+                result = delegation.advance_waiting_parent(self.turn.turn_id)
+                self.assertEqual(TurnStatus.PAUSED, result)
+            finally:
+                release_start.set()
+            releaser_thread.join(5)
+        finally:
+            threading.Thread = original_thread
+            release_start.set()
+        self.assertTrue(delegation.wait_for_continuations(timeout=5))
+        self.assertEqual(1, len(executor.requests))
+        self.assertEqual(
+            "completed", self.control.graph.load(child_id).state.value,
+        )
+
+    def test_interactive_cli_deferred_turn_not_failed_and_resume_shows_answer(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from koawa_agent_v2.runtime.app import AppRuntime
+        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from tests.test_lane_f_wiring import _TextModel, _config, _init_repo
+
+        temporary = tempfile.TemporaryDirectory(prefix="koawa-cli-deferred-")
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name) / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        config = _config(repo, max_in_flight_turns=1)
+        app = AppRuntime(config, model_client=_TextModel())
+        self.addCleanup(app.close)
+        execution = app._ensure_execution_plane()
+        slots = execution.delegation.slots
+        self.assertIsNotNone(slots.try_acquire("external-a"))
+
+        turn_ids: list[str] = []
+
+        def resume_latest():
+            for event in app.assembled.store.read_all(
+                after_position=0, limit=5000,
+            ):
+                if event.event_type == "turn.created.v1":
+                    turn_id = event.payload.get("turn_id")
+                    if isinstance(turn_id, str):
+                        turn_ids.append(turn_id)
+            self.assertTrue(slots.release("external-a"))
+            return f"/resume {turn_ids[-1]}"
+
+        commands = ["hello", resume_latest, "/exit"]
+
+        def reply(prompt=""):
+            item = commands.pop(0)
+            return item() if callable(item) else item
+
+        output = StringIO()
+        with patch("builtins.input", side_effect=reply), redirect_stdout(output):
+            exit_code = _interactive_main(app, thinking=_ThinkingDisplay())
+        self.assertEqual(0, exit_code)
+        text = output.getvalue()
+        self.assertIn("[turn deferred: slot_unavailable]", text)
+        self.assertNotIn("turn failed", text)
+        self.assertIn("agent> ok", text)
+        self.assertEqual(1, len(turn_ids))
 
 
 if __name__ == "__main__":

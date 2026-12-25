@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from ..agents.scheduler import child_turn_id
 from ..control.event_store import StreamId
 from ..control.models import TERMINAL_TURN_STATUSES, TurnStatus
 from ..errors import AgentError
@@ -32,6 +33,48 @@ from .truth import RuntimeTruthVerifier
 
 class TurnCommands:
     """run / chat / resume / cancel 与执行结果投影。"""
+
+    def _on_execution_plane_assembled(self, execution) -> None:
+        """Register the command-independent parent continuation executor.
+
+        A paused parent recovered in a fresh process has no command closure to
+        resume through; wiring the executor here makes every assembled runtime
+        able to finish it after a slot release.
+        """
+
+        delegation = getattr(execution, "delegation", None)
+        register = getattr(delegation, "register_parent_executor", None)
+        if callable(register):
+            register(self._continue_parent_turn)
+
+    def _continue_parent_turn(self, turn_id) -> None:
+        """Execute a resumed parent Turn with the same worker settings as a
+        new command (no per-command event sink or conversation state)."""
+
+        resolved = UUID(str(turn_id))
+        current = self.assembled.runtime.get_turn(resolved)
+        if current.status is not TurnStatus.QUEUED:
+            return
+        execution = self._ensure_execution_plane()
+        result = execution.resume_parent_turn(
+            current.turn_id, chat=self._is_chat_turn(current),
+        )
+        if result is None or result.deferred:
+            return
+        self._record_turn_conclusion(result.turn)
+        self._publish_result_projections(result.turn)
+
+    def _is_chat_turn(self, turn) -> bool:
+        """Whether this Turn belongs to an interactive conversation."""
+
+        if turn.turn_id in self._chat_turn_ids:
+            return True
+        try:
+            thread = self.assembled.runtime.get_thread(turn.thread_id)
+        except Exception:
+            return False
+        ref = getattr(thread, "workspace_ref", "")
+        return isinstance(ref, str) and ref.startswith("chat-")
 
     def run(
         self,
@@ -294,50 +337,12 @@ class TurnCommands:
                 return result
             status = advance(turn.turn_id)
             if status is not TurnStatus.QUEUED:
-                if turn.status is TurnStatus.PAUSED:
-                    self._register_parent_runner(
-                        execution, build_worker, turn, event_sink,
-                    )
                 return result
             queued = execution.runtime.get_turn(turn.turn_id)
             if queued.status is not TurnStatus.QUEUED:
                 return result
             current_id = queued.turn_id
             current_version = queued.version
-
-    def _register_parent_runner(
-        self,
-        execution,
-        build_worker,
-        turn,
-        event_sink: EventSink | None,
-    ) -> None:
-        """Let a capacity release execute this parked parent to completion.
-
-        The command has already returned the paused result; when the shared
-        slot that blocked the parent is later released, the delegation release
-        path resumes the same Turn and invokes this runner so the Turn cannot
-        stay QUEUED forever while holding the only slot.
-        """
-
-        register = getattr(execution, "register_parent_runner", None)
-        if not callable(register):
-            return
-
-        def run_resumed(turn_id: UUID) -> None:
-            current = execution.runtime.get_turn(turn_id)
-            if current.status is not TurnStatus.QUEUED:
-                return
-            result = self._run_worker(
-                execution, build_worker, current.turn_id, current.version,
-                event_sink,
-            )
-            if result.deferred:
-                return
-            self._record_turn_conclusion(result.turn)
-            self._publish_result_projections(result.turn)
-
-        register(turn.turn_id, run_resumed)
 
     def _execute(
         self,
@@ -350,7 +355,7 @@ class TurnCommands:
         # Audit F16: chat/resume turns must keep the D22 anti-hallucination
         # claim gate the first chat turn already has (chat passes
         # claim_gate=True); the resume path used the default False.
-        if turn_id in self._chat_turn_ids:
+        if self._is_chat_turn(self.assembled.runtime.get_turn(turn_id)):
             build_worker = lambda: execution.build_worker(
                 standing, task_mode=False, claim_gate=True,
             )
@@ -403,8 +408,50 @@ class TurnCommands:
             dict(outcome.document) if outcome.ok else {"error": outcome.code}
         )
 
+    def _waiting_for_child_outcome(self, turn) -> dict | None:
+        """Outcome payload for a parent Turn parked on delegated children."""
+
+        execution = self._execution_plane
+        delegation = (
+            None if execution is None
+            else getattr(execution, "delegation", None)
+        )
+        if delegation is None:
+            return None
+        pause_reason = getattr(delegation, "pause_reason", None)
+        if (
+            not callable(pause_reason)
+            or pause_reason(turn.turn_id) != "waiting_for_child"
+        ):
+            return None
+        child_wait = getattr(delegation, "child_wait_document", None)
+        if not callable(child_wait):
+            return None
+        wait = child_wait(turn.turn_id)
+        if wait is None:
+            return None
+        children = []
+        for entry in wait.get("entries", ()):
+            try:
+                child_turn = str(child_turn_id(UUID(str(entry["child_message_id"]))))
+            except (KeyError, TypeError, ValueError):
+                continue
+            children.append({
+                "child_agent_id": entry.get("child_agent_id"),
+                "child_message_id": entry.get("child_message_id"),
+                "child_turn_id": child_turn,
+            })
+        payload = _turn_document_from_state(turn)
+        payload.update({
+            "reason": "waiting_for_child",
+            "wait_id": wait.get("wait_id"),
+            "complete": bool(wait.get("complete")),
+            "children": children,
+        })
+        return payload
+
     def _truth_outcome(self, result: TurnWorkerResult) -> CommandOutcome:
-        if result.deferred:
+        if getattr(result, "deferred", False):
             # Capacity refused admission before any execution: surface the
             # explicit deferred state with the durable Turn identity instead
             # of returning an untouched QUEUED Turn as if the command ended.
@@ -415,6 +462,12 @@ class TurnCommands:
         truth = RuntimeTruthVerifier(
             self.assembled.runtime, self.assembled.store
         ).read(result.turn.turn_id)
+        if truth.turn.status is TurnStatus.PAUSED:
+            waiting = self._waiting_for_child_outcome(truth.turn)
+            if waiting is not None:
+                return CommandOutcome(
+                    False, "turn_waiting_for_child", waiting,
+                )
         completed = (
             truth.turn.status is TurnStatus.COMPLETED
             and not truth.ledger_uncertain
