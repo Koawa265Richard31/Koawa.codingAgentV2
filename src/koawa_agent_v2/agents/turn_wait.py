@@ -46,6 +46,7 @@ from .messages import MessageKind
 WAIT_REGISTERED = "delegation.wait-registered.v1"
 WAIT_READY = "delegation.wait-ready.v1"
 WAIT_RESUMED = "delegation.wait-resumed.v1"
+WAIT_ADVANCE = "delegation.wait-advance.v1"
 WAITER_LINKED = "delegation.waiter-linked.v1"
 
 WAIT_STREAM_CATEGORY = "delegation-wait"
@@ -198,6 +199,16 @@ def rebuild_wait_sets(
             sets[parsed_wait_id] = replace(
                 current,
                 resumed_at=resumed_at,
+                version=event.stream_version,
+            )
+        elif event.event_type == WAIT_ADVANCE:
+            current = sets.get(parsed_wait_id)
+            if current is None:
+                raise AgentError("corrupt_delegation_wait_stream")
+            if not isinstance(payload.get("requested_at"), str):
+                raise AgentError("corrupt_delegation_wait_stream")
+            sets[parsed_wait_id] = replace(
+                current,
                 version=event.stream_version,
             )
         else:
@@ -421,6 +432,77 @@ class DelegationWaitRegistry:
             parent_turn_id, WAIT_RESUMED, "resumed_at",
             trigger_child_id=trigger_child_id,
         )
+
+    def mark_advance(self, parent_turn_id: UUID) -> ParentWaitSet | None:
+        """Record one advance request for a parked parent.
+
+        The event only advances the wait stream head; its purpose is to let a
+        closing driver's ``cancel_turn`` carry a wait-stream version
+        precondition, so a slot release that signs up a new driver after the
+        closing driver's recheck makes that cancel lose atomically instead of
+        cancelling a parent that is being driven again.
+        """
+
+        for _ in range(MAX_CAS_RETRIES):
+            events = _read_all(self._event_store, wait_stream_id(parent_turn_id))
+            sets = () if not events else rebuild_wait_sets(parent_turn_id, events)
+            latest = sets[-1] if sets else None
+            if latest is None:
+                return None
+            head_version = events[-1].stream_version if events else -1
+            command_id = uuid5(
+                NAMESPACE_URL,
+                "koawa-v2:delegation-wait-command:advance:"
+                + str(parent_turn_id)
+                + ":"
+                + str(latest.wait_id)
+                + ":"
+                + str(head_version),
+            )
+            observed_at = self._now()
+            observed_text = _iso(observed_at)
+            payload = {
+                "parent_turn_id": str(parent_turn_id),
+                "parent_agent_id": str(latest.parent_agent_id),
+                "wait_id": str(latest.wait_id),
+                "requested_at": observed_text,
+            }
+            fingerprint = _fingerprint({
+                "operation": "advance_requested",
+                "parent_turn_id": str(parent_turn_id),
+                "wait_id": str(latest.wait_id),
+                "head_version": head_version,
+            })
+            receipt = _read_receipt(self._event_store, command_id, fingerprint)
+            if receipt is not None:
+                return self._latest_or_raise(parent_turn_id)
+            event = _event(
+                command_id,
+                "advance-requested",
+                WAIT_ADVANCE,
+                payload,
+                occurred_at=observed_at,
+                correlation_id=_correlation(command_id),
+                turn_id=parent_turn_id,
+            )
+            try:
+                self._event_store.append_batch(
+                    (
+                        StreamWrite(
+                            wait_stream_id(parent_turn_id),
+                            head_version,
+                            (event,),
+                        ),
+                    ),
+                    idempotency_key=command_id,
+                    request_fingerprint=fingerprint,
+                )
+            except WrongExpectedVersion:
+                continue
+            except IdempotencyConflict:
+                return self._latest_or_raise(parent_turn_id)
+            return self._latest_or_raise(parent_turn_id)
+        raise AgentError("delegation_wait_stream_conflict")
 
     # -- internals -----------------------------------------------------
 
@@ -660,6 +742,7 @@ def result_ready(control, parent_agent_id: UUID, child_agent_id: UUID) -> bool:
 __all__ = [
     "DelegationWaitRegistry",
     "ParentWaitSet",
+    "WAIT_ADVANCE",
     "WAIT_READY",
     "WAIT_REGISTERED",
     "WAIT_RESUMED",

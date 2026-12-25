@@ -6,7 +6,7 @@ from koawa_agent_v2.telemetry.faults import FaultPoint
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ..disclosure import DisclosureMode, DisclosureRecipient
@@ -1158,8 +1158,24 @@ class ThreadRuntime:
         *,
         expected_version: int,
         command_id: UUID | str | None = None,
+        stream_preconditions: Sequence[StreamPrecondition] = (),
     ) -> TurnState:
-        """由操作方取消非终态 Turn；不要求 Worker run_id。"""
+        """由操作方取消非终态 Turn；不要求 Worker run_id。
+
+        ``stream_preconditions`` are read-only stream fences committed in the
+        same transaction as the cancel; a concurrent writer to one of those
+        streams makes the cancel lose with ``WrongExpectedVersion`` instead of
+        overwriting a newer decision (e.g. a late slot release recorded on the
+        delegation wait stream).
+        """
+        resolved_preconditions = tuple(stream_preconditions)
+        if not all(
+            isinstance(item, StreamPrecondition)
+            for item in resolved_preconditions
+        ):
+            raise TypeError(
+                "stream_preconditions must contain only StreamPrecondition values"
+            )
         return self._operator_terminate(
             turn_id,
             reason,
@@ -1167,6 +1183,7 @@ class ThreadRuntime:
             command_id=command_id,
             terminal_status=TurnStatus.CANCELLED,
             event_type=TURN_CANCELLED,
+            stream_preconditions=resolved_preconditions,
         )
 
     def timeout_turn(
@@ -1578,6 +1595,7 @@ class ThreadRuntime:
         command_id: UUID | str | None,
         terminal_status: TurnStatus,
         event_type: str,
+        stream_preconditions: tuple[StreamPrecondition, ...] = (),
     ) -> TurnState:
         """操作方终止路径：可结束任意非终态 Turn，不冒充某个 Worker Run。"""
         resolved_turn_id = _as_uuid(turn_id, "turn_id")
@@ -1637,7 +1655,7 @@ class ThreadRuntime:
                 turn.current_run_id if turn.status is TurnStatus.RUNNING else None
             ),
             evidence_ref=None,
-            effect_preconditions=effect_preconditions,
+            effect_preconditions=effect_preconditions + stream_preconditions,
         )
 
     def _terminate_turn(

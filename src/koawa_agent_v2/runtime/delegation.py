@@ -109,7 +109,7 @@ from ..agents.turn_wait import (
     result_ready,
 )
 from ..authorization.policy import Decision
-from ..control.event_store import StreamId
+from ..control.event_store import StreamId, StreamPrecondition
 from ..control.models import AggregateNotFound, TURN_PAUSED, TurnStatus
 from ..disclosure import (
     DEFAULT_DISCLOSURE_MODE,
@@ -2051,9 +2051,9 @@ class ThreadDelegationRuntime:
             )
 
     def _schedule_parent_advance(self, parent_turn_id: UUID) -> bool:
+        self._mark_parent_advance(parent_turn_id)
         return self._schedule_parent_work(
-            parent_turn_id,
-            "advance",
+            parent_turn_id, "advance",
             lambda: self._drive_parent_background(parent_turn_id),
         )
 
@@ -2102,6 +2102,7 @@ class ThreadDelegationRuntime:
                 current = threading.current_thread()
                 started.set()
                 passes = 0
+                failed = False
                 try:
                     while True:
                         with self._continuations_lock:
@@ -2109,23 +2110,26 @@ class ThreadDelegationRuntime:
                         try:
                             task()
                         except Exception as exc:  # noqa: BLE001 - background work
+                            # A failed pass is still an exit path: pending
+                            # requests must be served before the driver stops,
+                            # like a normal pass before the next check.
                             _logger.warning(
                                 "delegation background %s failed: %r",
                                 label, exc,
                             )
-                            with self._continuations_lock:
-                                self._parent_redrive.discard(parent_turn_id)
-                            break
+                            failed = True
                         passes += 1
                         with self._continuations_lock:
                             redrive = parent_turn_id in self._parent_redrive
                             if not redrive:
                                 self._parent_redrive.discard(parent_turn_id)
                         if redrive and passes < 16:
+                            failed = False
                             continue
                         break
                 finally:
                     handoff = False
+                    closing = False
                     with self._continuations_lock:
                         if self._parent_drivers.get(parent_turn_id) is current:
                             self._parent_drivers.pop(parent_turn_id, None)
@@ -2134,9 +2138,22 @@ class ThreadDelegationRuntime:
                             # pre-exit check must be handed to a next driver.
                             if parent_turn_id in self._parent_redrive:
                                 handoff = True
-                        if not handoff:
+                        closing = failed and not handoff
+                        if not handoff and not closing:
                             self._continuations.discard(current)
                             self._continuation_started.pop(current, None)
+                    if closing:
+                        try:
+                            handoff = self._terminalize_failed_parent(
+                                parent_turn_id, current,
+                            )
+                        finally:
+                            if not handoff:
+                                with self._continuations_lock:
+                                    self._continuations.discard(current)
+                                    self._continuation_started.pop(
+                                        current, None,
+                                    )
                     if handoff:
                         try:
                             self._schedule_parent_work(
@@ -2173,6 +2190,97 @@ class ThreadDelegationRuntime:
                     self._parent_drivers.pop(parent_turn_id, None)
             raise
         return True
+
+    def _mark_parent_advance(self, parent_turn_id: UUID) -> None:
+        # Record the advance request durably before a driver is registered:
+        # a failing driver closing this parent fences its cancel_turn on the
+        # wait stream, so a release arriving late makes that cancel lose
+        # atomically instead of cancelling a parent being driven again.
+        try:
+            self.waits.mark_advance(parent_turn_id)
+        except Exception as exc:  # noqa: BLE001 - scheduling still proceeds
+            _logger.warning(
+                "delegation advance signal failed for %s: %r",
+                parent_turn_id, exc,
+            )
+
+    def _terminalize_failed_parent(
+        self, parent_turn_id: UUID, current: threading.Thread,
+    ) -> bool:
+        """Terminate a parked parent whose background driver failed.
+
+        The exception path has no pending request left to hand off; leaving
+        the Turn PAUSED with a free slot and no driver would lose the wakeup
+        forever.  ``turn.failed.v1`` is reserved for a RUNNING worker, so the
+        operator cancel path closes the parked Turn instead.
+
+        Returns ``True`` when another driver or a pending request took over
+        while the failing driver was reading the Turn; the caller then
+        schedules the normal driver path instead of cancelling a parent that
+        someone else now owns.
+        """
+
+        with self._continuations_lock:
+            holder = self._parent_drivers.get(parent_turn_id)
+            if (
+                holder is not None and holder is not current
+            ) or parent_turn_id in self._parent_redrive:
+                return True
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
+            self._forget_waiting_parent(parent_turn_id)
+            return False
+        with self._continuations_lock:
+            holder = self._parent_drivers.get(parent_turn_id)
+            if (
+                holder is not None and holder is not current
+            ) or parent_turn_id in self._parent_redrive:
+                # A slot release arriving during the read registered a new
+                # driver (or a pending pass); never cancel from the stale
+                # PAUSED snapshot.
+                return True
+        if turn.is_terminal:
+            self._forget_waiting_parent(parent_turn_id)
+            return False
+        if turn.status is not TurnStatus.PAUSED:
+            # A concurrent resume already re-queued the Turn; let the normal
+            # driver continue it rather than cancelling live work.
+            return True
+        wait = self.waits.load_latest(parent_turn_id)
+        preconditions: tuple[StreamPrecondition, ...] = ()
+        if wait is not None:
+            from ..agents.turn_wait import wait_stream_id
+            # A late advance request appends to the wait stream; requiring the
+            # same head version makes this cancel lose atomically at commit.
+            preconditions = (
+                StreamPrecondition(wait_stream_id(parent_turn_id), wait.version),
+            )
+        try:
+            self._runtime.cancel_turn(
+                parent_turn_id,
+                "delegation_driver_failed",
+                expected_version=turn.version,
+                stream_preconditions=preconditions,
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostic path
+            _logger.warning(
+                "delegation parent cancel failed for %s: %r",
+                parent_turn_id, exc,
+            )
+            try:
+                latest = self._runtime.get_turn(parent_turn_id)
+            except AggregateNotFound:
+                self._forget_waiting_parent(parent_turn_id)
+                return False
+            if latest.is_terminal:
+                self._forget_waiting_parent(parent_turn_id)
+                return False
+            # The Turn advanced concurrently (or the cancel lost a race):
+            # hand it to a fresh driver instead of leaving it with no driver.
+            return True
+        self._forget_waiting_parent(parent_turn_id)
+        return False
 
     def wait_for_continuations(self, timeout: float | None = None) -> bool:
         """Wait until all background parent continuations finish.
