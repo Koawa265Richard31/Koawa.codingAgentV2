@@ -128,17 +128,24 @@ class DisclosureVerdict(StrEnum):
     WITHHOLD = "withhold"
 
 
-def _sanitized_endpoint(endpoint: str) -> str:
-    """Keep only scheme + host (+ port) + path; drop userinfo/query/fragment."""
+def _sanitized_endpoint(endpoint: str) -> str | None:
+    """Keep only scheme + host (+ port) + path; drop userinfo/query/fragment.
 
-    parsed = urlsplit(endpoint)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return endpoint
+    Malformed or host-less endpoints return None so a persisted recipient
+    never carries userinfo or other unparseable input.
+    """
+
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
     try:
         port = parsed.port
     except ValueError:
         port = None
-    host = parsed.hostname
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     netloc = host if port is None else f"{host}:{port}"
@@ -164,7 +171,8 @@ class DisclosureRecipient:
             raise ValueError("endpoint must be non-empty text or None")
         if self.endpoint is not None:
             # Persisted records must never carry userinfo, query or fragment
-            # from the configured base_url.
+            # from the configured base_url; malformed or host-less URLs drop
+            # the endpoint entirely.
             object.__setattr__(
                 self, "endpoint", _sanitized_endpoint(self.endpoint),
             )
@@ -573,6 +581,7 @@ def _visible_line(
         REDACTED,
         redact_credential_line,
         redact_real_data_line,
+        redact_source_real_data_line,
         redact_strict_line,
     )
 
@@ -586,19 +595,33 @@ def _visible_line(
     if is_source:
         # Source files only redact credential literals, known token shapes,
         # credential-bearing URLs and PEM bodies; identifiers and expressions
-        # stay untouched.
+        # stay untouched.  Restricted mode additionally redacts real-data
+        # literals (real-data keys and DB/cache protocol URLs) in source; both
+        # rules run on the same line so a credential hit cannot hide them.
         credential_line = redact_credential_line(line)
+        if mode is DisclosureMode.RESTRICTED:
+            real_line = redact_source_real_data_line(credential_line)
+            if credential_line != line:
+                return real_line, ContentClass.SECRET
+            if real_line != line:
+                return real_line, ContentClass.REAL_DATA
+            return line, ContentClass.AUTHORIZED_SOURCE
         if credential_line != line:
             return credential_line, ContentClass.SECRET
         return line, ContentClass.AUTHORIZED_SOURCE
-    # Non-source files follow the strict persisted-text policy.
+    # Non-source files follow the strict persisted-text policy; restricted
+    # mode also redacts real-data values even when the line holds credentials.
     credential_line = redact_strict_line(line)
+    real_line = redact_real_data_line(credential_line)
+    if mode is DisclosureMode.RESTRICTED:
+        if credential_line != line:
+            return real_line, ContentClass.SECRET
+        if real_line != credential_line:
+            return real_line, ContentClass.REAL_DATA
+        return line, ContentClass.AUTHORIZED_SOURCE
     if credential_line != line:
         return credential_line, ContentClass.SECRET
-    real_line = redact_real_data_line(credential_line)
     if real_line != credential_line:
-        if mode is DisclosureMode.RESTRICTED:
-            return real_line, ContentClass.REAL_DATA
         return credential_line, ContentClass.REAL_DATA
     return line, ContentClass.AUTHORIZED_SOURCE
 
@@ -625,9 +648,13 @@ def decide_file_disclosure(
     redact only credential literals, known token shapes, credential-bearing
     URLs and PEM bodies, while non-source files follow the strict persisted
     policy and restricted mode also redacts real-data connection strings in
-    place.  Real-data files are withheld whole in restricted mode and readable
-    in full mode (with credential values still redacted in place).  Private-key
-    PEM blocks inside an ordinary file redact only the block body lines.
+    place; restricted mode adds real-data literals and DB/cache protocol URLs
+    for source files too.  String literals keep their prefixes and triple
+    quotes; multi-line sensitive literals redact each body line in place
+    without changing the line count.  Real-data files are withheld whole in
+    restricted mode and readable in full mode (with credential values still
+    redacted in place).  Private-key PEM blocks inside an ordinary file redact
+    only the block body lines.
     """
 
     if not isinstance(current_mode, DisclosureMode):
@@ -649,7 +676,12 @@ def decide_file_disclosure(
     if not isinstance(line_offset, int) or isinstance(line_offset, bool) or line_offset < 0:
         raise TypeError("line_offset must be an int >= 0")
 
-    from .recovery.redaction import is_source_path, pem_block_flags
+    from .recovery.redaction import (
+        is_source_path,
+        pem_block_flags,
+        redact_multiline_literals,
+        split_line_ending,
+    )
 
     path_class = _file_path_class(path)
     is_source = is_source_path(path)
@@ -701,6 +733,33 @@ def decide_file_disclosure(
     )
     context_flags = pem_block_flags(context_lines)
     selected_flags = context_flags[line_offset : line_offset + total_lines]
+    multiline_source = full_content if full_content is not None else content
+    multiline_text, multiline_classes_full = redact_multiline_literals(
+        multiline_source,
+        source=is_source,
+        restricted=current_mode is DisclosureMode.RESTRICTED,
+    )
+    if full_content is not None:
+        full_multiline_lines = multiline_text.splitlines(keepends=True)
+        multiline_classes: dict[int, str] = {}
+        multiline_lines: list[str] = []
+        for local_index, line in enumerate(lines):
+            global_index = line_offset + local_index
+            transformed = (
+                full_multiline_lines[global_index]
+                if global_index < len(full_multiline_lines)
+                else line
+            )
+            _, local_ending = split_line_ending(line)
+            transformed_body, _ = split_line_ending(transformed)
+            multiline_lines.append(transformed_body + local_ending)
+            if global_index in multiline_classes_full:
+                multiline_classes[local_index] = multiline_classes_full[
+                    global_index
+                ]
+    else:
+        multiline_classes = multiline_classes_full
+        multiline_lines = multiline_text.splitlines(keepends=True)
     kept: list[str] = []
     withheld_lines = 0
     allowed_decision: DisclosureDecision | None = None
@@ -708,12 +767,24 @@ def decide_file_disclosure(
         in_pem_body = (
             selected_flags[index] if index < len(selected_flags) else False
         )
+        multiline_class = multiline_classes.get(index)
+        candidate = (
+            multiline_lines[index]
+            if multiline_class is not None and index < len(multiline_lines)
+            else line
+        )
         visible, line_class = _visible_line(
-            line,
+            candidate,
             in_pem_body=in_pem_body,
             mode=current_mode,
             is_source=is_source,
         )
+        if multiline_class == "secret":
+            line_class = ContentClass.SECRET
+        elif multiline_class == "real_data" and (
+            line_class is not ContentClass.SECRET
+        ):
+            line_class = ContentClass.REAL_DATA
         if path_class is ContentClass.REAL_DATA:
             line_class = ContentClass.REAL_DATA
         if in_pem_body or visible != line:

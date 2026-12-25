@@ -11,6 +11,10 @@ code":
   numeric literals after a credential key (plus known token shapes,
   credential-bearing URLs and PEM block bodies) are replaced, so identifiers,
   attribute access, calls and keyword-variable references stay intact.
+- ``redact_source_real_data_line`` adds the restricted-mode source rule:
+  string literals after a real-data key and database/cache protocol URLs are
+  replaced, while identifiers and expressions (``dsn = value``,
+  ``{"database_url": dsn}``) stay intact.
 - ``is_source_path`` owns the source extension whitelist shared with the
   file disclosure rule; everything not in it takes the strict policy.
 """
@@ -19,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from typing import Any, Mapping, Sequence
 
 
@@ -38,9 +43,39 @@ SOURCE_EXTENSIONS = frozenset({
     "lua", "pl", "pm", "r",
 })
 
+# One vocabulary shared by JSON key redaction and text/file key detection.
+_SENSITIVE_WORDS = (
+    r"api[_-]?keys?"
+    r"|access[_-]?tokens?"
+    r"|refresh[_-]?tokens?"
+    r"|client[_-]?secrets?"
+    r"|private[_-]?keys?"
+    r"|secret[_-]?keys?"
+    r"|passwords?|passwds?"
+    r"|secrets?"
+    r"|tokens?"
+    r"|credentials?"
+    r"|authorizations?"
+    r"|pgpassword|mysql_pwd"
+)
+# Source files keep token counts such as ``max_tokens`` untouched: the
+# plural ``tokens`` is only a strict/non-source key.
+_SOURCE_SENSITIVE_WORDS = (
+    r"api[_-]?keys?"
+    r"|access[_-]?tokens?"
+    r"|refresh[_-]?tokens?"
+    r"|client[_-]?secrets?"
+    r"|private[_-]?keys?"
+    r"|secret[_-]?keys?"
+    r"|passwords?|passwds?"
+    r"|secrets?"
+    r"|token"
+    r"|credentials?"
+    r"|authorizations?"
+    r"|pgpassword|mysql_pwd"
+)
 _SENSITIVE_KEY = re.compile(
-    r"(?:^|[_-])(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|"
-    r"client[_-]?secret|private[_-]?key|password|passwd|secret|token|credential)s?(?:$|[_-])",
+    rf"(?:^|[_-])(?:{_SENSITIVE_WORDS})(?:$|[_-])",
     re.IGNORECASE,
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
@@ -59,12 +94,13 @@ _ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)"
     r"\s*([:=])\s*([^\s,;]+)"
 )
+_KEY_PREFIX = r"[_-]*(?:[a-z0-9]+[_-]+)*"
+_KEY_SUFFIX = r"(?:[_-]+[a-z0-9]+)*[_-]*"
 _CREDENTIAL_KEY_BODY = (
-    r"(?:(?:[a-z0-9]+[_-])*"
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"private[_-]?key|password|passwd|secret|token|credential|credentials|"
-    r"aws_secret_access_key|pgpassword|mysql_pwd)|"
-    r"(?:proxy[_-])?authorization)"
+    rf"{_KEY_PREFIX}(?:{_SENSITIVE_WORDS}){_KEY_SUFFIX}"
+)
+_SOURCE_CREDENTIAL_KEY_BODY = (
+    rf"{_KEY_PREFIX}(?:{_SOURCE_SENSITIVE_WORDS}){_KEY_SUFFIX}"
 )
 # Type annotations allowed between ``key:`` and ``=`` in source files.
 _TYPE_EXPR = r"[A-Za-z_][A-Za-z0-9_.\[\], |<>]*?(?=\s*=)"
@@ -75,12 +111,30 @@ _CREDENTIAL_SEP = (
     r"|:\s*(?:" + _TYPE_EXPR + r"\s*=\s*)?"
     r")"
 )
-_QUOTED_STRING = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'"""
+_STRING_PREFIX = r"(?:[rRuUbBfF]{1,2})?"
+_TRIPLE_DOUBLE_QUOTED = r'(?s:"""(?:\\.|(?!""").)*""")'
+_TRIPLE_SINGLE_QUOTED = r"(?s:'''(?:\\.|(?!''').)*''')"
+_SINGLE_QUOTED_STRING = (
+    r'(?!""")(?:"(?:[^"\\\n]|\\.)*")'
+    r"|(?!''')(?:'(?:[^'\\\n]|\\.)*')"
+)
+_QUOTED_STRING = (
+    rf"{_STRING_PREFIX}(?:{_TRIPLE_DOUBLE_QUOTED}"
+    rf"|{_TRIPLE_SINGLE_QUOTED}|{_SINGLE_QUOTED_STRING})"
+)
+_LITERAL_HEAD = re.compile(
+    r"(?i)(?P<prefix>[rubf]{0,2})(?P<quote>\"\"\"|'''|\"|')"
+)
 _NUMERIC_LITERAL = (
     r"-?(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?"
     r"(?![A-Za-z0-9_])"
 )
-_STRICT_TOKEN = r"[^\s,;]+"
+_TRIPLE_QUOTE_START = "(?:[rRuUbBfF]{1,2})?(?:\"\"\"|''')"
+_STRICT_WORD = rf"(?!{_TRIPLE_QUOTE_START})[^\s,;]+"
+_NEXT_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_.-]*\s*(?:=(?!=)|:(?!//))"
+_STRICT_TOKEN = (
+    rf"{_STRICT_WORD}(?:[ \t]+(?!{_NEXT_ASSIGNMENT}){_STRICT_WORD})*"
+)
 _STRICT_VALUE = (
     rf"(?P<value>{_QUOTED_STRING}|\[REDACTED\]|{_STRICT_TOKEN})"
 )
@@ -94,26 +148,40 @@ _BARE_CREDENTIAL = re.compile(
     rf"""{_CREDENTIAL_SEP}{_STRICT_VALUE}"""
 )
 _SOURCE_QUOTED_CREDENTIAL = re.compile(
-    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_SOURCE_CREDENTIAL_KEY_BODY})"""
     rf"""(?P=keyquote){_CREDENTIAL_SEP}{_LITERAL_VALUE}"""
 )
 _SOURCE_BARE_CREDENTIAL = re.compile(
-    rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+    rf"""(?ix)(?<![a-z0-9_])(?P<key>{_SOURCE_CREDENTIAL_KEY_BODY})"""
     rf"""{_CREDENTIAL_SEP}{_LITERAL_VALUE}"""
 )
 _REAL_DATA_KEY_BODY = (
     r"database_url|db_url|dsn|connection_string|redis_url|"
     r"mongo(?:db)?_uri|pgpassword|mysql_pwd|aws_secret_access_key"
 )
+_REAL_DATA_VALUE = (
+    r"""(?P<value>\[REDACTED\](?=$|[\s,;)}])"""
+    rf"""|{_QUOTED_STRING}"""
+    r"|\[REDACTED\][^\s,;)}]*"
+    r"|[^\s,;)}\]]+)"
+)
 _QUOTED_REAL_DATA = re.compile(
     rf"""(?ix)(?P<keyquote>["'])(?P<key>{_REAL_DATA_KEY_BODY})(?P=keyquote)"""
     r"""(?P<sep>\s*(?::=|:|=)(?!=)\s*)"""
-    r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;)}\]]+)"""
+    + _REAL_DATA_VALUE
 )
 _BARE_REAL_DATA = re.compile(
     rf"""(?ix)(?<![a-z0-9_])(?P<key>{_REAL_DATA_KEY_BODY})"""
     r"""(?P<sep>\s*(?::=|:|=)(?!=)\s*)"""
-    r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;)}\]]+)"""
+    + _REAL_DATA_VALUE
+)
+_SOURCE_QUOTED_REAL_DATA = re.compile(
+    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_REAL_DATA_KEY_BODY})"""
+    rf"""(?P=keyquote){_CREDENTIAL_SEP}(?P<value>{_QUOTED_STRING})"""
+)
+_SOURCE_BARE_REAL_DATA = re.compile(
+    rf"""(?ix)(?<![a-z0-9_])(?P<key>{_REAL_DATA_KEY_BODY})"""
+    rf"""{_CREDENTIAL_SEP}(?P<value>{_QUOTED_STRING})"""
 )
 _REAL_DATA_URL = re.compile(
     r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|"
@@ -142,33 +210,103 @@ def is_source_path(path: str) -> bool:
     return name.rsplit(".", 1)[-1].lower() in SOURCE_EXTENSIONS
 
 
+def _redact_url(match: re.Match[str]) -> str:
+    """Replace a URL match but keep trailing config delimiters (`,` / `;`)."""
+
+    text = match.group(0)
+    trimmed = text.rstrip(";,")
+    return REDACTED + text[len(trimmed) :]
+
+
 def _apply_token_shapes(line: str) -> str:
     redacted = _BEARER.sub(REDACTED, line)
     redacted = _KEY_SHAPE.sub(REDACTED, redacted)
     redacted = _JWT.sub(REDACTED, redacted)
-    return _URL_WITH_CREDENTIALS.sub(REDACTED, redacted)
+    return _URL_WITH_CREDENTIALS.sub(_redact_url, redacted)
+
+
+def _string_literal_body(value: str) -> str | None:
+    head = _LITERAL_HEAD.match(value)
+    if head is None:
+        return None
+    quote = head.group("quote")
+    prefix = head.group("prefix")
+    opening = len(prefix) + len(quote)
+    if len(value) < opening + len(quote) or not value.endswith(quote):
+        return None
+    return value[opening:-len(quote)]
+
+
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def split_line_ending(line: str) -> tuple[str, str]:
+    """Split one ``str.splitlines(keepends=True)`` line into body and ending."""
+
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line and line[-1] in _LINE_BREAKS:
+        return line[:-1], line[-1]
+    return line, ""
+
+
+def _has_line_break(text: str) -> bool:
+    return any(character in text for character in _LINE_BREAKS)
+
+
+def _line_index(starts: Sequence[int], position: int) -> int:
+    return max(bisect_right(starts, position) - 1, 0)
+
+
+def _redact_multiline_body(body: str) -> str:
+    output: list[str] = []
+    for line in body.splitlines(keepends=True):
+        content, ending = split_line_ending(line)
+        if content.strip():
+            indent = content[: len(content) - len(content.lstrip())]
+            output.append(indent + REDACTED + ending)
+        else:
+            output.append(line)
+    return "".join(output)
+
+
+def _redact_string_literal(value: str) -> str | None:
+    body = _string_literal_body(value)
+    if body is None:
+        return None
+    head = _LITERAL_HEAD.match(value)
+    if head is None:
+        return None
+    prefix = head.group("prefix")
+    quote = head.group("quote")
+    redacted_body = (
+        _redact_multiline_body(body)
+        if _has_line_break(body)
+        else REDACTED
+    )
+    return f"{prefix}{quote}{redacted_body}{quote}"
 
 
 def _redact_strict_value(value: str) -> str:
     if value == REDACTED:
         return value
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return f"{value[0]}{REDACTED}{value[0]}"
+    literal = _redact_string_literal(value)
+    if literal is not None:
+        return literal
     return REDACTED
 
 
 def _redact_literal_value(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return f"{value[0]}{REDACTED}{value[0]}"
-    return REDACTED
+    literal = _redact_string_literal(value)
+    return literal if literal is not None else REDACTED
 
 
 def _is_key_name_literal(key: str, value: str) -> bool:
     """True when a literal merely names the key (for example SECRET="secret")."""
 
-    inner = value
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        inner = value[1:-1]
+    inner = _string_literal_body(value)
+    if inner is None:
+        inner = value
     if not inner:
         return False
     key_lower = key.lower()
@@ -226,6 +364,22 @@ def redact_credential_line(line: str) -> str:
     return _replace_inline_pem(redacted)
 
 
+def redact_source_real_data_line(line: str) -> str:
+    """Restricted-mode source rule: real-data literals and DB/cache URLs.
+
+    Only string literals after a real-data key and database/cache protocol
+    URLs are replaced; identifiers and expressions such as ``dsn = value`` or
+    ``{"database_url": dsn}`` stay intact.
+    """
+
+    redacted = _REAL_DATA_URL.sub(_redact_url, line)
+    redacted = _replace_value(
+        _SOURCE_QUOTED_REAL_DATA, redacted, strict=True,
+    )
+    redacted = _replace_value(_SOURCE_BARE_REAL_DATA, redacted, strict=True)
+    return redacted
+
+
 def redact_strict_line(line: str) -> str:
     """Apply the strict rule: every value after a credential key is replaced."""
 
@@ -238,14 +392,13 @@ def redact_strict_line(line: str) -> str:
 def redact_real_data_line(line: str) -> str:
     """Redact real-data values (connection URLs / DSNs) in place."""
 
-    redacted = _REAL_DATA_URL.sub(REDACTED, line)
+    redacted = _REAL_DATA_URL.sub(_redact_url, line)
 
     def replace(match: re.Match[str]) -> str:
         value = match.group("value")
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            new_value = f"{value[0]}{REDACTED}{value[0]}"
-        else:
-            new_value = REDACTED
+        if value == REDACTED:
+            return match.group(0)
+        new_value = _redact_literal_value(value)
         if new_value == value:
             return match.group(0)
         start, end = match.span("value")
@@ -256,6 +409,71 @@ def redact_real_data_line(line: str) -> str:
 
     redacted = _QUOTED_REAL_DATA.sub(replace, redacted)
     return _BARE_REAL_DATA.sub(replace, redacted)
+
+
+def redact_multiline_literals(
+    content: str,
+    *,
+    source: bool,
+    restricted: bool,
+) -> tuple[str, dict[int, str]]:
+    """Redact sensitive triple-quoted literals that span lines.
+
+    Single-line literals are handled by the line rules.  Each body line of a
+    multi-line literal is replaced by ``[REDACTED]`` with the line count
+    unchanged; returns the updated text and the touched line map
+    (``"secret"`` / ``"real_data"``) so callers can classify those lines.
+    """
+
+    touched: dict[int, str] = {}
+
+    def apply(patterns: tuple[re.Pattern[str], ...], label: str) -> None:
+        nonlocal content
+        for pattern in patterns:
+            text = content
+            starts = [0]
+            offset = 0
+            for line in text.splitlines(keepends=True):
+                offset += len(line)
+                starts.append(offset)
+
+            def replace(match: re.Match[str]) -> str:
+                value = match.group("value")
+                if not _has_line_break(value):
+                    return match.group(0)
+                start_line = _line_index(starts, match.start())
+                end_position = max(match.end("value") - 1, match.start())
+                end_line = _line_index(starts, end_position)
+                for line_number in range(start_line, end_line + 1):
+                    if label == "secret" or line_number not in touched:
+                        touched[line_number] = label
+                new_value = _redact_literal_value(value)
+                if new_value == value:
+                    return match.group(0)
+                value_start = match.start("value") - match.start()
+                whole = match.group(0)
+                return (
+                    whole[:value_start]
+                    + new_value
+                    + whole[value_start + len(value) :]
+                )
+
+            content = pattern.sub(replace, text)
+
+    credential_patterns = (
+        (_SOURCE_QUOTED_CREDENTIAL, _SOURCE_BARE_CREDENTIAL)
+        if source
+        else (_QUOTED_CREDENTIAL, _BARE_CREDENTIAL)
+    )
+    apply(credential_patterns, "secret")
+    if restricted:
+        real_patterns = (
+            (_SOURCE_QUOTED_REAL_DATA, _SOURCE_BARE_REAL_DATA)
+            if source
+            else (_QUOTED_REAL_DATA, _BARE_REAL_DATA)
+        )
+        apply(real_patterns, "real_data")
+    return content, touched
 
 
 def pem_block_flags(lines: Sequence[str]) -> tuple[bool, ...]:
@@ -282,6 +500,9 @@ def redact_text(value: str) -> str:
 
     redacted = _BEARER.sub(REDACTED, value)
     redacted = _OPENAI_KEY.sub(REDACTED, redacted)
+    redacted, _ = redact_multiline_literals(
+        redacted, source=False, restricted=False,
+    )
     lines = redacted.splitlines(keepends=True)
     flags = pem_block_flags(lines)
     output: list[str] = []

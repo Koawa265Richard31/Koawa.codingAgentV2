@@ -1362,5 +1362,591 @@ class DependencyPreparationCompactionTest(unittest.TestCase):
         self.assertNotIn("content-withheld-by-disclosure-mode", replacement)
 
 
+class SourceRealDataAndRedactedValueTest(unittest.TestCase):
+    """Issue #56 round 3: restricted source real-data rule + idempotent marker."""
+
+    def test_restricted_source_redacts_real_data_literals_and_urls(self) -> None:
+        cases = (
+            (
+                'DATABASE_URL = "postgres://db.internal/orders"\n',
+                'DATABASE_URL = "[REDACTED]"\n',
+            ),
+            (
+                'redis_url: str = "redis://cache.internal:6379/0"\n',
+                'redis_url: str = "[REDACTED]"\n',
+            ),
+            (
+                'connection_string = "Server=db.internal;Database=orders"\n',
+                'connection_string = "[REDACTED]"\n',
+            ),
+            (
+                'endpoint = "mysql://db.internal/app"\n',
+                'endpoint = "[REDACTED]"\n',
+            ),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                restricted = decide_file_disclosure(
+                    DisclosureMode.RESTRICTED,
+                    path="src/settings.py",
+                    content=source,
+                )
+                self.assertEqual(expected, restricted.content)
+                full = decide_file_disclosure(
+                    DisclosureMode.FULL,
+                    path="src/settings.py",
+                    content=source,
+                )
+                self.assertEqual(source, full.content)
+
+    def test_restricted_source_keeps_expressions_and_credentials_both_modes(
+        self,
+    ) -> None:
+        expressions = (
+            "dsn = value\n"
+            '{"database_url": dsn}\n'
+            'password == "hunter2"\n'
+        )
+        restricted = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="src/settings.py",
+            content=expressions,
+        )
+        self.assertEqual(expressions, restricted.content)
+
+        credentials = (
+            'DATABASE_URL = "postgres://user:pw@db.internal/orders"\n'
+            'password = "hunter2"\n'
+            'token: str = "abc"\n'
+        )
+        for mode in (DisclosureMode.RESTRICTED, DisclosureMode.FULL):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="src/settings.py", content=credentials,
+                )
+                self.assertNotIn("pw@", result.content)
+                self.assertNotIn("hunter2", result.content)
+                self.assertNotIn('"abc"', result.content)
+                self.assertIn(
+                    'DATABASE_URL = "[REDACTED]"', result.content,
+                )
+
+    def test_restricted_non_source_real_data_keeps_single_marker(self) -> None:
+        cases = (
+            (
+                "config/app.ini",
+                "DATABASE_URL=postgres://db.internal/orders\n",
+                "DATABASE_URL=[REDACTED]\n",
+            ),
+            (
+                "config/settings.yaml",
+                '  "redis_url": "redis://cache.internal:6379/0"\n',
+                '  "redis_url": "[REDACTED]"\n',
+            ),
+        )
+        for path, content, expected in cases:
+            with self.subTest(path=path):
+                restricted = decide_file_disclosure(
+                    DisclosureMode.RESTRICTED, path=path, content=content,
+                )
+                self.assertEqual(expected, restricted.content)
+                self.assertNotIn("[REDACTED]]", restricted.content)
+                full = decide_file_disclosure(
+                    DisclosureMode.FULL, path=path, content=content,
+                )
+                self.assertEqual(content, full.content)
+
+
+class SameLineCredentialAndRealDataTest(unittest.TestCase):
+    """Issue #56 round 4: credential hits must not hide same-line real data."""
+
+    def test_restricted_source_redacts_real_data_alongside_credentials(
+        self,
+    ) -> None:
+        cases = (
+            (
+                'config = {"database_url": "postgres://db.internal/orders", '
+                '"api_key": "abc123"}\n',
+                'config = {"database_url": "[REDACTED]", '
+                '"api_key": "[REDACTED]"}\n',
+                'config = {"database_url": "postgres://db.internal/orders", '
+                '"api_key": "[REDACTED]"}\n',
+            ),
+            (
+                'DATABASE_URL = "postgres://db.internal/orders"  '
+                '# password = "hunter2"\n',
+                'DATABASE_URL = "[REDACTED]"  # password = "[REDACTED]"\n',
+                'DATABASE_URL = "postgres://db.internal/orders"  '
+                '# password = "[REDACTED]"\n',
+            ),
+        )
+        for source, restricted_expected, full_expected in cases:
+            with self.subTest(source=source):
+                restricted = decide_file_disclosure(
+                    DisclosureMode.RESTRICTED,
+                    path="src/settings.py",
+                    content=source,
+                )
+                self.assertEqual(restricted_expected, restricted.content)
+                full = decide_file_disclosure(
+                    DisclosureMode.FULL,
+                    path="src/settings.py",
+                    content=source,
+                )
+                self.assertEqual(full_expected, full.content)
+
+    def test_restricted_non_source_redacts_real_data_alongside_credentials(
+        self,
+    ) -> None:
+        source = "DATABASE_URL=postgres://db.internal/orders; password=secret\n"
+        restricted = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="config/app.ini",
+            content=source,
+        )
+        self.assertEqual(
+            "DATABASE_URL=[REDACTED]; password=[REDACTED]\n",
+            restricted.content,
+        )
+        full = decide_file_disclosure(
+            DisclosureMode.FULL,
+            path="config/app.ini",
+            content=source,
+        )
+        self.assertEqual(
+            "DATABASE_URL=postgres://db.internal/orders; password=[REDACTED]\n",
+            full.content,
+        )
+
+    def test_real_data_marker_prefix_cannot_bypass_redaction(self) -> None:
+        cases = (
+            ("config/app.ini", "DATABASE_URL=[REDACTED]secret\n"),
+            ("config/app.ini", "DATABASE_URL=[REDACTED]-tail-more\n"),
+            (
+                "config/settings.yaml",
+                '"database_url": "[REDACTED]secret"\n',
+            ),
+        )
+        for path, content in cases:
+            with self.subTest(path=path, content=content):
+                restricted = decide_file_disclosure(
+                    DisclosureMode.RESTRICTED, path=path, content=content,
+                )
+                self.assertNotIn("secret", restricted.content)
+                self.assertNotIn("tail-more", restricted.content)
+                self.assertIn("[REDACTED]", restricted.content)
+                self.assertNotIn("[REDACTED]]", restricted.content)
+
+        marker = "DATABASE_URL=[REDACTED]\n"
+        result = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="config/app.ini",
+            content=marker,
+        )
+        self.assertEqual(marker, result.content)
+
+
+class UrlPunctuationRedactionTest(unittest.TestCase):
+    """Issue #56 round 5: userinfo `,`/`;` stay matched; tail stays trimmed."""
+
+    def test_redact_text_matches_credential_urls_with_punctuation_userinfo(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        cases = (
+            (
+                "connect https://user:p,ss@host/db failed",
+                "connect [REDACTED] failed",
+            ),
+            (
+                "DATABASE_URL=postgres://user:p;ss@host/db",
+                "DATABASE_URL=[REDACTED]",
+            ),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, redact_text(raw))
+
+    def test_file_disclosure_redacts_punctuation_userinfo_and_keeps_delimiter(
+        self,
+    ) -> None:
+        url = 'url = "https://user:p,ss@host/db"\n'
+        for path in ("src/settings.py", "notes.md"):
+            for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+                with self.subTest(path=path, mode=mode.value):
+                    result = decide_file_disclosure(
+                        mode, path=path, content=url,
+                    )
+                    self.assertEqual('url = "[REDACTED]"\n', result.content)
+
+        ini = "DATABASE_URL=postgres://host/db?a=1,b=2\n"
+        restricted = decide_file_disclosure(
+            DisclosureMode.RESTRICTED, path="config/app.ini", content=ini,
+        )
+        self.assertEqual("DATABASE_URL=[REDACTED]\n", restricted.content)
+        full = decide_file_disclosure(
+            DisclosureMode.FULL, path="config/app.ini", content=ini,
+        )
+        self.assertEqual(ini, full.content)
+
+        cred_ini = "DATABASE_URL=postgres://user:p;ss@host/db\n"
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="config/app.ini", content=cred_ini,
+                )
+                self.assertEqual("DATABASE_URL=[REDACTED]\n", result.content)
+
+
+class RecipientEndpointSanitizationTest(unittest.TestCase):
+    """Issue #56 round 6: persisted endpoints never keep userinfo bytes."""
+
+    def test_hostless_and_malformed_endpoints_drop_raw_input(self) -> None:
+        from koawa_agent_v2.disclosure import DisclosureRecipient
+
+        for raw in (
+            "http://user:secret@/v1",
+            "http://user:secret@:8443/v1",
+            "http://[::1/v1",
+        ):
+            with self.subTest(raw=raw):
+                recipient = DisclosureRecipient("p", "m", raw)
+                self.assertIsNone(recipient.endpoint)
+                rendered = json.dumps(
+                    recipient.to_document(), ensure_ascii=False,
+                )
+                self.assertNotIn("user:secret", rendered)
+
+        valid = DisclosureRecipient(
+            "p", "m", "http://user:secret@api.example:8443/v1?a=1#f",
+        )
+        self.assertEqual("http://api.example:8443/v1", valid.endpoint)
+
+
+class CredentialKeyVocabularyAlignmentTest(unittest.TestCase):
+    """Issue #56 round 6: JSON and text/file credential key lists agree."""
+
+    def test_sensitive_keys_are_redacted_in_text_and_non_source_files(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import (
+            _SENSITIVE_KEY,
+            redact_text,
+        )
+
+        keys = (
+            "api_key", "apikey", "api_keys", "API-KEY",
+            "authorization", "proxy_authorization", "authorizations",
+            "access_token", "access_tokens", "refresh_token",
+            "refresh_tokens", "client_secret", "client_secrets",
+            "private_key", "private_keys", "password", "passwords",
+            "passwd", "passwds", "secret", "secrets", "token", "tokens",
+            "credential", "credentials", "secret_key", "secret_keys",
+            "django_secret_key", "secret_key_prod", "my_secret_key_value",
+            "aws_secret_access_key", "pgpassword", "my_pgpassword",
+            "mysql_pwd", "db_mysql_pwd", "_password", "__password",
+            "password_", "_password_", "-password", "password-",
+            "_secret_key", "secret_key_", "secret_", "_api_key_",
+            "__token__",
+        )
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertIsNotNone(_SENSITIVE_KEY.search(key))
+                redacted = redact_text(f"{key}=topsecret")
+                self.assertNotIn("topsecret", redacted)
+                self.assertIn("[REDACTED]", redacted)
+                for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+                    result = decide_file_disclosure(
+                        mode,
+                        path="config/prod.ini",
+                        content=f"{key}: topsecret\n",
+                    )
+                    self.assertNotIn("topsecret", result.content)
+                    self.assertIn("[REDACTED]", result.content)
+
+    def test_secret_key_forms_are_redacted(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            "SECRET_KEY=[REDACTED]", redact_text("SECRET_KEY=supersecret"),
+        )
+        self.assertEqual(
+            '{"secret_key": "[REDACTED]"}',
+            redact_text('{"secret_key": "abc"}'),
+        )
+        self.assertEqual(
+            "DJANGO_SECRET_KEY=[REDACTED]",
+            redact_text("DJANGO_SECRET_KEY=abc.def"),
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode,
+                    path="config/prod.ini",
+                    content="SECRET_KEY=supersecret\n",
+                )
+                self.assertEqual(
+                    "SECRET_KEY=[REDACTED]\n", result.content,
+                )
+
+    def test_underscore_boundary_keys_are_redacted_everywhere(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            "_password=[REDACTED]", redact_text("_password=hunter2"),
+        )
+        self.assertEqual(
+            '{"_secret_key": "[REDACTED]"}',
+            redact_text('{"_secret_key": "sk"}'),
+        )
+        source = (
+            'self._password = "hunter2"\n'
+            'self._token = "abc"\n'
+        )
+        expected = (
+            'self._password = "[REDACTED]"\n'
+            'self._token = "[REDACTED]"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                ini = decide_file_disclosure(
+                    mode,
+                    path="config/app.ini",
+                    content="_password=hunter2\n",
+                )
+                self.assertEqual("_password=[REDACTED]\n", ini.content)
+                py = decide_file_disclosure(
+                    mode, path="code.py", content=source,
+                )
+                self.assertEqual(expected, py.content)
+
+
+class PrefixedAndTripleQuotedSourceLiteralTest(unittest.TestCase):
+    """Issue #56 round 6: prefixed, triple-quoted and multi-line literals."""
+
+    def test_source_literals_with_prefixes_and_triple_quotes_are_redacted(
+        self,
+    ) -> None:
+        source = (
+            'password = f"hunter2secret2026"\n'
+            'api_key = r"sk_live_secret"\n'
+            'token = """triple-secret"""\n'
+            'password = """\n'
+            "multiline-secret\n"
+            '"""\n'
+            "client_secret = b'bytes-secret'\n"
+        )
+        expected = (
+            'password = f"[REDACTED]"\n'
+            'api_key = r"[REDACTED]"\n'
+            'token = """[REDACTED]"""\n'
+            'password = """\n'
+            "[REDACTED]\n"
+            '"""\n'
+            "client_secret = b'[REDACTED]'\n"
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="code.py", content=source,
+                )
+                self.assertEqual(expected, result.content)
+                self.assertEqual(
+                    len(source.splitlines()), len(result.content.splitlines()),
+                )
+                for secret in (
+                    "hunter2secret2026", "sk_live_secret", "triple-secret",
+                    "multiline-secret", "bytes-secret",
+                ):
+                    self.assertNotIn(secret, result.content)
+
+        controls = (
+            'text = f"hello {name}"\n'
+            'doc = """not a secret"""\n'
+            'data = rb"raw bytes"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(controls=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="code.py", content=controls,
+                )
+                self.assertEqual(controls, result.content)
+
+    def test_cr_only_and_other_splitlines_boundaries_keep_line_mapping(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        cr = 'token = """\rsecret-in-cr-file\r"""\r'
+        expected_cr = 'token = """\r[REDACTED]\r"""\r'
+        sliced = "\n".join(cr.splitlines())
+        expected_slice = 'token = """\n[REDACTED]\n"""'
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value, boundary="cr"):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=cr,
+                )
+                self.assertEqual(expected_cr, result.content)
+                self.assertNotIn("secret-in-cr-file", result.content)
+                sliced_result = decide_file_disclosure(
+                    mode,
+                    path="x.py",
+                    content=sliced,
+                    full_content=cr,
+                    line_offset=0,
+                )
+                self.assertEqual(expected_slice, sliced_result.content)
+                self.assertNotIn(
+                    "secret-in-cr-file", sliced_result.content,
+                )
+        self.assertEqual(expected_cr, redact_text(cr))
+
+        form_feed = 'token = """\nsecret\x0cmore\n"""\n'
+        expected_ff = 'token = """\n[REDACTED]\x0c[REDACTED]\n"""\n'
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value, boundary="form-feed"):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=form_feed,
+                )
+                self.assertEqual(expected_ff, result.content)
+                self.assertEqual(
+                    len(form_feed.splitlines()),
+                    len(result.content.splitlines()),
+                )
+                self.assertIn("\x0c", result.content)
+                self.assertNotIn("secret", result.content)
+                self.assertNotIn("more", result.content)
+                self.assertEqual(2, result.content.count('"""'))
+        self.assertEqual(expected_ff, redact_text(form_feed))
+
+    def test_restricted_source_real_data_with_prefixed_and_triple_literals(
+        self,
+    ) -> None:
+        source = (
+            'connection_string = r"Server=db.internal;Database=orders"\n'
+            'redis_url = """\n'
+            "cache.internal:6379\n"
+            '"""\n'
+        )
+        restricted = decide_file_disclosure(
+            DisclosureMode.RESTRICTED, path="src/settings.py", content=source,
+        )
+        self.assertEqual(
+            'connection_string = r"[REDACTED]"\n'
+            'redis_url = """\n'
+            "[REDACTED]\n"
+            '"""\n',
+            restricted.content,
+        )
+        full = decide_file_disclosure(
+            DisclosureMode.FULL, path="src/settings.py", content=source,
+        )
+        self.assertEqual(source, full.content)
+
+
+class StrictUnquotedPhraseRedactionTest(unittest.TestCase):
+    """Issue #56 round 6: unquoted space-containing values go to line end."""
+
+    def test_strict_text_redacts_unquoted_phrase_to_end_of_line(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            "secret: [REDACTED]",
+            redact_text("secret: correct horse battery staple"),
+        )
+        self.assertEqual(
+            "password: [REDACTED]", redact_text("password: my pass phrase"),
+        )
+        self.assertEqual(
+            "password=[REDACTED] user=bob",
+            redact_text("password=abc user=bob"),
+        )
+        self.assertEqual(
+            "password=[REDACTED] token=[REDACTED]",
+            redact_text("password=abc token=xyz"),
+        )
+
+    def test_non_source_file_redacts_unquoted_phrase_both_modes(self) -> None:
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode,
+                    path="deploy/settings.yaml",
+                    content="password: my pass phrase\n",
+                )
+                self.assertEqual("password: [REDACTED]\n", result.content)
+                control = decide_file_disclosure(
+                    mode,
+                    path="config/app.ini",
+                    content="password=abc user=bob\n",
+                )
+                self.assertEqual(
+                    "password=[REDACTED] user=bob\n", control.content,
+                )
+
+
+class MultilineLiteralSameLineRulesTest(unittest.TestCase):
+    """Issue #56 follow-up: marked lines still run the per-line rules."""
+
+    def test_source_same_line_credentials_run_with_multiline_literal(
+        self,
+    ) -> None:
+        source = (
+            'client = Client(api_key="abc123", token="""\n'
+            "secret\n"
+            '""")\n'
+        )
+        expected = (
+            'client = Client(api_key="[REDACTED]", token="""\n'
+            "[REDACTED]\n"
+            '""")\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="src/settings.py", content=source,
+                )
+                self.assertEqual(expected, result.content)
+                self.assertEqual(
+                    len(source.splitlines()), len(result.content.splitlines()),
+                )
+                self.assertNotIn("abc123", result.content)
+                self.assertNotIn("secret", result.content)
+
+    def test_non_source_same_line_credentials_and_token_shapes_run(
+        self,
+    ) -> None:
+        source = (
+            'api_key="abc123"; password="""\n'
+            "secret\n"
+            '"""; token="ghp_abcdefgh12345678"\n'
+        )
+        expected = (
+            'api_key="[REDACTED]"; password="""\n'
+            "[REDACTED]\n"
+            '"""; token="[REDACTED]"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="notes.md", content=source,
+                )
+                self.assertEqual(expected, result.content)
+                self.assertNotIn("abc123", result.content)
+                self.assertNotIn("secret", result.content)
+                self.assertNotIn("ghp_abcdefgh12345678", result.content)
+
+    def test_redact_text_same_line_credentials_run_with_multiline_literal(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            'api_key="[REDACTED]"; password="""\n[REDACTED]\n"""',
+            redact_text('api_key="abc123"; password="""\nsecret\n"""'),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
