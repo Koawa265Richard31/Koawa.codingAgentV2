@@ -572,6 +572,7 @@ def _visible_line(
     in_pem_body: bool,
     mode: DisclosureMode,
     is_source: bool,
+    in_multiline_literal: bool = False,
 ) -> tuple[str, ContentClass]:
     """Apply the shared file-type redaction rule and return the visible line."""
 
@@ -583,10 +584,10 @@ def _visible_line(
         redact_real_data_line,
         redact_source_real_data_line,
         redact_strict_line,
+        split_line_ending,
     )
 
-    body = line.rstrip("\r\n")
-    ending = line[len(body) :]
+    body, ending = split_line_ending(line)
     if not body.strip():
         return line, ContentClass.AUTHORIZED_SOURCE
     if in_pem_body:
@@ -611,7 +612,9 @@ def _visible_line(
         return line, ContentClass.AUTHORIZED_SOURCE
     # Non-source files follow the strict persisted-text policy; restricted
     # mode also redacts real-data values even when the line holds credentials.
-    credential_line = redact_strict_line(line)
+    credential_line = redact_strict_line(
+        line, keep_triple_delimiters=in_multiline_literal,
+    )
     real_line = redact_real_data_line(credential_line)
     if mode is DisclosureMode.RESTRICTED:
         if credential_line != line:
@@ -778,6 +781,7 @@ def decide_file_disclosure(
             in_pem_body=in_pem_body,
             mode=current_mode,
             is_source=is_source,
+            in_multiline_literal=multiline_class is not None,
         )
         if multiline_class == "secret":
             line_class = ContentClass.SECRET

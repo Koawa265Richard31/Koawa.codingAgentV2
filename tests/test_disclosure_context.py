@@ -1948,5 +1948,372 @@ class MultilineLiteralSameLineRulesTest(unittest.TestCase):
         )
 
 
+class UnclosedTripleQuotedStrictValueTest(unittest.TestCase):
+    """Issue #56 follow-up: unclosed triple-quoted values stay strict values."""
+
+    def test_unclosed_triple_quoted_values_are_redacted_in_strict_rule(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        samples = (
+            'password = f"""secret',
+            'password = r"""secret',
+            'password = """',
+        )
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual("password = [REDACTED]", redact_text(text))
+                for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+                    with self.subTest(text=text, mode=mode.value):
+                        result = decide_file_disclosure(
+                            mode, path="notes.md", content=text + "\n",
+                        )
+                        self.assertEqual(
+                            "password = [REDACTED]\n", result.content,
+                        )
+                        self.assertNotIn("secret", result.content)
+
+    def test_closed_triple_quoted_literals_keep_literal_rule(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            'password = """[REDACTED]"""',
+            redact_text('password = """secret"""'),
+        )
+        self.assertEqual(
+            'password = f"""[REDACTED]"""',
+            redact_text('password = f"""secret"""'),
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode,
+                    path="notes.md",
+                    content='password = """secret"""\n',
+                )
+                self.assertEqual(
+                    'password = """[REDACTED]"""\n', result.content,
+                )
+
+        source = (
+            'doc = """not a secret"""\n'
+            'text = f"hello {name}"\n'
+            'data = rb"raw bytes"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(controls=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=source,
+                )
+                self.assertEqual(source, result.content)
+
+
+class ColonPhraseWithFollowingAssignmentTest(unittest.TestCase):
+    """Issue #56 follow-up: type annotations are not English phrases."""
+
+    def test_colon_phrase_is_redacted_without_swallowing_next_key(
+        self,
+    ) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        cases = (
+            (
+                "password: my pass phrase user=bob",
+                "password: [REDACTED] user=bob",
+            ),
+            (
+                "password: my pass phrase = bob",
+                "password: [REDACTED]",
+            ),
+            (
+                "password: my pass phrase, user=bob",
+                "password: [REDACTED], user=bob",
+            ),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                redacted = redact_text(raw)
+                self.assertEqual(expected, redacted)
+                self.assertNotIn("my pass phrase", redacted)
+
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode,
+                    path="deploy/settings.yaml",
+                    content="password: my pass phrase user=bob\n",
+                )
+                self.assertEqual(
+                    "password: [REDACTED] user=bob\n", result.content,
+                )
+                self.assertNotIn("my pass phrase", result.content)
+
+    def test_real_type_annotations_still_redact_after_equals(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            'token: str = "[REDACTED]"',
+            redact_text('token: str = "abc"'),
+        )
+        self.assertEqual(
+            "timeout: int = 30", redact_text("timeout: int = 30"),
+        )
+        self.assertEqual(
+            "api_key: str | None = [REDACTED]",
+            redact_text("api_key: str | None = None"),
+        )
+        self.assertEqual(
+            'password: dict[str, int] = "[REDACTED]"',
+            redact_text('password: dict[str, int] = "x"'),
+        )
+        self.assertEqual(
+            "password=[REDACTED] user=bob",
+            redact_text("password=abc user=bob"),
+        )
+
+        source = (
+            'token: str = "abc"\n'
+            "timeout: int = 30\n"
+            'api_key: str | None = "x"\n'
+            'password: Optional[Path] = "y"\n'
+        )
+        expected = (
+            'token: str = "[REDACTED]"\n'
+            "timeout: int = 30\n"
+            'api_key: str | None = "[REDACTED]"\n'
+            'password: Optional[Path] = "[REDACTED]"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(source=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=source,
+                )
+                self.assertEqual(expected, result.content)
+
+
+class SourceIdentifierNotCredentialKeyTest(unittest.TestCase):
+    """Issue #56 follow-up: ordinary identifier suffixes stay untouched."""
+
+    IDENTIFIERS = (
+        "token_count = 5",
+        'secret_name = "prod"',
+        'api_key_env = "WIRE_TEST_KEY"',
+        'token_type = "Bearer"',
+        "password_length = 12",
+        'api_key_header = "X-API-Key"',
+    )
+
+    def test_identifier_suffixes_are_unchanged_in_source(self) -> None:
+        source = "\n".join(self.IDENTIFIERS) + "\n"
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=source,
+                )
+                self.assertEqual(source, result.content)
+
+    def test_boundary_keys_and_real_literals_still_redacted(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        self.assertEqual(
+            "_password=[REDACTED]", redact_text("_password=hunter2"),
+        )
+        for key in (
+            "_secret_key", "secret_key_", "secret_", "-password",
+            "_api_key_", "__token__", "secret_key_prod",
+        ):
+            with self.subTest(key=key):
+                redacted = redact_text(f"{key}=topsecret")
+                self.assertNotIn("topsecret", redacted)
+                self.assertIn("[REDACTED]", redacted)
+
+        source = (
+            'self._password = "hunter2"\n'
+            '_secret_key = "abc"\n'
+            'secret_ = "abc"\n'
+            '-password = "abc"\n'
+            'password = "hunter2secret2026"\n'
+            'api_key = "sk_live_abc"\n'
+        )
+        expected = (
+            'self._password = "[REDACTED]"\n'
+            '_secret_key = "[REDACTED]"\n'
+            'secret_ = "[REDACTED]"\n'
+            '-password = "[REDACTED]"\n'
+            'password = "[REDACTED]"\n'
+            'api_key = "[REDACTED]"\n'
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(source=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content=source,
+                )
+                self.assertEqual(expected, result.content)
+
+
+class SharedKeySyntaxAlignmentTest(unittest.TestCase):
+    """Issue #56 follow-up: text/file and JSON share one key syntax."""
+
+    def test_dotted_keys_agree_between_text_files_and_json(self) -> None:
+        from koawa_agent_v2.recovery.redaction import (
+            redact_arguments_json,
+            redact_text,
+        )
+
+        self.assertEqual(
+            "api_key_v2.0=[REDACTED]",
+            redact_text("api_key_v2.0=topsecret"),
+        )
+        self.assertEqual(
+            "provider.api_key=[REDACTED]",
+            redact_text("provider.api_key=topsecret"),
+        )
+        self.assertEqual(
+            '{"api_key_v2.0":"[REDACTED]"}',
+            redact_arguments_json('{"api_key_v2.0": "topsecret"}'),
+        )
+        self.assertEqual(
+            '{"provider.api_key":"[REDACTED]"}',
+            redact_arguments_json('{"provider.api_key": "topsecret"}'),
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            for key in ("api_key_v2.0", "provider.api_key"):
+                with self.subTest(mode=mode.value, key=key):
+                    result = decide_file_disclosure(
+                        mode,
+                        path="config/prod.ini",
+                        content=f"{key}: topsecret\n",
+                    )
+                    self.assertEqual(
+                        f"{key}: [REDACTED]\n", result.content,
+                    )
+
+    def test_shared_vocabulary_variants_agree_across_rules(self) -> None:
+        from koawa_agent_v2.recovery.redaction import (
+            _SENSITIVE_KEY,
+            _SENSITIVE_WORDS,
+            redact_arguments_json,
+            redact_text,
+        )
+
+        terms: list[str] = []
+        for alternative in _SENSITIVE_WORDS.split("|"):
+            base = alternative.replace("[_-]?", "_").replace("?", "")
+            terms.append(base)
+            if base.endswith("s"):
+                terms.append(base[:-1])
+        variants = []
+        for term in dict.fromkeys(terms):
+            variants.extend((
+                term,
+                f"_{term}",
+                f"{term}_",
+                f"prefix_{term}",
+                f"{term}_suffix",
+                f"provider.{term}",
+                f"{term}.v2",
+                f"pre-{term}-post",
+            ))
+        self.assertTrue(variants)
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertIsNotNone(_SENSITIVE_KEY.search(variant))
+                text_result = redact_text(f"{variant}=topsecret")
+                json_result = redact_arguments_json(
+                    json.dumps({variant: "topsecret"}),
+                )
+                text_redacted = (
+                    "topsecret" not in text_result
+                    and "[REDACTED]" in text_result
+                )
+                json_redacted = (
+                    "topsecret" not in json_result
+                    and "[REDACTED]" in json_result
+                )
+                self.assertTrue(text_redacted)
+                self.assertEqual(text_redacted, json_redacted)
+                for mode in (
+                    DisclosureMode.FULL, DisclosureMode.RESTRICTED,
+                ):
+                    file_result = decide_file_disclosure(
+                        mode,
+                        path="config/prod.ini",
+                        content=f"{variant}: topsecret\n",
+                    )
+                    self.assertNotIn("topsecret", file_result.content)
+                    self.assertIn("[REDACTED]", file_result.content)
+
+
+class PemBoundaryLineEndingTest(unittest.TestCase):
+    """Issue #56 follow-up: PEM body lines keep their original ending."""
+
+    def test_form_feed_boundary_keeps_line_count(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        content = (
+            "-----BEGIN RSA PRIVATE KEY-----\x0c"
+            "ABCSECRET\x0c"
+            "-----END RSA PRIVATE KEY-----\x0c"
+        )
+        expected = (
+            "-----BEGIN RSA PRIVATE KEY-----\x0c"
+            "[REDACTED]\x0c"
+            "-----END RSA PRIVATE KEY-----\x0c"
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="notes.md", content=content,
+                )
+                self.assertEqual(expected, result.content)
+                self.assertEqual(
+                    len(content.splitlines()),
+                    len(result.content.splitlines()),
+                )
+                self.assertNotIn("ABCSECRET", result.content)
+        self.assertEqual(expected, redact_text(content))
+        self.assertEqual(
+            len(content.splitlines()),
+            len(redact_text(content).splitlines()),
+        )
+
+
+class RealDataRedactedResidualTest(unittest.TestCase):
+    """Issue #56 follow-up: residual text after [REDACTED] is replaced too."""
+
+    def test_residual_after_real_data_marker_is_redacted(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_real_data_line
+
+        self.assertEqual(
+            "DATABASE_URL=[REDACTED]",
+            redact_real_data_line("DATABASE_URL=[REDACTED] secret"),
+        )
+        self.assertEqual(
+            "DATABASE_URL=[REDACTED]",
+            redact_real_data_line("DATABASE_URL=[REDACTED] secret more"),
+        )
+        self.assertEqual(
+            "DATABASE_URL=[REDACTED]",
+            redact_real_data_line("DATABASE_URL=[REDACTED]"),
+        )
+        result = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="config/app.ini",
+            content="DATABASE_URL=[REDACTED] secret\n",
+        )
+        self.assertEqual("DATABASE_URL=[REDACTED]\n", result.content)
+        self.assertNotIn("secret", result.content)
+
+        yaml_result = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="config/settings.yaml",
+            content='"database_url": "[REDACTED] secret"\n',
+        )
+        self.assertEqual(
+            '"database_url": "[REDACTED]"\n', yaml_result.content,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

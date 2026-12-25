@@ -72,10 +72,14 @@ _SOURCE_SENSITIVE_WORDS = (
     r"|token"
     r"|credentials?"
     r"|authorizations?"
-    r"|pgpassword|mysql_pwd"
+    r"|aws_secret_access_key|pgpassword|mysql_pwd"
 )
+# JSON keys and strict text/file keys share one boundary character class:
+# underscore, hyphen and dot segments (``provider.api_key``,
+# ``api_key_v2.0``).
+_KEY_BOUNDARY = r"[._-]"
 _SENSITIVE_KEY = re.compile(
-    rf"(?:^|[_-])(?:{_SENSITIVE_WORDS})(?:$|[_-])",
+    rf"(?:^|{_KEY_BOUNDARY})(?:{_SENSITIVE_WORDS})(?:$|{_KEY_BOUNDARY})",
     re.IGNORECASE,
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
@@ -94,16 +98,28 @@ _ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)"
     r"\s*([:=])\s*([^\s,;]+)"
 )
-_KEY_PREFIX = r"[_-]*(?:[a-z0-9]+[_-]+)*"
-_KEY_SUFFIX = r"(?:[_-]+[a-z0-9]+)*[_-]*"
+# Strict/non-source key body: the full key token around a sensitive segment,
+# using the same boundary characters as ``_SENSITIVE_KEY``.
+_KEY_PREFIX = r"[._-]*(?:[a-z0-9]+[._-]+)*"
+_KEY_SUFFIX = r"(?:[._-]+[a-z0-9]+)*[._-]*"
 _CREDENTIAL_KEY_BODY = (
     rf"{_KEY_PREFIX}(?:{_SENSITIVE_WORDS}){_KEY_SUFFIX}"
 )
+# Source files keep identifiers untouched: a credential key only allows
+# underscore/hyphen boundary characters around the credential word, never
+# an ordinary English suffix (``token_count``, ``api_key_env``, ...).
+_SOURCE_KEY_PREFIX = r"[_-]*(?:[a-z0-9]+[_-]+)*"
+_SOURCE_KEY_SUFFIX = r"[_-]*"
 _SOURCE_CREDENTIAL_KEY_BODY = (
-    rf"{_KEY_PREFIX}(?:{_SOURCE_SENSITIVE_WORDS}){_KEY_SUFFIX}"
+    rf"{_SOURCE_KEY_PREFIX}(?:{_SOURCE_SENSITIVE_WORDS}){_SOURCE_KEY_SUFFIX}"
 )
-# Type annotations allowed between ``key:`` and ``=`` in source files.
-_TYPE_EXPR = r"[A-Za-z_][A-Za-z0-9_.\[\], |<>]*?(?=\s*=)"
+# Type annotations allowed between ``key:`` and ``=`` in source files: real
+# type syntax only (names, dotted names, brackets/angle args and unions), not
+# an ordinary multi-word phrase.
+_TYPE_NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+_TYPE_ARGS = r"""[A-Za-z0-9_.,\s\[\]<>|"']*"""
+_TYPE_ATOM = rf"{_TYPE_NAME}(?:\[{_TYPE_ARGS}\]|<{_TYPE_ARGS}>)?"
+_TYPE_EXPR = rf"{_TYPE_ATOM}(?:\s*\|\s*{_TYPE_ATOM})*"
 _CREDENTIAL_SEP = (
     r"\s*(?:"
     r":=\s*"
@@ -130,23 +146,43 @@ _NUMERIC_LITERAL = (
     r"(?![A-Za-z0-9_])"
 )
 _TRIPLE_QUOTE_START = "(?:[rRuUbBfF]{1,2})?(?:\"\"\"|''')"
-_STRICT_WORD = rf"(?!{_TRIPLE_QUOTE_START})[^\s,;]+"
-_NEXT_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_.-]*\s*(?:=(?!=)|:(?!//))"
-_STRICT_TOKEN = (
-    rf"{_STRICT_WORD}(?:[ \t]+(?!{_NEXT_ASSIGNMENT}){_STRICT_WORD})*"
+_NEXT_ASSIGNMENT = (
+    rf"(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=(?!=)|:(?!//))"
+    rf"|(?:{_SENSITIVE_WORDS})\s*(?:=(?!=)|:(?!//)))"
 )
-_STRICT_VALUE = (
-    rf"(?P<value>{_QUOTED_STRING}|\[REDACTED\]|{_STRICT_TOKEN})"
+
+
+def _compile_strict_patterns(
+    *, keep_triple_delimiters: bool,
+) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    # Inside a multi-line literal, the bare ``"""`` / ``'''`` delimiter after
+    # a key must stay in place; everywhere else an unclosed triple-quoted
+    # value is still a strict value and is redacted to the end of the line.
+    word = (
+        rf"(?!{_TRIPLE_QUOTE_START})[^\s,;]+"
+        if keep_triple_delimiters
+        else r"[^\s,;]+"
+    )
+    phrase = rf"{word}(?:[ \t]+(?!{_NEXT_ASSIGNMENT}){word})*"
+    value = rf"(?P<value>{_QUOTED_STRING}|\[REDACTED\]|{phrase})"
+    quoted = re.compile(
+        rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+        rf"""(?P=keyquote){_CREDENTIAL_SEP}{value}"""
+    )
+    bare = re.compile(
+        rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+        rf"""{_CREDENTIAL_SEP}{value}"""
+    )
+    return quoted, bare
+
+
+_QUOTED_CREDENTIAL, _BARE_CREDENTIAL = _compile_strict_patterns(
+    keep_triple_delimiters=False,
+)
+_QUOTED_CREDENTIAL_MULTILINE, _BARE_CREDENTIAL_MULTILINE = (
+    _compile_strict_patterns(keep_triple_delimiters=True)
 )
 _LITERAL_VALUE = rf"(?P<value>{_QUOTED_STRING}|{_NUMERIC_LITERAL})"
-_QUOTED_CREDENTIAL = re.compile(
-    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
-    rf"""(?P=keyquote){_CREDENTIAL_SEP}{_STRICT_VALUE}"""
-)
-_BARE_CREDENTIAL = re.compile(
-    rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
-    rf"""{_CREDENTIAL_SEP}{_STRICT_VALUE}"""
-)
 _SOURCE_QUOTED_CREDENTIAL = re.compile(
     rf"""(?ix)(?P<keyquote>["'])(?P<key>{_SOURCE_CREDENTIAL_KEY_BODY})"""
     rf"""(?P=keyquote){_CREDENTIAL_SEP}{_LITERAL_VALUE}"""
@@ -160,7 +196,7 @@ _REAL_DATA_KEY_BODY = (
     r"mongo(?:db)?_uri|pgpassword|mysql_pwd|aws_secret_access_key"
 )
 _REAL_DATA_VALUE = (
-    r"""(?P<value>\[REDACTED\](?=$|[\s,;)}])"""
+    r"""(?P<value>\[REDACTED\](?:[ \t]+[^\s,;)}]+)*(?=$|[\s,;)}])"""
     rf"""|{_QUOTED_STRING}"""
     r"|\[REDACTED\][^\s,;)}]*"
     r"|[^\s,;)}\]]+)"
@@ -380,12 +416,24 @@ def redact_source_real_data_line(line: str) -> str:
     return redacted
 
 
-def redact_strict_line(line: str) -> str:
-    """Apply the strict rule: every value after a credential key is replaced."""
+def redact_strict_line(
+    line: str, *, keep_triple_delimiters: bool = False,
+) -> str:
+    """Apply the strict rule: every value after a credential key is replaced.
 
+    ``keep_triple_delimiters`` is set for lines that belong to a multi-line
+    sensitive literal whose body was already redacted; it keeps the bare
+    ``\"\"\"`` / ``'''`` opening delimiter from being treated as a value.
+    """
+
+    quoted, bare = (
+        (_QUOTED_CREDENTIAL_MULTILINE, _BARE_CREDENTIAL_MULTILINE)
+        if keep_triple_delimiters
+        else (_QUOTED_CREDENTIAL, _BARE_CREDENTIAL)
+    )
     redacted = _apply_token_shapes(line)
-    redacted = _replace_value(_QUOTED_CREDENTIAL, redacted, strict=True)
-    redacted = _replace_value(_BARE_CREDENTIAL, redacted, strict=True)
+    redacted = _replace_value(quoted, redacted, strict=True)
+    redacted = _replace_value(bare, redacted, strict=True)
     return _replace_inline_pem(redacted)
 
 
@@ -500,18 +548,22 @@ def redact_text(value: str) -> str:
 
     redacted = _BEARER.sub(REDACTED, value)
     redacted = _OPENAI_KEY.sub(REDACTED, redacted)
-    redacted, _ = redact_multiline_literals(
+    redacted, multiline_touched = redact_multiline_literals(
         redacted, source=False, restricted=False,
     )
     lines = redacted.splitlines(keepends=True)
     flags = pem_block_flags(lines)
     output: list[str] = []
-    for line, in_pem_body in zip(lines, flags):
+    for index, (line, in_pem_body) in enumerate(zip(lines, flags)):
         if in_pem_body:
-            ending = line[len(line.rstrip("\r\n")) :]
+            _, ending = split_line_ending(line)
             output.append(REDACTED + ending)
         else:
-            output.append(redact_strict_line(line))
+            output.append(
+                redact_strict_line(
+                    line, keep_triple_delimiters=index in multiline_touched,
+                )
+            )
     return "".join(output) if output else ""
 
 
