@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..authorization.policy import Decision
+from ..disclosure import DEFAULT_DISCLOSURE_MODE, DisclosureMode
 from ..control.durable_json import (
     CONFIG_READ_V1,
     INSTRUCTION_MAX_UTF8_BYTES,
@@ -161,6 +162,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         "workspace_mode",
         "user_trust_mounts",
         "workspace_write",
+        "disclosure_mode",
     }
     unknown = set(document) - allowed
     if unknown:
@@ -203,6 +205,13 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         _parse_workspace_mode(document["workspace_mode"])
         if "workspace_mode" in document
         else None
+    )
+    # 缺失 = full（保持升级前行为，受限模式是用户主动选择）；显式 null 非法。
+    disclosure_mode_explicit = "disclosure_mode" in document
+    disclosure_mode = (
+        _parse_disclosure_mode(document["disclosure_mode"])
+        if disclosure_mode_explicit
+        else DEFAULT_DISCLOSURE_MODE
     )
     read_only = workspace_mode is WorkspaceMode.READ_ONLY
     # read_only 档位不运行测试、不需要沙箱：两节可整体省略；其它档位保持
@@ -316,6 +325,8 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         workspace_mode=workspace_mode,
         user_trust_mounts=user_trust_mounts,
         workspace_write=workspace_write,
+        disclosure_mode=disclosure_mode,
+        disclosure_mode_explicit=disclosure_mode_explicit,
     )
 
 
@@ -342,6 +353,20 @@ def _parse_workspace_mode(value: Any) -> WorkspaceMode:
         return WorkspaceMode(value)
     except ValueError:
         raise RuntimeConfigError("invalid_workspace_mode") from None
+
+
+def _parse_disclosure_mode(value: Any) -> DisclosureMode:
+    """配置边界的披露模式解析：只接受 full / restricted 两个精确字符串。
+
+    调用方负责区分“缺失”（默认 full）。null、布尔、数字、容器、
+    未知字符串与大小写变体一律拒绝，错误码固定且不回显原值。
+    """
+    if not isinstance(value, str):
+        raise RuntimeConfigError("invalid_disclosure_mode")
+    try:
+        return DisclosureMode(value)
+    except ValueError:
+        raise RuntimeConfigError("invalid_disclosure_mode") from None
 
 
 def _parse_user_trust_mounts(value: Any) -> tuple[str, ...]:

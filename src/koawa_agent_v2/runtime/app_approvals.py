@@ -14,6 +14,7 @@ from ..authorization.approval_service import (
     ApprovalRecord,
     ApprovalStatus,
 )
+from ..disclosure import DisclosureMode
 from ..errors import AgentError
 from ..mcp.activation import McpActivationError
 from ..sandbox.runtime import DockerSandboxDoctor
@@ -229,6 +230,11 @@ class ApprovalCommands:
                 )
         else:
             checks["docker"] = _check(True, "host runner configured")
+        if (
+            not self.config.disclosure_mode_explicit
+            and self.config.disclosure_mode is DisclosureMode.FULL
+        ):
+            checks["disclosure_mode"] = _check(True, "未设置,按 full")
         return CommandOutcome(
             all(item["ok"] for item in checks.values()), "doctor", checks,
         )

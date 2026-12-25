@@ -21,6 +21,11 @@ from ..context.budget import ContextBudget
 from ..context.retrieval import ContextRetriever
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
+from ..disclosure import (
+    DEFAULT_DISCLOSURE_MODE,
+    DisclosureMode,
+    DisclosureRecipient,
+)
 from ..ledger import ToolLedgerStore
 from ..context.index import RepositoryIndex
 from ..telemetry.trace import BestEffortTraceSink, TraceProbe, TraceStore
@@ -46,9 +51,19 @@ class UnifiedResult:
 class UnifiedAgentRuntime:
     """Compose the D1–D15 slices into one runnable durable task flow."""
 
-    def __init__(self, *, db: Path, repo: Path) -> None:
+    def __init__(
+        self, *, db: Path, repo: Path,
+        disclosure_mode: DisclosureMode = DEFAULT_DISCLOSURE_MODE,
+        recipient: DisclosureRecipient | None = None,
+    ) -> None:
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self.repo = Path(repo)
         self.db = Path(db)
+        self.disclosure_mode = disclosure_mode
+        self.recipient = recipient
         self.store = SqliteEventStore(self.db)
         self.runtime = ThreadRuntime(self.store, actor="unified")
         self.ledger = ToolLedgerStore(self.store)
@@ -175,6 +190,8 @@ class UnifiedAgentRuntime:
             thread.thread_id,
             goal,
             expected_thread_version=thread.version,
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
         )
         running = self.runtime.start_turn(queued.turn_id, queued.version)
         if running.current_run_id is None:

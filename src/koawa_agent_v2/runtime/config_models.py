@@ -26,6 +26,12 @@ from typing import Any, Mapping
 
 from ..authorization.policy import Decision, PolicyError, origin_from_url
 from ..control.durable_json import validate_runtime_ingress
+from ..disclosure import (
+    DEFAULT_DISCLOSURE_MODE,
+    DisclosureMode,
+    DisclosureRecipient,
+    recipient_from_provider,
+)
 from ..mode_names import WorkspaceMode
 from ..model.openai_client import ReasoningEffort, reasoning_family
 from ..workspace.task_grant_rules import (
@@ -1117,8 +1123,19 @@ class RuntimeConfig:
     user_trust_mounts: tuple[str, ...] = ()
     # workspace_write 档位声明块；None = 未声明（选中该档时装配层拒绝）。
     workspace_write: WorkspaceWriteConfig | None = None
+    # 模型披露模式（full / restricted），与工作区档位相互独立。缺省（旧配置
+    # 未写此项）= full（保持升级前行为）；restricted 由用户主动选择：历史记录
+    # 和摘要只复用既有授权与当前许可的交集，旧数据不会自动获得全量披露权限。
+    disclosure_mode: DisclosureMode = DEFAULT_DISCLOSURE_MODE
+    # 配置文件里是否显式写了 disclosure_mode；False = 缺省走 full（doctor
+    # 据此输出提示）。
+    disclosure_mode_explicit: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.disclosure_mode, DisclosureMode):
+            raise RuntimeConfigError("invalid_disclosure_mode")
+        if not isinstance(self.disclosure_mode_explicit, bool):
+            raise RuntimeConfigError("invalid_disclosure_mode")
         if self.workspace_mode is not None and not isinstance(
             self.workspace_mode, WorkspaceMode
         ):
@@ -1331,6 +1348,12 @@ class RuntimeConfig:
             "budget_action_limits",
             tuple(sorted(self.budget_action_limits, key=lambda pair: pair[0])),
         )
+
+    @property
+    def disclosure_recipient(self) -> DisclosureRecipient:
+        """The actual model recipient for this configuration (no credentials)."""
+
+        return recipient_from_provider(self.provider)
 
     def __repr__(self) -> str:
         return (

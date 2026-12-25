@@ -245,6 +245,8 @@ def build_delegation(
     build_worker=None,
     child_workspace=None,
     snapshot_root=None,
+    disclosure_mode=None,
+    recipient=None,
 ) -> ThreadDelegationRuntime:
     """构造线程级委派运行时；不签发 Agent、不产生任何事件。
 
@@ -258,6 +260,8 @@ def build_delegation(
     if control is None:
         raise TypeError("control must be AgentControlPlane")
     del build_worker, child_workspace
+    from ..disclosure import DEFAULT_DISCLOSURE_MODE
+
     return ThreadDelegationRuntime(
         control,
         runtime,
@@ -266,6 +270,12 @@ def build_delegation(
         model=model,
         max_in_flight=max_in_flight,
         snapshot_root=snapshot_root,
+        disclosure_mode=(
+            DEFAULT_DISCLOSURE_MODE
+            if disclosure_mode is None
+            else disclosure_mode
+        ),
+        recipient=recipient,
     )
 
 

@@ -17,6 +17,7 @@ import re
 import hashlib
 import os
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
@@ -26,6 +27,17 @@ from ..control.durable_json import (
     USER_INPUT_MAX_UTF8_BYTES,
     CanonicalTextError,
     canonicalize_text,
+)
+from ..disclosure import (
+    ContentClass,
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    intersect_disclosure_modes,
+    recorded_disclosure_mode,
+    recorded_recipient,
+    reuse_recorded_decision,
 )
 from ..recovery.redaction import redact_text
 from ..model.protocol import (
@@ -101,12 +113,63 @@ class SessionHistoryLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class SummaryRecord:
+    """Persisted cross-turn summary with the disclosure mode that made it."""
+
+    text: str
+    # None = legacy record without a recorded producing mode (unknown
+    # provenance: withheld in restricted mode, never upgraded to full).
+    disclosure_mode: DisclosureMode | None = None
+    # Recipient the summary was produced for; None = legacy record without a
+    # recorded recipient (also unknown provenance on reuse).
+    recipient: DisclosureRecipient | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("summary text must be non-empty text")
+        if self.disclosure_mode is not None and not isinstance(
+            self.disclosure_mode, DisclosureMode
+        ):
+            raise TypeError("disclosure_mode must be DisclosureMode or None")
+        if self.recipient is not None and not isinstance(
+            self.recipient, DisclosureRecipient
+        ):
+            raise TypeError("recipient must be DisclosureRecipient or None")
+
+    def document(self) -> dict[str, object]:
+        document: dict[str, object] = {
+            "text": self.text,
+            "disclosure_mode": (
+                None if self.disclosure_mode is None else self.disclosure_mode.value
+            ),
+        }
+        if self.recipient is not None:
+            document["recipient"] = self.recipient.to_document()
+        return document
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, object]) -> "SummaryRecord":
+        if not isinstance(document, Mapping):
+            raise ValueError("summary record must be a mapping")
+        text = document.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("summary text must be non-empty text")
+        return cls(
+            text=text,
+            disclosure_mode=recorded_disclosure_mode(document),
+            recipient=recorded_recipient(document),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CompactionResult:
     """Authoritative projection plus an optional untrusted model summary."""
 
     authoritative: str
     summary: str | None = None
     dropped: tuple[SessionTurn, ...] = ()
+    disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED
+    recipient: DisclosureRecipient | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.authoritative, str) or not self.authoritative.strip():
@@ -115,6 +178,12 @@ class CompactionResult:
             not isinstance(self.summary, str) or not self.summary.strip()
         ):
             raise ValueError("summary must be non-empty text or None")
+        if not isinstance(self.disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if self.recipient is not None and not isinstance(
+            self.recipient, DisclosureRecipient
+        ):
+            raise TypeError("recipient must be DisclosureRecipient or None")
 
 
 class SessionHistory:
@@ -137,6 +206,11 @@ class SessionHistory:
         memory: MemoryConfig | None = None,
         plan_projection: Callable[[], str] | None = None,
         project_note: str | None = None,
+        # The projection object itself defaults to full legacy behaviour;
+        # production paths pass RuntimeConfig.disclosure_mode (full when the
+        # config omits it).
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("provider must be non-empty")
@@ -152,6 +226,10 @@ class SessionHistory:
             not isinstance(project_note, str) or not project_note.strip()
         ):
             raise TypeError("project_note must be non-empty text or None")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self._provider = provider
         self._limits = limits or SessionHistoryLimits()
         self._summarize = summarize
@@ -159,9 +237,14 @@ class SessionHistory:
         self._memory = memory or MemoryConfig()
         self._plan_projection = plan_projection
         self._project_note = project_note
+        self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
         self._turns: list[SessionTurn] = []
+        self._turn_modes: list[DisclosureMode | None] = []
+        self._turn_recipients: list[DisclosureRecipient | None] = []
+        self._turn_recipient_known: list[bool] = []
         self._compacted: list[CompactionResult] = []
-        self._preloaded_summaries: list[str] = []
+        self._preloaded_summaries: list[SummaryRecord] = []
         self._preloaded_used: int = 0
         self._compacted_up_to = 0
         # D23 §7 journal reminder state (turns since last successful journal).
@@ -193,6 +276,10 @@ class SessionHistory:
         return self._limits
 
     @property
+    def disclosure_mode(self) -> DisclosureMode:
+        return self._disclosure_mode
+
+    @property
     def turn_count(self) -> int:
         return len(self._turns)
 
@@ -200,16 +287,29 @@ class SessionHistory:
     def turns(self) -> tuple[SessionTurn, ...]:
         return tuple(self._turns)
 
-    def preload_summaries(self, summaries: Sequence[str]) -> None:
+    def preload_summaries(
+        self, summaries: Sequence[str | SummaryRecord | Mapping[str, object]]
+    ) -> None:
         """D13-D23-005: seed persisted cross-turn summaries (oldest first).
 
         maybe_compact consumes them positionally instead of re-calling the
         summary model after a restart.  Extra preloads beyond regenerated
-        blocks are ignored.
+        blocks are ignored.  Legacy plain strings carry no mode and are
+        treated as restricted records.
         """
-        for text in summaries:
-            if isinstance(text, str) and text.strip():
-                self._preloaded_summaries.append(text)
+        for item in summaries:
+            if isinstance(item, SummaryRecord):
+                self._preloaded_summaries.append(item)
+            elif isinstance(item, str):
+                if item.strip():
+                    self._preloaded_summaries.append(SummaryRecord(item, None))
+            elif isinstance(item, Mapping):
+                try:
+                    self._preloaded_summaries.append(
+                        SummaryRecord.from_document(item)
+                    )
+                except ValueError:
+                    continue
 
     def export_summaries(self) -> tuple[str, ...]:
         """Persisted-summary export for the session marker (D13-D23-005)."""
@@ -217,16 +317,92 @@ class SessionHistory:
             block.summary for block in self._compacted if block.summary is not None
         )
 
-    def append(self, turn: SessionTurn) -> None:
+    def export_summary_records(self) -> tuple[SummaryRecord, ...]:
+        """Summary texts together with their producing mode and recipient."""
+        return tuple(
+            SummaryRecord(block.summary, block.disclosure_mode, block.recipient)
+            for block in self._compacted
+            if block.summary is not None
+        )
+
+    def export_summary_modes(self) -> tuple[DisclosureMode, ...]:
+        return tuple(record.disclosure_mode for record in self.export_summary_records())
+
+    def _reuse_decision(
+        self,
+        produced_mode: DisclosureMode | None,
+        purpose: DisclosurePurpose,
+        source: DisclosureSource,
+        *,
+        bound_recipient: DisclosureRecipient | None = None,
+        recipient_known: bool = True,
+    ):
+        if self._recipient is None and bound_recipient is not None:
+            # Without an actual recipient this projection cannot verify a
+            # recorded recipient: treat it as unknown provenance (restricted
+            # withholds, full allows legacy content) instead of trusting it.
+            bound_recipient = None
+            recipient_known = False
+        record = (
+            None
+            if produced_mode is None
+            else {"disclosure_mode": produced_mode.value}
+        )
+        return reuse_recorded_decision(
+            record,
+            self._disclosure_mode,
+            content_class=ContentClass.DERIVED_CONTENT,
+            purpose=purpose,
+            source=source,
+            recipient=self._recipient,
+            bound_recipient=bound_recipient,
+            recipient_known=recipient_known,
+        )
+
+    def _turn_provenance(self, index: int):
+        produced = (
+            self._turn_modes[index]
+            if index < len(self._turn_modes)
+            else DisclosureMode.RESTRICTED
+        )
+        recipient = (
+            self._turn_recipients[index]
+            if index < len(self._turn_recipients)
+            else None
+        )
+        known = (
+            self._turn_recipient_known[index]
+            if index < len(self._turn_recipient_known)
+            else False
+        )
+        return produced, recipient, known
+
+    def append(
+        self, turn: SessionTurn, *,
+        disclosure_mode: DisclosureMode | None = None,
+        recipient: DisclosureRecipient | None = None,
+        recipient_known: bool = True,
+    ) -> None:
         """Append one turn whose user text is canonicalized at the entry point.
 
         The in-process history therefore stores the same canonical
         (redacted/NFC/LF) user_input that the durable turn event carries, so a
         same-process second turn and a restart via SessionHistory.from_thread
         produce identical model context (contract §6.4).
+        ``recipient`` is the producing recipient; when omitted the in-memory
+        turn is treated as not recipient-bound unless the caller marks the
+        provenance unknown with ``recipient_known=False``.
         """
         if not isinstance(turn, SessionTurn):
             raise TypeError("turn must be SessionTurn")
+        if disclosure_mode is not None and not isinstance(
+            disclosure_mode, DisclosureMode
+        ):
+            raise TypeError("disclosure_mode must be DisclosureMode or None")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
+        if not isinstance(recipient_known, bool):
+            raise TypeError("recipient_known must be bool")
         try:
             canon = canonicalize_text(
                 turn.user_input,
@@ -240,6 +416,9 @@ class SessionHistory:
         if canon.value != turn.user_input:
             turn = replace(turn, user_input=canon.value)
         self._turns.append(turn)
+        self._turn_modes.append(disclosure_mode)
+        self._turn_recipients.append(recipient)
+        self._turn_recipient_known.append(recipient_known)
         # D23 §7.1: track new changed files for the journal reminder.
         self._journal_changed_files.update(turn.changed_files)
 
@@ -264,29 +443,80 @@ class SessionHistory:
         new_dropped = dropped[self._compacted_up_to :]
         if len(new_dropped) < self._limits.compact_min_turns:
             return tuple(self._compacted)
-        summary: str | None = None
+        allowed_turns: list[bool] = []
+        participating_modes: list[DisclosureMode | None] = []
+        for index, _turn in enumerate(new_dropped, start=self._compacted_up_to):
+            produced, recipient, recipient_known = self._turn_provenance(index)
+            decision = self._reuse_decision(
+                produced,
+                DisclosurePurpose.HISTORY_REUSE,
+                DisclosureSource.HISTORY,
+                bound_recipient=recipient,
+                recipient_known=recipient_known,
+            )
+            allowed_turns.append(decision.allowed_body)
+            if decision.allowed_body:
+                participating_modes.append(produced)
+        summary_record: SummaryRecord | None = None
         if self._summarize is not None:
             # D13-D23-005: replay a persisted summary for the same block
-            # position before paying for a new model call.
+            # position before paying for a new model call.  A summary made
+            # under full mode is not reused when the current mode is
+            # restricted; a restricted summary stays restricted.
             if self._preloaded_summaries and self._preloaded_used < len(
                 self._preloaded_summaries
             ):
-                summary = self._preloaded_summaries[self._preloaded_used]
+                record = self._preloaded_summaries[self._preloaded_used]
                 self._preloaded_used += 1
-            else:
-                transcript = "\n".join(
-                    f"user: {turn.user_input}\nagent: {turn.final_text or ''}"
-                    for turn in new_dropped
+                decision = self._reuse_decision(
+                    record.disclosure_mode,
+                    DisclosurePurpose.SUMMARY_REUSE,
+                    DisclosureSource.SUMMARY,
+                    bound_recipient=record.recipient,
+                    recipient_known=record.recipient is not None,
                 )
-                try:
-                    summary = self._summarize(transcript)
-                except Exception:
-                    summary = None  # failure path: authoritative projection still usable
-        authoritative = _authoritative_projection(new_dropped)
+                if decision.allowed_body:
+                    summary_record = SummaryRecord(
+                        record.text, decision.mode, record.recipient,
+                    )
+            if summary_record is None:
+                lines: list[str] = []
+                for turn, allowed in zip(new_dropped, allowed_turns):
+                    if not allowed:
+                        continue
+                    lines.append(
+                        f"user: {turn.user_input}\nagent: {turn.final_text or ''}"
+                    )
+                if lines:
+                    try:
+                        summary_text = self._summarize("\n".join(lines))
+                    except Exception:
+                        summary_text = None  # failure path: projection stays usable
+                    if isinstance(summary_text, str) and summary_text.strip():
+                        # The new summary inherits the intersection of the
+                        # participating turns' producing modes (unknown =
+                        # restricted); a restricted turn never yields a
+                        # full-origin summary.
+                        summary_record = SummaryRecord(
+                            summary_text,
+                            intersect_disclosure_modes(*participating_modes),
+                            self._recipient,
+                        )
+        authoritative = _authoritative_projection(
+            new_dropped, allowed=allowed_turns,
+        )
         result = CompactionResult(
             authoritative=authoritative,
-            summary=summary,
+            summary=None if summary_record is None else summary_record.text,
             dropped=tuple(new_dropped),
+            disclosure_mode=(
+                self._disclosure_mode
+                if summary_record is None
+                else summary_record.disclosure_mode
+            ),
+            recipient=(
+                None if summary_record is None else summary_record.recipient
+            ),
         )
         self._compacted.append(result)
         self._compacted_up_to += len(new_dropped)
@@ -361,13 +591,37 @@ class SessionHistory:
                 )
             )
         recent = self._bounded_recent()
+        recent_start = len(self._turns) - len(recent)
         offset = len(self._compacted)
-        window_out = self._turns[: len(self._turns) - len(recent)]
+        window_out = self._turns[:recent_start]
         conclusion_items = self._conclusion_items(window_out, offset)
         items.extend(conclusion_items)
         offset += len(conclusion_items)
         failed_echoes: list[str] = []
         for local_index, turn in enumerate(recent):
+            produced, recipient, recipient_known = self._turn_provenance(
+                recent_start + local_index
+            )
+            decision = self._reuse_decision(
+                produced,
+                DisclosurePurpose.HISTORY_REUSE,
+                DisclosureSource.HISTORY,
+                bound_recipient=recipient,
+                recipient_known=recipient_known,
+            )
+            if not decision.allowed_body:
+                items.append(
+                    UserMessage(
+                        input_id=f"session:{offset + local_index}:withheld",
+                        content=(
+                            "[session-history-withheld] "
+                            "\u8be5\u5386\u53f2\u56de\u5408\u5728\u5f53\u524d"
+                            "\u62ab\u9732\u6a21\u5f0f\u4e0b\u4e0d\u53ef\u590d\u7528"
+                            "\u3002"
+                        ),
+                    )
+                )
+                continue
             items.append(
                 UserMessage(
                     input_id=f"session:{offset + local_index}:user",
@@ -431,7 +685,22 @@ class SessionHistory:
             if key in seen:
                 continue
             seen.add(key)
-            content = _conclusion_text(conclusion)
+            decision = self._reuse_decision(
+                conclusion.disclosure_mode,
+                DisclosurePurpose.SUMMARY_REUSE,
+                DisclosureSource.SUMMARY,
+                bound_recipient=conclusion.recipient,
+                recipient_known=conclusion.recipient is not None,
+            )
+            if decision.allowed_body:
+                content = _conclusion_text(conclusion)
+            else:
+                content = (
+                    "[session-conclusion-withheld] "
+                    "\u8be5\u5386\u53f2\u7ed3\u8bba\u5728\u5f53\u524d"
+                    "\u62ab\u9732\u6a21\u5f0f\u4e0b\u4e0d\u53ef\u590d\u7528"
+                    "\u3002"
+                )
             if chars + len(content) > self._memory.conclusion_max_chars and items:
                 break  # keep newest first; oldest are dropped whole
             items.append(
@@ -507,6 +776,8 @@ class SessionHistory:
         summarize: Callable[[str], str] | None = None,
         conclusions: object | None = None,
         memory: MemoryConfig | None = None,
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> "SessionHistory":
         """Rebuild session history from the durable thread records."""
         resolved = UUID(str(thread_id))
@@ -534,6 +805,7 @@ class SessionHistory:
         history = cls(
             provider=provider, limits=limits, summarize=summarize,
             conclusions=conclusions, memory=memory,
+            disclosure_mode=disclosure_mode, recipient=recipient,
         )
         for turn_id in turn_ids:
             state = runtime.get_turn(turn_id)
@@ -546,7 +818,10 @@ class SessionHistory:
                     turn_id=state.turn_id,
                     status=state.status.value,
                     error=state.error,
-                )
+                ),
+                disclosure_mode=state.disclosure_mode,
+                recipient=state.recipient,
+                recipient_known=state.recipient is not None,
             )
         return history
 
@@ -578,13 +853,22 @@ def load_project_note(repo: str | Path) -> str | None:
     return text.strip()
 
 
-def _authoritative_projection(turns: Sequence[SessionTurn]) -> str:
+def _authoritative_projection(
+    turns: Sequence[SessionTurn],
+    *,
+    allowed: Sequence[bool] | None = None,
+) -> str:
     """Deterministic, typed projection of dropped turns (never model-written)."""
     lines = [
         "# compacted conversation history (authoritative)",
         "# dropped turns are no longer in the window; only these facts remain",
     ]
     for index, turn in enumerate(turns):
+        if allowed is not None and not allowed[index]:
+            lines.append(
+                f"- turn[{index}] status=withheld_by_disclosure_mode"
+            )
+            continue
         prefix = f"- turn[{index}]"
         if turn.turn_id is not None:
             prefix += f" id={turn.turn_id}"

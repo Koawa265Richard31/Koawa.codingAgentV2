@@ -719,7 +719,7 @@ def preflight_execution_activation(
     )
 
 
-def _make_projection_publisher(store, runtime, ledger):
+def _make_projection_publisher(store, runtime, ledger, disclosure_mode, recipient):
     """WP-D/R2: build the in-loop test-projection publication hook.
 
     Lazy import keeps the retrieval module out of assembly when unused; the
@@ -729,7 +729,11 @@ def _make_projection_publisher(store, runtime, ledger):
 
     from ..retrieval.projection import make_test_receipt_publisher
 
-    return make_test_receipt_publisher(store, ledger, runtime)
+    return make_test_receipt_publisher(
+        store, ledger, runtime,
+        disclosure_mode=disclosure_mode,
+        recipient=recipient,
+    )
 
 
 def _verification_limits(config: RuntimeConfig) -> VerificationLimits:
@@ -926,7 +930,10 @@ def _finish_execution_plane(
         # read_only never runs a test profile, so it has no projection.
         result_projection_publisher=(
             None if read_only
-            else _make_projection_publisher(store, runtime, ledger)
+            else _make_projection_publisher(
+                store, runtime, ledger,
+                config.disclosure_mode, config.disclosure_recipient,
+            )
         ),
     )
     loop = build_agent_loop(loop_factory)
@@ -1470,6 +1477,8 @@ def _finish_delegation(assembled: AssembledRuntime, control: ControlPlaneRuntime
         build_worker=assembled.build_worker,
         child_workspace=_child_workspace,
         snapshot_root=Path(control.config.db).parent / "workspace-snapshots",
+        disclosure_mode=assembled.config.disclosure_mode,
+        recipient=assembled.config.disclosure_recipient,
     )
     delegation.attach(assembled)
     holder.attach(delegation)
