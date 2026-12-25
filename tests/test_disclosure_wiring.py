@@ -599,5 +599,210 @@ class DisclosureWiringTest(unittest.TestCase):
         self.assertIn(canary, requests_text)
 
 
+class DisclosureWiringReworkTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-wire-r2-")
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+
+    def _expected_recipient(self, config: RuntimeConfig) -> dict:
+        return recipient_from_provider(config.provider).to_document()
+
+    def test_restricted_configuration_child_turn_records_restricted(self) -> None:
+        from tests.test_lane_f_wiring import (
+            _DelegatingModel,
+            _config as lane_config,
+            _init_repo as lane_init_repo,
+        )
+
+        repo = self.base / "delegation-restricted-repo"
+        repo.mkdir()
+        lane_init_repo(repo)
+        config = replace(
+            lane_config(repo, max_in_flight_turns=1),
+            disclosure_mode=DisclosureMode.RESTRICTED,
+            disclosure_mode_explicit=True,
+        )
+        app = AppRuntime(config, model_client=_DelegatingModel())
+        try:
+            app.run("delegate the reading")
+            created = _turn_created_events(app.assembled.store)
+        finally:
+            app.close()
+        self.assertGreaterEqual(len(created), 2)
+        for event in created:
+            payload = dict(event.payload)
+            self.assertEqual("restricted", payload["disclosure_mode"])
+            self.assertEqual(
+                self._expected_recipient(config), payload["recipient"]
+            )
+
+    def test_recipient_endpoint_strips_userinfo_query_fragment(self) -> None:
+        raw_base_url = (
+            "https://user:secretpw@api.example.test:8443/v1"
+            "?api_key=QUERYCANARY#fragment"
+        )
+        config = _config(
+            _init_repo(self.base / "endpoint-repo"),
+            provider=ProviderConfig(
+                base_url=raw_base_url,
+                api_key_env="WIRE_TEST_KEY",
+                model="wire-model",
+            ),
+        )
+        sanitized = "https://api.example.test:8443/v1"
+        recipient = recipient_from_provider(config.provider)
+        self.assertEqual(sanitized, recipient.endpoint)
+        self.assertEqual(sanitized, config.disclosure_recipient.endpoint)
+        app = AppRuntime(config, model_client=_TextModel())
+        try:
+            app.run("wire task")
+            created = _turn_created_events(app.assembled.store)
+        finally:
+            app.close()
+        self.assertEqual(1, len(created))
+        payload = dict(created[0].payload)
+        recorded = dict(payload["recipient"])
+        self.assertEqual(sanitized, recorded["endpoint"])
+        rendered = json.dumps(payload, ensure_ascii=False, default=dict)
+        for forbidden in ("secretpw", "QUERYCANARY", "fragment", "?"):
+            self.assertNotIn(forbidden, rendered)
+
+    def test_legacy_projection_without_recipient_replays_as_published(
+        self,
+    ) -> None:
+        import hashlib
+        from datetime import datetime, timezone
+        from uuid import NAMESPACE_URL, uuid4, uuid5
+
+        from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
+        from koawa_agent_v2.control.event_store import (
+            EventMetadata,
+            IdempotencyConflict,
+            NewEvent,
+            StreamWrite,
+        )
+        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
+        from koawa_agent_v2.disclosure import DisclosureRecipient
+        from koawa_agent_v2.retrieval.projection import (
+            build_published_payload,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="koawa-wire-legacy-") as raw:
+            store = SqliteEventStore(Path(raw) / "legacy.sqlite3")
+            turn_id, thread_id, run_id = uuid4(), uuid4(), uuid4()
+            body_ref = {
+                "stream": "run-execution",
+                "turn_id": str(turn_id),
+                "model_turn_id": "00000000-0000-5000-9000-000000000001",
+                "source_content_sha256": "0" * 64,
+            }
+            diagnostics = {"exit_code": 0, "outcome": "passed"}
+            legacy_payload = build_published_payload(
+                source_kind="test",
+                call_id="legacy-call",
+                diagnostics=diagnostics,
+                body_ref=body_ref,
+            )
+            legacy_payload.pop("disclosure_mode")
+            identity = (
+                f"{turn_id}:{body_ref['model_turn_id']}:"
+                f"legacy-call:{body_ref['source_content_sha256']}"
+            )
+            command = uuid5(NAMESPACE_URL, f"result-projection:{identity}")
+            legacy_fingerprint = hashlib.sha256(
+                canonical_json_bytes_v1(legacy_payload, path="projection")
+            ).hexdigest()
+            legacy_event = NewEvent(
+                uuid5(command, "event"),
+                PROJECTION_PUBLISHED_EVENT,
+                1,
+                datetime.now(timezone.utc),
+                legacy_payload,
+                EventMetadata(
+                    command,
+                    turn_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    run_id=run_id,
+                    actor="runtime",
+                ),
+            )
+            store.append_batch(
+                (
+                    StreamWrite(
+                        StreamId("result-projection", turn_id),
+                        -1,
+                        (legacy_event,),
+                    ),
+                ),
+                idempotency_key=command,
+                request_fingerprint=legacy_fingerprint,
+            )
+
+            projections = ResultProjectionStore(store)
+            replayed = projections.publish(
+                turn_id=turn_id,
+                thread_id=thread_id,
+                run_id=run_id,
+                call_id="legacy-call",
+                source_kind="test",
+                diagnostics=diagnostics,
+                body_ref=body_ref,
+                disclosure_mode=DisclosureMode.FULL,
+                recipient=DisclosureRecipient("provider", "model"),
+            )
+            self.assertEqual(legacy_fingerprint, replayed)
+            events = store.read_stream(
+                StreamId("result-projection", turn_id),
+                after_version=-1,
+                limit=100,
+            )
+            self.assertEqual(1, len(events))
+            self.assertNotIn("recipient", dict(events[0].payload))
+
+            with self.assertRaises(IdempotencyConflict):
+                projections.publish(
+                    turn_id=turn_id,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    call_id="legacy-call",
+                    source_kind="test",
+                    diagnostics={"exit_code": 9, "outcome": "failed"},
+                    body_ref=body_ref,
+                )
+
+    def test_unified_runtime_restricted_child_turn_records_restricted(
+        self,
+    ) -> None:
+        from koawa_agent_v2.disclosure import DisclosureRecipient
+        from koawa_agent_v2.runtime.unified import UnifiedAgentRuntime
+
+        repo = _init_repo(self.base / "unified-restricted-repo")
+        recipient = DisclosureRecipient(
+            provider="siliconflow",
+            model="unified-model",
+            endpoint="http://127.0.0.1:1/v1",
+        )
+        runtime = UnifiedAgentRuntime(
+            db=self.base / "unified-restricted.sqlite3",
+            repo=repo,
+            disclosure_mode=DisclosureMode.RESTRICTED,
+            recipient=recipient,
+        )
+        result = runtime.execute("wire goal")
+        created = _turn_created_events(runtime.store)
+        self.assertGreaterEqual(len(created), 2)
+        child = [
+            event
+            for event in created
+            if str(event.payload["thread_id"]) != str(result.thread_id)
+        ]
+        self.assertEqual(1, len(child))
+        payload = dict(child[0].payload)
+        self.assertEqual("restricted", payload["disclosure_mode"])
+        self.assertEqual(recipient.to_document(), payload["recipient"])
+
+
 if __name__ == "__main__":
     unittest.main()

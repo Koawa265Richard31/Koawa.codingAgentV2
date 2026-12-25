@@ -50,10 +50,12 @@ from ..model.stream import ModelStreamAssembler, StreamLimits
 _ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 # Tool result provenance used by in-run compaction: repository read tools
-# return already file-rule-filtered source; test receipts are fixed fields;
-# everything else (MCP or unknown) is external body.
+# return already file-rule-filtered source; test receipts are fixed fields
+# (assembly.TEST_TOOL_NAMES); everything else (MCP or unknown) is external body.
 _AUTHORIZED_SOURCE_TOOLS = frozenset({"read_file", "search_text", "list_files"})
-_FIXED_FIELD_TOOLS = frozenset({"run_test_profile"})
+_FIXED_FIELD_TOOLS = frozenset({
+    "run_test_profile", "request_dependency_preparation",
+})
 
 
 class AgentLoopError(Exception):
@@ -507,6 +509,8 @@ class AgentLoop:
                         source = DisclosureSource.TOOL
                     else:
                         content_class = ContentClass.EXTERNAL_BODY
+                        # MCP registry names are f"{server_id}__{name}"
+                        # (mcp/tool_binding.py registry_name).
                         source = (
                             DisclosureSource.MCP
                             if tool_name is not None and "__" in tool_name

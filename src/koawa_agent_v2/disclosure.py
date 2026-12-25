@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 __all__ = [
     "ContentClass",
@@ -127,6 +128,23 @@ class DisclosureVerdict(StrEnum):
     WITHHOLD = "withhold"
 
 
+def _sanitized_endpoint(endpoint: str) -> str:
+    """Keep only scheme + host (+ port) + path; drop userinfo/query/fragment."""
+
+    parsed = urlsplit(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return endpoint
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 @dataclass(frozen=True, slots=True)
 class DisclosureRecipient:
     """The actual model recipient being checked (never a credential value)."""
@@ -144,6 +162,12 @@ class DisclosureRecipient:
             not isinstance(self.endpoint, str) or not self.endpoint.strip()
         ):
             raise ValueError("endpoint must be non-empty text or None")
+        if self.endpoint is not None:
+            # Persisted records must never carry userinfo, query or fragment
+            # from the configured base_url.
+            object.__setattr__(
+                self, "endpoint", _sanitized_endpoint(self.endpoint),
+            )
 
     def same_identity(self, other: "DisclosureRecipient | None") -> bool:
         """Recipient identity is provider + model; endpoint never participates."""
@@ -488,6 +512,10 @@ def _file_path_class(path: str) -> ContentClass | None:
     normalized = str(path).replace("\\", "/").strip("/")
     segments = [segment for segment in normalized.split("/") if segment]
     base = segments[-1].lower() if segments else ""
+    # Public keys are ordinary files even inside .ssh/.aws/.gnupg: check
+    # *.pub before the private key directory segments.
+    if base.endswith(".pub"):
+        return None
     if any(segment.lower() in _PRIVATE_PATH_SEGMENTS for segment in segments[:-1]):
         return ContentClass.SECRET
     if _SECRET_FILE_NAME.match(base):
@@ -535,8 +563,9 @@ def _visible_line(
     *,
     in_pem_body: bool,
     mode: DisclosureMode,
+    is_source: bool,
 ) -> tuple[str, ContentClass]:
-    """Apply the shared literal redaction rule and return the visible line."""
+    """Apply the shared file-type redaction rule and return the visible line."""
 
     # Lazy import avoids disclosure -> recovery/__init__ -> control.models ->
     # disclosure at module import time.
@@ -544,6 +573,7 @@ def _visible_line(
         REDACTED,
         redact_credential_line,
         redact_real_data_line,
+        redact_strict_line,
     )
 
     body = line.rstrip("\r\n")
@@ -553,7 +583,16 @@ def _visible_line(
     if in_pem_body:
         indentation = body[: len(body) - len(body.lstrip())]
         return indentation + REDACTED + ending, ContentClass.SECRET
-    credential_line = redact_credential_line(line)
+    if is_source:
+        # Source files only redact credential literals, known token shapes,
+        # credential-bearing URLs and PEM bodies; identifiers and expressions
+        # stay untouched.
+        credential_line = redact_credential_line(line)
+        if credential_line != line:
+            return credential_line, ContentClass.SECRET
+        return line, ContentClass.AUTHORIZED_SOURCE
+    # Non-source files follow the strict persisted-text policy.
+    credential_line = redact_strict_line(line)
     if credential_line != line:
         return credential_line, ContentClass.SECRET
     real_line = redact_real_data_line(credential_line)
@@ -579,13 +618,16 @@ def decide_file_disclosure(
     """Apply the shared file disclosure rule to one repository file body.
 
     Only credential and real-data *files* (for example ``.env`` or ``*.key``)
-    are withheld as a whole; public keys (``*.pub``) are ordinary files.  For
-    ordinary files the body stays line-for-line: credential-shaped values are
-    replaced with ``[REDACTED]`` in place in both modes, and in restricted mode
-    real-data values such as connection strings are redacted in place as well.
-    Real-data files are withheld whole in restricted mode and readable in full
-    mode (with credential values still redacted in place).  Private-key PEM
-    blocks inside an ordinary file redact only the block body lines.
+    are withheld as a whole; public keys (``*.pub``) are ordinary files even
+    inside ``.ssh``/``.aws``/``.gnupg``.  An unauthorized file body is never
+    returned (whole-content withholding).  For authorized ordinary files the
+    body stays line-for-line: source files (``redaction.SOURCE_EXTENSIONS``)
+    redact only credential literals, known token shapes, credential-bearing
+    URLs and PEM bodies, while non-source files follow the strict persisted
+    policy and restricted mode also redacts real-data connection strings in
+    place.  Real-data files are withheld whole in restricted mode and readable
+    in full mode (with credential values still redacted in place).  Private-key
+    PEM blocks inside an ordinary file redact only the block body lines.
     """
 
     if not isinstance(current_mode, DisclosureMode):
@@ -607,7 +649,10 @@ def decide_file_disclosure(
     if not isinstance(line_offset, int) or isinstance(line_offset, bool) or line_offset < 0:
         raise TypeError("line_offset must be an int >= 0")
 
+    from .recovery.redaction import is_source_path, pem_block_flags
+
     path_class = _file_path_class(path)
+    is_source = is_source_path(path)
     lines = content.splitlines(keepends=True)
     total_lines = len(lines)
 
@@ -639,8 +684,15 @@ def decide_file_disclosure(
                 total_lines,
                 decision,
             )
-
-    from .recovery.redaction import pem_block_flags
+    else:
+        decision = file_decision(ContentClass.AUTHORIZED_SOURCE)
+        if not decision.allowed_body:
+            return FileDisclosureResult(
+                DisclosureVerdict.WITHHOLD,
+                FILE_CONTENT_WITHHELD_NOTICE,
+                total_lines,
+                decision,
+            )
 
     context_lines = (
         full_content.splitlines()
@@ -657,7 +709,10 @@ def decide_file_disclosure(
             selected_flags[index] if index < len(selected_flags) else False
         )
         visible, line_class = _visible_line(
-            line, in_pem_body=in_pem_body, mode=current_mode,
+            line,
+            in_pem_body=in_pem_body,
+            mode=current_mode,
+            is_source=is_source,
         )
         if path_class is ContentClass.REAL_DATA:
             line_class = ContentClass.REAL_DATA

@@ -47,6 +47,7 @@ from ..control.durable_json import canonical_json_bytes_v1
 from ..control.event_store import (
     EventMetadata,
     EventStoreError,
+    IdempotencyConflict,
     NewEvent,
     StreamId,
     StreamWrite,
@@ -421,6 +422,11 @@ class ResultProjectionStore:
         (re-verification 2026-09-25): ``call_id`` is only unique within its
         model turn, so ``model_turn_id`` rides the identity via body_ref -
         two rounds reusing a call_id with equal receipts are two facts.
+
+        A projection published before ``recipient``/``disclosure_mode`` were
+        added to the payload is replayed as already published when only the
+        added fields differ, so upgrading the code does not turn the terminal
+        catch-up into a conflict.
         """
 
         payload = build_published_payload(
@@ -435,14 +441,72 @@ class ResultProjectionStore:
             f"{turn_id}:{body_ref.get('model_turn_id')}:"
             f"{call_id}:{body_ref.get('source_content_sha256')}"
         )
-        return self._append_event(
-            turn_id=turn_id,
-            thread_id=thread_id,
-            run_id=run_id,
-            event_type=PROJECTION_PUBLISHED_EVENT,
-            payload=payload,
-            identity=identity,
+        try:
+            return self._append_event(
+                turn_id=turn_id,
+                thread_id=thread_id,
+                run_id=run_id,
+                event_type=PROJECTION_PUBLISHED_EVENT,
+                payload=payload,
+                identity=identity,
+            )
+        except IdempotencyConflict:
+            replay = self._legacy_replay_fingerprint(
+                turn_id=turn_id,
+                call_id=call_id,
+                body_ref=body_ref,
+                payload=payload,
+            )
+            if replay is not None:
+                return replay
+            raise
+
+    def _legacy_replay_fingerprint(
+        self,
+        *,
+        turn_id: UUID,
+        call_id: str,
+        body_ref: dict,
+        payload: dict,
+    ) -> str | None:
+        """Fingerprint of a pre-recipient projection with the same identity.
+
+        Legacy payloads carried no ``recipient`` (older ones also lacked
+        ``disclosure_mode``).  Only replaying the same fact content is
+        accepted; a genuinely different payload still raises
+        ``IdempotencyConflict``.
+        """
+
+        identity = (
+            f"{turn_id}:{body_ref.get('model_turn_id')}:"
+            f"{call_id}:{body_ref.get('source_content_sha256')}"
         )
+        added_fields = ("recipient", "disclosure_mode")
+
+        def core(document: dict) -> dict:
+            return {
+                key: value
+                for key, value in document.items()
+                if key not in added_fields
+            }
+
+        core_fingerprint = self._fingerprint(core(payload))
+        for event in _projection_events(self.event_store, turn_id):
+            if event.event_type != PROJECTION_PUBLISHED_EVENT:
+                continue
+            legacy = dict(event.payload)
+            if legacy.get("recipient") is not None:
+                continue
+            ref = legacy.get("body_ref") or {}
+            event_identity = (
+                f"{turn_id}:{ref.get('model_turn_id')}:"
+                f"{legacy.get('call_id')}:{ref.get('source_content_sha256')}"
+            )
+            if event_identity != identity:
+                continue
+            if self._fingerprint(core(legacy)) == core_fingerprint:
+                return self._fingerprint(legacy)
+        return None
 
     def register_publication_failure(
         self,

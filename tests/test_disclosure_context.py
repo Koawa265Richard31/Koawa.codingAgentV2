@@ -27,6 +27,7 @@ from koawa_agent_v2.control.sqlite_store import SqliteEventStore
 from koawa_agent_v2.disclosure import (
     FILE_CONTENT_WITHHELD_NOTICE,
     DisclosureMode,
+    DisclosureVerdict,
     decide_file_disclosure,
 )
 from koawa_agent_v2.execution.loop import (
@@ -1081,6 +1082,284 @@ class CompactionAndSummaryDisclosureTest(unittest.TestCase):
         self.assertEqual(
             "summary_input_withheld_by_disclosure_mode", raised.exception.code,
         )
+
+
+class RedactionRuleReworkTest(unittest.TestCase):
+    """Issue #56 round 2: strict persisted/non-source policy + literal source."""
+
+    def test_persisted_redact_text_strict_values(self) -> None:
+        from koawa_agent_v2.recovery.redaction import redact_text
+
+        samples = (
+            ("password=hello.world", "hello.world"),
+            ("password = my_pass", "my_pass"),
+            ("password = Correct.Horse!", "Correct.Horse!"),
+            ("token=abc.def", "abc.def"),
+            ("secret=top_secret", "top_secret"),
+            ("api_key=sk_live.abc123", "sk_live.abc123"),
+        )
+        for raw, secret in samples:
+            with self.subTest(raw=raw):
+                redacted = redact_text(raw)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[REDACTED]", redacted)
+
+        new_shapes = (
+            ('"password": "hunter2secret2026"', "hunter2secret2026"),
+            ('"api_key": "sk-abc1234567890"', "sk-abc1234567890"),
+            ("DATABASE_URL=postgres://user:pw@db.internal/orders", "pw@"),
+            ("token=ghp_abcdefgh12345678", "ghp_abcdefgh12345678"),
+            ("aws=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+            ("Authorization: Bearer abcdefgh123456", "abcdefgh123456"),
+            (
+                "access_token=eyJhbGciOiJIUzI1NiJ9."
+                "eyJzdWIiOiIxMjM0In0.abc123signature",
+                "eyJhbGciOiJIUzI1NiJ9",
+            ),
+        )
+        for raw, secret in new_shapes:
+            with self.subTest(raw=raw):
+                redacted = redact_text(raw)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[REDACTED]", redacted)
+
+        pem = (
+            "-----BEGIN PRIVATE KEY-----\n"
+            f"{CANARY}\n"
+            "-----END PRIVATE KEY-----\n"
+        )
+        redacted_pem = redact_text(pem)
+        self.assertNotIn(CANARY, redacted_pem)
+        self.assertIn("[REDACTED]", redacted_pem)
+
+    def test_non_source_files_use_strict_rule_in_both_modes(self) -> None:
+        cases = (
+            (
+                "config/prod.ini",
+                "db_password=hello.world\napi_key=sk_live.abc123\n",
+                ("hello.world", "sk_live.abc123"),
+                ("db_password=[REDACTED]", "api_key=[REDACTED]"),
+            ),
+            (
+                "deploy/settings.yaml",
+                "production:\n  password: my_pass\n  secret: Correct.Horse!\n",
+                ("my_pass", "Correct.Horse!"),
+                ("password: [REDACTED]", "secret: [REDACTED]"),
+            ),
+            (
+                "scripts/run.sh",
+                "export PASSWORD=hello.world\nexport TOKEN=abc.def\n",
+                ("hello.world", "abc.def"),
+                ("PASSWORD=[REDACTED]", "TOKEN=[REDACTED]"),
+            ),
+            (
+                "app.properties",
+                "jdbc.password=top_secret\n",
+                ("top_secret",),
+                ("jdbc.password=[REDACTED]",),
+            ),
+            (
+                "README.md",
+                "Login with password=hello.world to test.\n",
+                ("hello.world",),
+                ("password=[REDACTED]",),
+            ),
+            (
+                "notes.md",
+                "access_token=eyJhbGciOiJIUzI1NiJ9."
+                "eyJzdWIiOiIxMjM0In0.abc123signature\n",
+                ("eyJhbGciOiJIUzI1NiJ9",),
+                ("access_token=[REDACTED]",),
+            ),
+        )
+        for path, content, secrets, expected in cases:
+            for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+                with self.subTest(path=path, mode=mode.value):
+                    result = decide_file_disclosure(
+                        mode, path=path, content=content,
+                    )
+                    self.assertIs(result.verdict, DisclosureVerdict.ALLOW)
+                    for secret in secrets:
+                        self.assertNotIn(secret, result.content)
+                    for snippet in expected:
+                        self.assertIn(snippet, result.content)
+
+    def test_source_files_only_redact_literal_credentials(self) -> None:
+        unchanged = (
+            "client = ApiClient(token=secret)\n"
+            "client = ApiClient(api_key=api_key, timeout=5)\n"
+            "dsn = value\n"
+            '{"database_url": dsn}\n'
+            "max_tokens = 512\n"
+            "self.token = token\n"
+            "token = CancellationToken()\n"
+            "claim_token=claimed.claim_token,\n"
+            "api_key=api_key\n"
+            "SECRET = \"secret\"\n"
+        )
+        changed = (
+            'password = "hunter2secret2026"\n'
+            'token: str = "abc"\n'
+            "password = 12345\n"
+        )
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="code.py", content=unchanged,
+                )
+                self.assertEqual(unchanged, result.content)
+                self.assertEqual(0, result.withheld_lines)
+
+                mutated = decide_file_disclosure(
+                    mode, path="code.py", content=changed,
+                )
+                self.assertNotIn("hunter2secret2026", mutated.content)
+                self.assertNotIn('"abc"', mutated.content)
+                self.assertNotIn("12345", mutated.content)
+                self.assertIn('password = "[REDACTED]"', mutated.content)
+                self.assertIn(
+                    'token: str = "[REDACTED]"', mutated.content,
+                )
+                self.assertIn("password = [REDACTED]", mutated.content)
+                self.assertEqual(3, mutated.withheld_lines)
+
+    def test_source_extension_whitelist_lives_in_redaction(self) -> None:
+        from koawa_agent_v2.recovery.redaction import (
+            SOURCE_EXTENSIONS,
+            is_source_path,
+        )
+
+        required = {
+            "py", "js", "jsx", "ts", "tsx", "java", "kt", "kts",
+            "go", "rs", "c", "h", "cc", "cpp", "hpp", "cs",
+            "rb", "php", "swift", "scala", "dart", "lua", "pl", "r",
+        }
+        self.assertTrue(required <= SOURCE_EXTENSIONS)
+        for path in ("src/app.py", "web/App.tsx", "Main.java"):
+            with self.subTest(source=path):
+                self.assertTrue(is_source_path(path))
+        for path in (
+            "config/prod.ini", "deploy/settings.yaml", "scripts/run.sh",
+            "app.properties", "README.md", "notes.md", "data.json",
+            "C:\\repo\\deploy\\settings.yaml",
+        ):
+            with self.subTest(non_source=path):
+                self.assertFalse(is_source_path(path))
+
+    def test_repository_source_scan_under_restricted_rewrites_nothing(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "src"
+        files = sorted(root.rglob("*.py"))
+        self.assertGreater(len(files), 200)
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                changed: list[tuple[str, str, str]] = []
+                for path in files:
+                    source = path.read_text(encoding="utf-8")
+                    result = decide_file_disclosure(
+                        mode,
+                        path=str(path.relative_to(root.parent)),
+                        content=source,
+                    )
+                    if result.content == source:
+                        continue
+                    old_lines = source.splitlines()
+                    new_lines = result.content.splitlines()
+                    for old, new in zip(old_lines, new_lines):
+                        if old != new:
+                            changed.append((str(path), old, new))
+                self.assertEqual([], changed)
+
+
+class UnauthorizedFileDisclosureTest(unittest.TestCase):
+    def test_unauthorized_ordinary_file_body_is_withheld(self) -> None:
+        for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+            with self.subTest(mode=mode.value):
+                result = decide_file_disclosure(
+                    mode, path="x.py", content="print(1)\n",
+                    authorized=False,
+                )
+                self.assertIs(result.verdict, DisclosureVerdict.WITHHOLD)
+                self.assertEqual(
+                    FILE_CONTENT_WITHHELD_NOTICE, result.content,
+                )
+                self.assertEqual(1, result.withheld_lines)
+                self.assertEqual("not_authorized", result.decision.reason)
+
+    def test_secret_and_real_data_branches_remain_unchanged(self) -> None:
+        secret = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path=".env",
+            content="TOKEN=value\n",
+            authorized=False,
+        )
+        self.assertIs(secret.verdict, DisclosureVerdict.WITHHOLD)
+        self.assertEqual(FILE_CONTENT_WITHHELD_NOTICE, secret.content)
+
+        real = decide_file_disclosure(
+            DisclosureMode.RESTRICTED,
+            path="orders.csv",
+            content="a,b\n",
+            authorized=False,
+        )
+        self.assertIs(real.verdict, DisclosureVerdict.FIXED_FIELDS)
+        self.assertEqual(FILE_CONTENT_WITHHELD_NOTICE, real.content)
+
+
+class PublicKeyExemptionTest(unittest.TestCase):
+    def test_pub_files_inside_private_segments_are_ordinary(self) -> None:
+        public_key = "ssh-ed25519 AAAA test@example\n"
+        for path in (
+            ".ssh/id_ed25519.pub",
+            ".aws/signing.pub",
+            ".gnupg/key.pub",
+        ):
+            for mode in (DisclosureMode.FULL, DisclosureMode.RESTRICTED):
+                with self.subTest(path=path, mode=mode.value):
+                    result = decide_file_disclosure(
+                        mode, path=path, content=public_key,
+                    )
+                    self.assertIs(result.verdict, DisclosureVerdict.ALLOW)
+                    self.assertEqual(public_key, result.content)
+
+    def test_private_files_inside_private_segments_stay_withheld(self) -> None:
+        for path in (".ssh/id_ed25519", ".aws/credentials"):
+            with self.subTest(path=path):
+                result = decide_file_disclosure(
+                    DisclosureMode.FULL,
+                    path=path,
+                    content="PRIVATE\n",
+                )
+                self.assertIs(result.verdict, DisclosureVerdict.WITHHOLD)
+                self.assertEqual(FILE_CONTENT_WITHHELD_NOTICE, result.content)
+
+
+class DependencyPreparationCompactionTest(unittest.TestCase):
+    def test_in_run_compaction_keeps_dependency_receipt_in_restricted(self) -> None:
+        context: list = [UserMessage("u1", "x" * 800)]
+        for index in range(2):
+            context.extend(
+                _tool_group(
+                    index,
+                    name="request_dependency_preparation",
+                    content=(
+                        '{"status": "prepared", "packages": '
+                        f'["{CANARY}"]}}'
+                    ),
+                )
+            )
+        sink = _CompactionSink(list(range(len(context))), context)
+        loop = AgentLoop(
+            ScriptedClient(),
+            memory=_compaction_memory(),
+            compaction_sink=sink,
+            limits=AgentLoopLimits(max_model_rounds=10, max_tool_calls=20),
+            disclosure_mode=DisclosureMode.RESTRICTED,
+        )
+        loop._maybe_compact(context)
+        self.assertEqual(1, len(sink.calls))
+        replacement = sink.calls[0]["replacement"].content
+        self.assertIn(CANARY, replacement)
+        self.assertNotIn("content-withheld-by-disclosure-mode", replacement)
 
 
 if __name__ == "__main__":

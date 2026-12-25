@@ -1,10 +1,18 @@
-"""Deterministic redaction for D6 persisted model context and tool data.
+"""Deterministic redaction for persisted data and file disclosure.
 
-This is the single owner of credential-shape detection.  ``redact_text`` keeps
-the broad persisted-text policy, while ``redact_credential_line`` and
-``redact_real_data_line`` expose literal-aware per-line rules for the file
-disclosure path so authorized source code (for example
-``token = CancellationToken()`` or ``max_tokens = 512``) is not rewritten.
+This is the single owner of credential-shape detection.  Redaction is chosen
+by file type and value syntax, never by guessing whether a value "looks like
+code":
+
+- ``redact_strict_line`` / ``redact_text`` apply the strict policy used for
+  persisted model context and tool data (D6) and for non-source files: the
+  value after a credential key is always replaced, whatever it looks like.
+- ``redact_credential_line`` applies the source-file rule: only string and
+  numeric literals after a credential key (plus known token shapes,
+  credential-bearing URLs and PEM block bodies) are replaced, so identifiers,
+  attribute access, calls and keyword-variable references stay intact.
+- ``is_source_path`` owns the source extension whitelist shared with the
+  file disclosure rule; everything not in it takes the strict policy.
 """
 
 from __future__ import annotations
@@ -15,6 +23,20 @@ from typing import Any, Mapping, Sequence
 
 
 REDACTED = "[REDACTED]"
+
+#: File extensions whose bodies follow the literal-aware source-file rule.
+#: Scripts and configuration/markup files (sh, ps1, bat, yaml, ini, md, ...)
+#: are deliberately NOT source files: they take the strict policy.
+SOURCE_EXTENSIONS = frozenset({
+    "py", "pyi", "pyx",
+    "js", "jsx", "mjs", "cjs",
+    "ts", "tsx", "mts", "cts",
+    "java", "kt", "kts",
+    "go", "rs",
+    "c", "h", "cc", "cpp", "cxx", "hpp", "hh",
+    "cs", "rb", "php", "swift", "scala", "dart",
+    "lua", "pl", "pm", "r",
+})
 
 _SENSITIVE_KEY = re.compile(
     r"(?:^|[_-])(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|"
@@ -28,6 +50,11 @@ _KEY_SHAPE = re.compile(
     r"|(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}"
     r"|AKIA[0-9A-Z]{16})\b"
 )
+_JWT = re.compile(
+    r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"(?![A-Za-z0-9_-])"
+)
+# Kept verbatim for config_loading's credential-shape rejection check.
 _ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)"
     r"\s*([:=])\s*([^\s,;]+)"
@@ -39,15 +66,40 @@ _CREDENTIAL_KEY_BODY = (
     r"aws_secret_access_key|pgpassword|mysql_pwd)|"
     r"(?:proxy[_-])?authorization)"
 )
+# Type annotations allowed between ``key:`` and ``=`` in source files.
+_TYPE_EXPR = r"[A-Za-z_][A-Za-z0-9_.\[\], |<>]*?(?=\s*=)"
+_CREDENTIAL_SEP = (
+    r"\s*(?:"
+    r":=\s*"
+    r"|=(?!=)\s*"
+    r"|:\s*(?:" + _TYPE_EXPR + r"\s*=\s*)?"
+    r")"
+)
+_QUOTED_STRING = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'"""
+_NUMERIC_LITERAL = (
+    r"-?(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?"
+    r"(?![A-Za-z0-9_])"
+)
+_STRICT_TOKEN = r"[^\s,;]+"
+_STRICT_VALUE = (
+    rf"(?P<value>{_QUOTED_STRING}|\[REDACTED\]|{_STRICT_TOKEN})"
+)
+_LITERAL_VALUE = rf"(?P<value>{_QUOTED_STRING}|{_NUMERIC_LITERAL})"
 _QUOTED_CREDENTIAL = re.compile(
-    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})(?P=keyquote)"""
-    r"""(?P<sep>\s*(?::=|:|=)(?!=)\s*)"""
-    r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;)}\]]+)"""
+    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+    rf"""(?P=keyquote){_CREDENTIAL_SEP}{_STRICT_VALUE}"""
 )
 _BARE_CREDENTIAL = re.compile(
     rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
-    r"""(?P<sep>\s*(?::=|:|=)(?!=)\s*)"""
-    r"""(?P<value>"[^"]*"|'[^']*'|[^\s,;)}\]]+)"""
+    rf"""{_CREDENTIAL_SEP}{_STRICT_VALUE}"""
+)
+_SOURCE_QUOTED_CREDENTIAL = re.compile(
+    rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+    rf"""(?P=keyquote){_CREDENTIAL_SEP}{_LITERAL_VALUE}"""
+)
+_SOURCE_BARE_CREDENTIAL = re.compile(
+    rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+    rf"""{_CREDENTIAL_SEP}{_LITERAL_VALUE}"""
 )
 _REAL_DATA_KEY_BODY = (
     r"database_url|db_url|dsn|connection_string|redis_url|"
@@ -77,128 +129,74 @@ _INLINE_PEM = re.compile(
     r"(?P<body>.*?)"
     r"(?P<end>-----END [A-Z0-9 ]*PRIVATE KEY-----)"
 )
-_CODE_VALUE_WORDS = frozenset({
-    "none", "true", "false", "null", "nil", "undefined", "object", "str",
-    "int", "bool", "bytes", "float", "list", "dict", "tuple", "set",
-    "frozenset", "any", "optional", "unknown", "void", "self", "this",
-    "super", "new", "var", "const", "let", "function", "return", "class",
-    "def", "import", "from", "pass", "break", "continue", "elif", "while",
-    "try", "except", "finally", "raise", "lambda", "yield", "await", "async",
-    "uuid", "ulid", "uri", "url", "id", "path", "datetime", "timestamp",
-    "mapping", "sequence", "callable", "type", "tuple", "bool",
-})
-_EXPRESSION_CONTINUATION = (
-    "or", "and", "if", "else", "for", "in", "is", "not", "as", "with",
-    "lambda", "await", "yield",
-)
 
 
-def _looks_like_key_identifier(key: str, value: str) -> bool:
-    """True when a value is just the key name or a code identifier for it."""
+def is_source_path(path: str) -> bool:
+    """True when ``path`` has a source-code extension from the single list."""
 
-    key_lower = key.lower()
-    value_lower = value.lower()
-    if value_lower == key_lower:
-        return True
-    if "_" in value_lower and (
-        key_lower.endswith(value_lower) or value_lower.endswith(key_lower)
-    ):
-        return True
-    return key_lower.endswith("_" + value_lower) or value_lower.endswith(
-        "_" + key_lower
-    )
-
-
-def _expression_continues(tail: str) -> bool:
-    if not tail:
+    if not isinstance(path, str):
         return False
-    if tail[0] in "\r\n":
+    name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if "." not in name:
         return False
-    stripped = tail.lstrip(" \t")
-    if not stripped:
-        return False
-    if stripped[0] in "+-*/%<>=&|^~.?_":
-        return True
-    if stripped[0].isalpha():
-        lowered = stripped.lower()
-        for word in _EXPRESSION_CONTINUATION:
-            if lowered.startswith(word) and (
-                len(lowered) == len(word) or not lowered[len(word)].isalnum()
-            ):
-                return True
-        # Another word after the value means prose or a multi-token
-        # expression (for example a comment or ``a or b``).
-        return True
-    return False
+    return name.rsplit(".", 1)[-1].lower() in SOURCE_EXTENSIONS
 
 
-def _looks_like_code_value(value: str) -> bool:
-    if any(char in value for char in '.()[]{}\'"`'):
-        return True
-    if value.lower() in _CODE_VALUE_WORDS:
-        return True
-    if value.startswith("$"):
-        return True
-    if value.isalpha():
-        # Underscore-separated identifiers and PascalCase type names are code;
-        # plain lowercase/all-uppercase literals remain redactable values.
-        if "_" in value:
-            return True
-        if value[0].isupper() and not value.isupper():
-            return True
-    if "_" in value and not any(char.isdigit() for char in value):
-        parts = value.split("_")
-        if all(part.isalpha() for part in parts if part):
-            return True
-    return False
+def _apply_token_shapes(line: str) -> str:
+    redacted = _BEARER.sub(REDACTED, line)
+    redacted = _KEY_SHAPE.sub(REDACTED, redacted)
+    redacted = _JWT.sub(REDACTED, redacted)
+    return _URL_WITH_CREDENTIALS.sub(REDACTED, redacted)
 
 
-def _redact_value(key: str, value: str, *, tail: str = "") -> str:
-    """Redact a credential assignment value when it is a literal.
-
-    Quoted values are credential literals unless they merely repeat the key
-    name (for example ``"requires_authorization"`` for a
-    ``PREP_REQUIRES_AUTHORIZATION`` name).  Bare values are redacted unless
-    they are clearly code (expressions, calls, member access, identifiers for
-    the key name, type words or PascalCase type names).  Short, all-letter,
-    numeric and punctuation-bearing literals are still credentials.
-    """
-
+def _redact_strict_value(value: str) -> str:
+    if value == REDACTED:
+        return value
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        inner = value[1:-1]
-        if not inner or _looks_like_key_identifier(key, inner):
-            return value
         return f"{value[0]}{REDACTED}{value[0]}"
-    if not value or value == REDACTED:
-        return value
-    if _looks_like_key_identifier(key, value):
-        return value
-    if _looks_like_code_value(value):
-        return value
-    if _expression_continues(tail):
-        return value
     return REDACTED
 
 
-def _redact_assignment_pattern(pattern: re.Pattern[str], text: str) -> str:
-    quoted_key = pattern is _QUOTED_CREDENTIAL
+def _redact_literal_value(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return f"{value[0]}{REDACTED}{value[0]}"
+    return REDACTED
 
+
+def _is_key_name_literal(key: str, value: str) -> bool:
+    """True when a literal merely names the key (for example SECRET="secret")."""
+
+    inner = value
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        inner = value[1:-1]
+    if not inner:
+        return False
+    key_lower = key.lower()
+    value_lower = inner.lower()
+    if value_lower == key_lower:
+        return True
+    if key_lower.endswith("_" + value_lower) or value_lower.endswith(
+        "_" + key_lower
+    ):
+        return True
+    return "_" in value_lower and (
+        key_lower.endswith(value_lower) or value_lower.endswith(key_lower)
+    )
+
+
+def _replace_value(pattern: re.Pattern[str], text: str, *, strict: bool) -> str:
     def replace(match: re.Match[str]) -> str:
-        key = match.group("key")
         value = match.group("value")
-        start, end = match.span("value")
-        if (
-            quoted_key
-            and not value.startswith(("\"", "'"))
-            and value.isidentifier()
-            and text[: match.start()].rstrip().endswith(("{", "}", ","))
-        ):
-            # A bare identifier as a dict value (for example
-            # ``{"api_key": secret}``) is a variable reference, not a literal.
+        if not strict and _is_key_name_literal(match.group("key"), value):
             return match.group(0)
-        redacted = _redact_value(key, value, tail=text[end:])
+        redacted = (
+            _redact_strict_value(value)
+            if strict
+            else _redact_literal_value(value)
+        )
         if redacted == value:
             return match.group(0)
+        start, end = match.span("value")
         relative_start = start - match.start()
         relative_end = end - match.start()
         whole = match.group(0)
@@ -207,31 +205,57 @@ def _redact_assignment_pattern(pattern: re.Pattern[str], text: str) -> str:
     return pattern.sub(replace, text)
 
 
-def redact_credential_line(line: str) -> str:
-    """Redact credential-shaped literals in one line, preserving the line."""
-
-    redacted = _BEARER.sub(REDACTED, line)
-    redacted = _KEY_SHAPE.sub(REDACTED, redacted)
-    redacted = _URL_WITH_CREDENTIALS.sub(REDACTED, redacted)
-    redacted = _redact_assignment_pattern(_QUOTED_CREDENTIAL, redacted)
-    redacted = _redact_assignment_pattern(_BARE_CREDENTIAL, redacted)
-
-    def replace_inline_pem(match: re.Match[str]) -> str:
+def _replace_inline_pem(line: str) -> str:
+    def replace(match: re.Match[str]) -> str:
         body = match.group("body")
         if not body.strip():
             return match.group(0)
         return match.group("begin") + REDACTED + match.group("end")
 
-    return _INLINE_PEM.sub(replace_inline_pem, redacted)
+    return _INLINE_PEM.sub(replace, line)
+
+
+def redact_credential_line(line: str) -> str:
+    """Apply the source-file rule: only credential literals and token shapes."""
+
+    redacted = _apply_token_shapes(line)
+    redacted = _replace_value(
+        _SOURCE_QUOTED_CREDENTIAL, redacted, strict=False,
+    )
+    redacted = _replace_value(_SOURCE_BARE_CREDENTIAL, redacted, strict=False)
+    return _replace_inline_pem(redacted)
+
+
+def redact_strict_line(line: str) -> str:
+    """Apply the strict rule: every value after a credential key is replaced."""
+
+    redacted = _apply_token_shapes(line)
+    redacted = _replace_value(_QUOTED_CREDENTIAL, redacted, strict=True)
+    redacted = _replace_value(_BARE_CREDENTIAL, redacted, strict=True)
+    return _replace_inline_pem(redacted)
 
 
 def redact_real_data_line(line: str) -> str:
     """Redact real-data values (connection URLs / DSNs) in place."""
 
     redacted = _REAL_DATA_URL.sub(REDACTED, line)
-    redacted = _redact_assignment_pattern(_QUOTED_REAL_DATA, redacted)
-    redacted = _redact_assignment_pattern(_BARE_REAL_DATA, redacted)
-    return redacted
+
+    def replace(match: re.Match[str]) -> str:
+        value = match.group("value")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            new_value = f"{value[0]}{REDACTED}{value[0]}"
+        else:
+            new_value = REDACTED
+        if new_value == value:
+            return match.group(0)
+        start, end = match.span("value")
+        relative_start = start - match.start()
+        relative_end = end - match.start()
+        whole = match.group(0)
+        return whole[:relative_start] + new_value + whole[relative_end:]
+
+    redacted = _QUOTED_REAL_DATA.sub(replace, redacted)
+    return _BARE_REAL_DATA.sub(replace, redacted)
 
 
 def pem_block_flags(lines: Sequence[str]) -> tuple[bool, ...]:
@@ -266,7 +290,7 @@ def redact_text(value: str) -> str:
             ending = line[len(line.rstrip("\r\n")) :]
             output.append(REDACTED + ending)
         else:
-            output.append(redact_credential_line(line))
+            output.append(redact_strict_line(line))
     return "".join(output) if output else ""
 
 
