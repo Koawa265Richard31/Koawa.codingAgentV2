@@ -10,6 +10,7 @@ from threading import RLock
 from typing import Any, Callable, Sequence
 from uuid import UUID
 
+from ..disclosure import DisclosureMode, DisclosureRecipient
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from .dependency_preparation import (
     PREP_READY,
@@ -596,6 +597,8 @@ def build_verified_coding_tool_registry(
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     include_repository_wide_tools: bool = True,
     workspace_tools=None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> CodingToolRegistry:
     """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。
 
@@ -607,6 +610,10 @@ def build_verified_coding_tool_registry(
     repository_limits = repository_limits or RepositoryToolLimits()
     patch_limits = patch_limits or PatchLimits()
     tool_limits = tool_limits or D5ToolLimits()
+    if not isinstance(disclosure_mode, DisclosureMode):
+        raise TypeError("disclosure_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
     if patch_limits.max_file_bytes > repository_limits.max_file_bytes:
         raise ToolConfigurationError("incompatible_coding_tool_limits")
     resolver = WorkspacePathResolver(
@@ -647,6 +654,8 @@ def build_verified_coding_tool_registry(
                 read_gate=read_gate,
                 list_gate=list_gate,
                 search_gate=search_gate,
+                disclosure_mode=disclosure_mode,
+                recipient=recipient,
             )
             register_patch_tool(
                 registry,
@@ -675,6 +684,7 @@ def build_verified_coding_tool_registry(
                 protected_patterns=protected_patterns,
                 workspace_scope=workspace_scope,
                 include_repository_wide_tools=include_repository_wide_tools,
+                disclosure_mode=disclosure_mode,
             )
         _register_verification_tools(
             registry,

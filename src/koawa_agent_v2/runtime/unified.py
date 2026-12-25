@@ -90,6 +90,8 @@ class UnifiedAgentRuntime:
         self.compactor = Compactor(
             system_instructions="system",
             developer_instructions="developer",
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
         )
 
     def execute(self, goal: str) -> UnifiedResult:
@@ -139,9 +141,12 @@ class UnifiedAgentRuntime:
         scheduler = AgentScheduler(
             self.control,
             provider=ScriptedAgentProvider({goal: "tool:read_file"}),
+            runtime=self.runtime,
             lease_seconds=30,
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
         )
-        scheduler.run_attempt(child.agent_id)
+        scheduler.run_turn(child.agent_id)
         children = self.control.wait_agents(root.agent_id, timeout_seconds=1)
         child_states = tuple(item["state"] for item in children)
 
@@ -159,11 +164,15 @@ class UnifiedAgentRuntime:
             summary=f"worked on {goal}",
             projection=projection,
             pairs=(ToolCallPair("call-1", "read_file", True),),
+            produced_mode=self.disclosure_mode,
         )
         rebuild_after_restart(
             summary=f"worked on {goal}",
             projection=projection,
             tail_events=("agent.completed.v1",),
+            disclosure_mode=self.disclosure_mode,
+            recipient=self.recipient,
+            produced_mode=self.disclosure_mode,
         )
         truth = self._durable_turn(goal)
         streams = tuple(

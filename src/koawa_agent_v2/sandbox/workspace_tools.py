@@ -12,6 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+from ..disclosure import DisclosureMode
 from ..editing.tools import apply_patch_tool_spec
 from ..execution.loop import ToolExecutionResult
 from ..tools.repo_map import repo_map_tool_spec
@@ -110,7 +111,8 @@ class SandboxWorkspaceTools:
             raise SandboxWriteError("sandbox_workspace_tool_invalid_response") from None
 
     def register(self, registry, verification, *, repository_limits, patch_limits,
-                 protected_patterns, workspace_scope, include_repository_wide_tools):
+                 protected_patterns, workspace_scope, include_repository_wide_tools,
+                 disclosure_mode=DisclosureMode.FULL):
         specs = (*repository_tool_specs(repository_limits), apply_patch_tool_spec(patch_limits))
         if include_repository_wide_tools:
             specs = (*specs, repo_map_tool_spec())
@@ -119,12 +121,13 @@ class SandboxWorkspaceTools:
                 spec,
                 self._handler(
                     spec.name, verification, repository_limits, patch_limits,
-                    protected_patterns, workspace_scope,
+                    protected_patterns, workspace_scope, disclosure_mode,
                 ),
             )
 
     def _handler(self, name, verification, repository_limits, patch_limits,
-                 protected_patterns, workspace_scope):
+                 protected_patterns, workspace_scope,
+                 disclosure_mode=DisclosureMode.FULL):
         def execute(arguments, *, context):
             try:
                 response = self.request(
@@ -136,6 +139,7 @@ class SandboxWorkspaceTools:
                         "patch_limits": asdict(patch_limits),
                         "protected_patterns": protected_patterns,
                         "workspace_scope": workspace_scope,
+                        "disclosure_mode": disclosure_mode.value,
                     },
                     progress_guard=context.check_progress,
                     execution_id=context.execution_id,

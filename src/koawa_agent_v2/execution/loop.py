@@ -15,6 +15,15 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..telemetry.trace import TraceProbe, TraceSink
 
+from ..disclosure import (
+    ContentClass,
+    DisclosureContent,
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    decide_disclosure,
+)
 from ..model.protocol import (
     AssistantMessage,
     AssistantTextItem,
@@ -39,6 +48,14 @@ from ..model.stream import ModelStreamAssembler, StreamLimits
 
 
 _ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+# Tool result provenance used by in-run compaction: repository read tools
+# return already file-rule-filtered source; test receipts are fixed fields
+# (assembly.TEST_TOOL_NAMES); everything else (MCP or unknown) is external body.
+_AUTHORIZED_SOURCE_TOOLS = frozenset({"read_file", "search_text", "list_files"})
+_FIXED_FIELD_TOOLS = frozenset({
+    "run_test_profile", "request_dependency_preparation",
+})
 
 
 class AgentLoopError(Exception):
@@ -246,9 +263,15 @@ class AgentLoop:
         ancestor_turn_ids: tuple[UUID, ...] = (),
         result_projection_publisher=None,
         tool_allowlist: Iterable[str] | None = None,
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         if not hasattr(client, "stream"):
             raise TypeError("client must implement ModelClient")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         if result_projection_publisher is not None and not callable(
             result_projection_publisher
         ):
@@ -328,6 +351,18 @@ class AgentLoop:
         self._memory = memory
         self._compaction_sink = compaction_sink
         self._compaction_epoch = 0
+        self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
+        self._context_recheck = None
+
+    def bind_context_recheck(self, recheck) -> None:
+        """Re-apply the disclosure view after a durable compaction sync."""
+        if recheck is not None and not callable(recheck):
+            raise TypeError("context recheck must be callable")
+        self._context_recheck = recheck
+
+    def clear_context_recheck(self) -> None:
+        self._context_recheck = None
 
     def bind_compaction_sink(self, sink) -> None:
         """Audit F12: attach this RUN's durable recorder as the compaction sink.
@@ -460,8 +495,41 @@ class AgentLoop:
             # cannot become indistinguishable from a success.
             semantic_lines: list[str] = []
             for group in batch:
+                result_names = {
+                    call.call_ref: call.item.name for call in group.calls
+                }
                 for result in group.results:
                     marker = "error" if result.is_error else "ok"
+                    tool_name = result_names.get(result.call_ref)
+                    if tool_name in _AUTHORIZED_SOURCE_TOOLS:
+                        content_class = ContentClass.AUTHORIZED_SOURCE
+                        source = DisclosureSource.TOOL
+                    elif tool_name in _FIXED_FIELD_TOOLS:
+                        content_class = ContentClass.FIXED_FIELDS
+                        source = DisclosureSource.TOOL
+                    else:
+                        content_class = ContentClass.EXTERNAL_BODY
+                        # MCP registry names are f"{server_id}__{name}"
+                        # (mcp/tool_binding.py registry_name).
+                        source = (
+                            DisclosureSource.MCP
+                            if tool_name is not None and "__" in tool_name
+                            else DisclosureSource.UNKNOWN
+                        )
+                    decision = decide_disclosure(
+                        self._disclosure_mode,
+                        content=DisclosureContent(
+                            content_class, source, authorized=True,
+                        ),
+                        purpose=DisclosurePurpose.HISTORY_REUSE,
+                        recipient=self._recipient,
+                        produced_mode=self._disclosure_mode,
+                    )
+                    if not decision.allowed_body:
+                        semantic_lines.append(
+                            f"[result {marker}] [content-withheld-by-disclosure-mode]"
+                        )
+                        continue
                     stripped = result.content.strip()
                     head = stripped.splitlines()[0][:100] if stripped else "(empty)"
                     semantic_lines.append(f"[result {marker}] {head}")
@@ -514,6 +582,8 @@ class AgentLoop:
             if sync is None:
                 raise AgentLoopError("compaction_source_versions_unavailable")
             context[:] = list(sync())
+            if self._context_recheck is not None:
+                context[:] = list(self._context_recheck(tuple(context)))
             if self.context_chars(context) + reserve <= soft:
                 return
         # Epoch cap reached while still over budget -> fail closed.

@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..disclosure import (
+    DisclosureMode,
+    DisclosurePurpose,
+    DisclosureRecipient,
+    DisclosureSource,
+    decide_file_disclosure,
+)
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from .errors import ToolConfigurationError, ToolRegistryError, tool_error_result
 from .registry import ToolRegistry
@@ -266,6 +273,8 @@ def build_repository_tool_registry(
     read_gate: PathGate | None = None,
     list_gate: PathGate | None = None,
     search_gate: PathGate | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> RepositoryToolRegistry:
     """为一个已存在的 workspace root 构建只读、未 seal 的 Registry。"""
     limits = limits or RepositoryToolLimits()
@@ -285,6 +294,8 @@ def build_repository_tool_registry(
             read_gate=read_gate,
             list_gate=list_gate,
             search_gate=search_gate,
+            disclosure_mode=disclosure_mode,
+            recipient=recipient,
         )
         return registry
     except BaseException:
@@ -300,6 +311,8 @@ def register_repository_tools(
     read_gate: PathGate | None = None,
     list_gate: PathGate | None = None,
     search_gate: PathGate | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> None:
     """把 D3 三个工具接到调用方 Registry，供 D4 组合完整 Coding catalog。
 
@@ -315,6 +328,10 @@ def register_repository_tools(
     limits = limits or RepositoryToolLimits()
     if not isinstance(limits, RepositoryToolLimits):
         raise TypeError("limits must be RepositoryToolLimits")
+    if not isinstance(disclosure_mode, DisclosureMode):
+        raise TypeError("disclosure_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
     for name, gate in (
         ("read_gate", read_gate),
         ("list_gate", list_gate),
@@ -328,6 +345,8 @@ def register_repository_tools(
         read_path_gate=read_gate,
         list_path_gate=list_gate,
         search_path_gate=search_gate,
+        disclosure_mode=disclosure_mode,
+        recipient=recipient,
     )
     read_spec, list_spec, search_spec = repository_tool_specs(limits)
     registry.register(read_spec, tools.read_file)
@@ -341,6 +360,8 @@ def register_read_file_tool(
     *,
     limits: RepositoryToolLimits | None = None,
     path_gate: Callable[[str], ToolExecutionResult | None] | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> None:
     """只注册 ``read_file``，可选在路径进入 resolver 前插入读取范围 gate。
 
@@ -357,7 +378,17 @@ def register_read_file_tool(
         raise TypeError("limits must be RepositoryToolLimits")
     if path_gate is not None and not callable(path_gate):
         raise TypeError("path_gate must be callable or None")
-    tools = _RepositoryTools(resolver, limits, read_path_gate=path_gate)
+    if not isinstance(disclosure_mode, DisclosureMode):
+        raise TypeError("disclosure_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    tools = _RepositoryTools(
+        resolver,
+        limits,
+        read_path_gate=path_gate,
+        disclosure_mode=disclosure_mode,
+        recipient=recipient,
+    )
     read_spec = repository_tool_specs(limits)[0]
     registry.register(read_spec, tools.read_file)
 
@@ -398,6 +429,8 @@ class _RepositoryTools:
         read_path_gate: PathGate | None = None,
         list_path_gate: PathGate | None = None,
         search_path_gate: PathGate | None = None,
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
     ) -> None:
         for name, gate in (
             ("read_path_gate", read_path_gate),
@@ -406,11 +439,17 @@ class _RepositoryTools:
         ):
             if gate is not None and not callable(gate):
                 raise TypeError(f"{name} must be callable or None")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+            raise TypeError("recipient must be DisclosureRecipient or None")
         self._resolver = resolver
         self._limits = limits
         self._read_path_gate = read_path_gate
         self._list_path_gate = list_path_gate
         self._search_path_gate = search_path_gate
+        self._disclosure_mode = disclosure_mode
+        self._recipient = recipient
 
     @staticmethod
     def _gate(gate: PathGate | None, path: str) -> ToolExecutionResult | None:
@@ -456,9 +495,21 @@ class _RepositoryTools:
         end_index = start_index + len(selected)
         end_line = arguments.start_line + len(selected) - 1 if selected else None
         line_truncated = start_index > 0 or end_index < total_lines
+        file_disclosure = decide_file_disclosure(
+            self._disclosure_mode,
+            path=file_read.path,
+            content=content,
+            purpose=DisclosurePurpose.TOOL_RECEIPT,
+            recipient=self._recipient,
+            source=DisclosureSource.REPOSITORY,
+            full_content=decoded,
+            line_offset=start_index,
+        )
+        content = file_disclosure.content
         payload: dict[str, Any] = {
             "byte_length": file_read.byte_length,
             "content": content,
+            "disclosure_status": file_disclosure.verdict.value,
             "end_line": end_line,
             "ok": True,
             "output_truncated": False,
@@ -467,6 +518,7 @@ class _RepositoryTools:
             "start_line": arguments.start_line,
             "total_lines": total_lines,
             "truncated": line_truncated,
+            "withheld_lines": file_disclosure.withheld_lines,
         }
         _fit_metadata_strings(
             payload,
@@ -631,7 +683,19 @@ class _RepositoryTools:
                 else:
                     skipped_invalid_utf8 += 1
                 continue
-            for line_number, line in enumerate(_iter_text_lines(decoded), 1):
+            file_disclosure = decide_file_disclosure(
+                self._disclosure_mode,
+                path=file_read.path,
+                content=decoded,
+                purpose=DisclosurePurpose.TOOL_RECEIPT,
+                recipient=self._recipient,
+                source=DisclosureSource.REPOSITORY,
+            )
+            if not file_disclosure.allowed_body:
+                continue
+            for line_number, line in enumerate(
+                _iter_text_lines(file_disclosure.content), 1
+            ):
                 for column in _literal_columns(
                     line,
                     arguments.query,

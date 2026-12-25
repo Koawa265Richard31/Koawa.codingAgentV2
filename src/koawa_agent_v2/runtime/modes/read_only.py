@@ -252,12 +252,26 @@ class ReadOnlyMode:
             lines.append("truncated: entry_scan")
         return _bounded_catalog(lines, max_chars)
 
-    def build_tool_registry(self, *, limits: Any = None) -> Any:
+    def build_tool_registry(
+        self,
+        *,
+        limits: Any = None,
+        disclosure_mode: Any = None,
+        recipient: Any = None,
+    ) -> Any:
         """构造只读工具注册表；工具层实现延迟到调用时导入。"""
 
         from .read_only_tools import build_read_only_registry
 
-        return build_read_only_registry(self.root, self.scope, limits=limits)
+        if disclosure_mode is None:
+            return build_read_only_registry(self.root, self.scope, limits=limits)
+        return build_read_only_registry(
+            self.root,
+            self.scope,
+            limits=limits,
+            disclosure_mode=disclosure_mode,
+            recipient=recipient,
+        )
 
     def collect_git_status(self, *, now: Any = None, limits: Any = None) -> Any:
         """采集只读 Git 状态摘要；采集实现延迟到调用时导入。"""

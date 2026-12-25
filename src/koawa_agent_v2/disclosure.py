@@ -30,10 +30,12 @@ pre-upgrade behavior); restricted is an explicit user choice.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 __all__ = [
     "ContentClass",
@@ -45,7 +47,10 @@ __all__ = [
     "DisclosureRecipient",
     "DisclosureSource",
     "DisclosureVerdict",
+    "FILE_CONTENT_WITHHELD_NOTICE",
+    "FileDisclosureResult",
     "decide_disclosure",
+    "decide_file_disclosure",
     "intersect_disclosure_modes",
     "recipient_from_provider",
     "recorded_disclosure_mode",
@@ -123,6 +128,30 @@ class DisclosureVerdict(StrEnum):
     WITHHOLD = "withhold"
 
 
+def _sanitized_endpoint(endpoint: str) -> str | None:
+    """Keep only scheme + host (+ port) + path; drop userinfo/query/fragment.
+
+    Malformed or host-less endpoints return None so a persisted recipient
+    never carries userinfo or other unparseable input.
+    """
+
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 @dataclass(frozen=True, slots=True)
 class DisclosureRecipient:
     """The actual model recipient being checked (never a credential value)."""
@@ -140,6 +169,13 @@ class DisclosureRecipient:
             not isinstance(self.endpoint, str) or not self.endpoint.strip()
         ):
             raise ValueError("endpoint must be non-empty text or None")
+        if self.endpoint is not None:
+            # Persisted records must never carry userinfo, query or fragment
+            # from the configured base_url; malformed or host-less URLs drop
+            # the endpoint entirely.
+            object.__setattr__(
+                self, "endpoint", _sanitized_endpoint(self.endpoint),
+            )
 
     def same_identity(self, other: "DisclosureRecipient | None") -> bool:
         """Recipient identity is provider + model; endpoint never participates."""
@@ -455,4 +491,316 @@ def reuse_recorded_decision(
         purpose=purpose,
         recipient=recipient,
         produced_mode=recorded_disclosure_mode(record),
+    )
+
+
+# ---------------------------------------------------------------------------
+# File disclosure rule (shared by AGENTS.md injection and read_file)
+# ---------------------------------------------------------------------------
+
+FILE_CONTENT_WITHHELD_NOTICE = (
+    "[file-content-withheld] 当前披露模式下不可披露该文件正文。"
+)
+
+_SECRET_FILE_NAME = re.compile(
+    r"(?i)^(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.pypirc|\.htpasswd|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)|"
+    r"credentials(?:\..*)?|"
+    r"secrets?\.(?:json|ya?ml|toml|ini|conf|cfg|properties)|"
+    r".*\.(?:pem|key|p12|pfx|jks|keystore))$"
+)
+_REAL_DATA_FILE_NAME = re.compile(
+    r"(?i)^(?:.*\.(?:sqlite3?|db|csv|tsv|parquet|xlsx?|log|dump|bak)|"
+    r".*\.local\.(?:json|ya?ml|toml|ini|conf|cfg|properties))$"
+)
+_PRIVATE_PATH_SEGMENTS = frozenset({".ssh", ".aws", ".gnupg"})
+
+
+def _file_path_class(path: str) -> ContentClass | None:
+    normalized = str(path).replace("\\", "/").strip("/")
+    segments = [segment for segment in normalized.split("/") if segment]
+    base = segments[-1].lower() if segments else ""
+    # Public keys are ordinary files even inside .ssh/.aws/.gnupg: check
+    # *.pub before the private key directory segments.
+    if base.endswith(".pub"):
+        return None
+    if any(segment.lower() in _PRIVATE_PATH_SEGMENTS for segment in segments[:-1]):
+        return ContentClass.SECRET
+    if _SECRET_FILE_NAME.match(base):
+        return ContentClass.SECRET
+    if _REAL_DATA_FILE_NAME.match(base):
+        return ContentClass.REAL_DATA
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class FileDisclosureResult:
+    """Visible file text plus the centralized decision behind it."""
+
+    verdict: DisclosureVerdict
+    content: str
+    withheld_lines: int
+    decision: DisclosureDecision
+
+    @property
+    def allowed_body(self) -> bool:
+        return self.verdict is DisclosureVerdict.ALLOW
+
+
+def _file_decision(
+    current_mode: DisclosureMode,
+    *,
+    content_class: ContentClass,
+    source: DisclosureSource,
+    authorized: bool,
+    purpose: DisclosurePurpose,
+    recipient: DisclosureRecipient | None,
+) -> DisclosureDecision:
+    return decide_disclosure(
+        current_mode,
+        content=DisclosureContent(
+            content_class, source, authorized=authorized,
+        ),
+        purpose=purpose,
+        recipient=recipient,
+    )
+
+
+def _visible_line(
+    line: str,
+    *,
+    in_pem_body: bool,
+    mode: DisclosureMode,
+    is_source: bool,
+    in_multiline_literal: bool = False,
+) -> tuple[str, ContentClass]:
+    """Apply the shared file-type redaction rule and return the visible line."""
+
+    # Lazy import avoids disclosure -> recovery/__init__ -> control.models ->
+    # disclosure at module import time.
+    from .recovery.redaction import (
+        REDACTED,
+        redact_credential_line,
+        redact_real_data_line,
+        redact_source_real_data_line,
+        redact_strict_line,
+        split_line_ending,
+    )
+
+    body, ending = split_line_ending(line)
+    if not body.strip():
+        return line, ContentClass.AUTHORIZED_SOURCE
+    if in_pem_body:
+        indentation = body[: len(body) - len(body.lstrip())]
+        return indentation + REDACTED + ending, ContentClass.SECRET
+    if is_source:
+        # Source files only redact credential literals, known token shapes,
+        # credential-bearing URLs and PEM bodies; identifiers and expressions
+        # stay untouched.  Restricted mode additionally redacts real-data
+        # literals (real-data keys and DB/cache protocol URLs) in source; both
+        # rules run on the same line so a credential hit cannot hide them.
+        credential_line = redact_credential_line(line)
+        if mode is DisclosureMode.RESTRICTED:
+            real_line = redact_source_real_data_line(credential_line)
+            if credential_line != line:
+                return real_line, ContentClass.SECRET
+            if real_line != line:
+                return real_line, ContentClass.REAL_DATA
+            return line, ContentClass.AUTHORIZED_SOURCE
+        if credential_line != line:
+            return credential_line, ContentClass.SECRET
+        return line, ContentClass.AUTHORIZED_SOURCE
+    # Non-source files follow the strict persisted-text policy; restricted
+    # mode also redacts real-data values even when the line holds credentials.
+    credential_line = redact_strict_line(
+        line, keep_triple_delimiters=in_multiline_literal,
+    )
+    real_line = redact_real_data_line(credential_line)
+    if mode is DisclosureMode.RESTRICTED:
+        if credential_line != line:
+            return real_line, ContentClass.SECRET
+        if real_line != credential_line:
+            return real_line, ContentClass.REAL_DATA
+        return line, ContentClass.AUTHORIZED_SOURCE
+    if credential_line != line:
+        return credential_line, ContentClass.SECRET
+    if real_line != credential_line:
+        return credential_line, ContentClass.REAL_DATA
+    return line, ContentClass.AUTHORIZED_SOURCE
+
+
+def decide_file_disclosure(
+    current_mode: DisclosureMode,
+    *,
+    path: str,
+    content: str,
+    purpose: DisclosurePurpose = DisclosurePurpose.CONTEXT_ASSEMBLY,
+    recipient: DisclosureRecipient | None = None,
+    source: DisclosureSource = DisclosureSource.REPOSITORY,
+    authorized: bool = True,
+    full_content: str | None = None,
+    line_offset: int = 0,
+) -> FileDisclosureResult:
+    """Apply the shared file disclosure rule to one repository file body.
+
+    Only credential and real-data *files* (for example ``.env`` or ``*.key``)
+    are withheld as a whole; public keys (``*.pub``) are ordinary files even
+    inside ``.ssh``/``.aws``/``.gnupg``.  An unauthorized file body is never
+    returned (whole-content withholding).  For authorized ordinary files the
+    body stays line-for-line: source files (``redaction.SOURCE_EXTENSIONS``)
+    redact only credential literals, known token shapes, credential-bearing
+    URLs and PEM bodies, while non-source files follow the strict persisted
+    policy and restricted mode also redacts real-data connection strings in
+    place; restricted mode adds real-data literals and DB/cache protocol URLs
+    for source files too.  String literals keep their prefixes and triple
+    quotes; multi-line sensitive literals redact each body line in place
+    without changing the line count.  Real-data files are withheld whole in
+    restricted mode and readable in full mode (with credential values still
+    redacted in place).  Private-key PEM blocks inside an ordinary file redact
+    only the block body lines.
+    """
+
+    if not isinstance(current_mode, DisclosureMode):
+        raise TypeError("current_mode must be DisclosureMode")
+    if not isinstance(path, str):
+        raise TypeError("path must be str")
+    if not isinstance(content, str):
+        raise TypeError("content must be str")
+    if not isinstance(purpose, DisclosurePurpose):
+        raise TypeError("purpose must be DisclosurePurpose")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+    if not isinstance(source, DisclosureSource):
+        raise TypeError("source must be DisclosureSource")
+    if not isinstance(authorized, bool):
+        raise TypeError("authorized must be bool")
+    if full_content is not None and not isinstance(full_content, str):
+        raise TypeError("full_content must be str or None")
+    if not isinstance(line_offset, int) or isinstance(line_offset, bool) or line_offset < 0:
+        raise TypeError("line_offset must be an int >= 0")
+
+    from .recovery.redaction import (
+        is_source_path,
+        pem_block_flags,
+        redact_multiline_literals,
+        split_line_ending,
+    )
+
+    path_class = _file_path_class(path)
+    is_source = is_source_path(path)
+    lines = content.splitlines(keepends=True)
+    total_lines = len(lines)
+
+    def file_decision(content_class: ContentClass) -> DisclosureDecision:
+        return _file_decision(
+            current_mode,
+            content_class=content_class,
+            source=source,
+            authorized=authorized,
+            purpose=purpose,
+            recipient=recipient,
+        )
+
+    if path_class is ContentClass.SECRET:
+        decision = file_decision(ContentClass.SECRET)
+        return FileDisclosureResult(
+            DisclosureVerdict.WITHHOLD,
+            FILE_CONTENT_WITHHELD_NOTICE,
+            total_lines,
+            decision,
+        )
+
+    if path_class is ContentClass.REAL_DATA:
+        decision = file_decision(ContentClass.REAL_DATA)
+        if not decision.allowed_body:
+            return FileDisclosureResult(
+                DisclosureVerdict.FIXED_FIELDS,
+                FILE_CONTENT_WITHHELD_NOTICE,
+                total_lines,
+                decision,
+            )
+    else:
+        decision = file_decision(ContentClass.AUTHORIZED_SOURCE)
+        if not decision.allowed_body:
+            return FileDisclosureResult(
+                DisclosureVerdict.WITHHOLD,
+                FILE_CONTENT_WITHHELD_NOTICE,
+                total_lines,
+                decision,
+            )
+
+    context_lines = (
+        full_content.splitlines()
+        if full_content is not None
+        else content.splitlines()
+    )
+    context_flags = pem_block_flags(context_lines)
+    selected_flags = context_flags[line_offset : line_offset + total_lines]
+    multiline_source = full_content if full_content is not None else content
+    multiline_text, multiline_classes_full = redact_multiline_literals(
+        multiline_source,
+        source=is_source,
+        restricted=current_mode is DisclosureMode.RESTRICTED,
+    )
+    if full_content is not None:
+        full_multiline_lines = multiline_text.splitlines(keepends=True)
+        multiline_classes: dict[int, str] = {}
+        multiline_lines: list[str] = []
+        for local_index, line in enumerate(lines):
+            global_index = line_offset + local_index
+            transformed = (
+                full_multiline_lines[global_index]
+                if global_index < len(full_multiline_lines)
+                else line
+            )
+            _, local_ending = split_line_ending(line)
+            transformed_body, _ = split_line_ending(transformed)
+            multiline_lines.append(transformed_body + local_ending)
+            if global_index in multiline_classes_full:
+                multiline_classes[local_index] = multiline_classes_full[
+                    global_index
+                ]
+    else:
+        multiline_classes = multiline_classes_full
+        multiline_lines = multiline_text.splitlines(keepends=True)
+    kept: list[str] = []
+    withheld_lines = 0
+    allowed_decision: DisclosureDecision | None = None
+    for index, line in enumerate(lines):
+        in_pem_body = (
+            selected_flags[index] if index < len(selected_flags) else False
+        )
+        multiline_class = multiline_classes.get(index)
+        candidate = (
+            multiline_lines[index]
+            if multiline_class is not None and index < len(multiline_lines)
+            else line
+        )
+        visible, line_class = _visible_line(
+            candidate,
+            in_pem_body=in_pem_body,
+            mode=current_mode,
+            is_source=is_source,
+            in_multiline_literal=multiline_class is not None,
+        )
+        if multiline_class == "secret":
+            line_class = ContentClass.SECRET
+        elif multiline_class == "real_data" and (
+            line_class is not ContentClass.SECRET
+        ):
+            line_class = ContentClass.REAL_DATA
+        if path_class is ContentClass.REAL_DATA:
+            line_class = ContentClass.REAL_DATA
+        if in_pem_body or visible != line:
+            withheld_lines += 1
+        if line_class is ContentClass.AUTHORIZED_SOURCE:
+            allowed_decision = allowed_decision or file_decision(line_class)
+        kept.append(visible)
+    if path_class is ContentClass.REAL_DATA:
+        allowed_decision = file_decision(ContentClass.REAL_DATA)
+    return FileDisclosureResult(
+        DisclosureVerdict.ALLOW,
+        "".join(kept),
+        withheld_lines,
+        allowed_decision or file_decision(ContentClass.AUTHORIZED_SOURCE),
     )

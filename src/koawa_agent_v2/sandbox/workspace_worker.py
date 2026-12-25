@@ -9,6 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+from ..disclosure import DisclosureMode
 from ..editing.protocol import PatchLimits
 from ..editing.tools import register_patch_tool
 from ..execution.loop import ToolExecutionContext
@@ -56,6 +57,12 @@ def _repository_tool(root: Path, request: dict) -> dict:
         raise SandboxWriteError("invalid_sandbox_workspace_tool_operation")
     repository_limits = RepositoryToolLimits(**request["repository_limits"])
     patch_limits = PatchLimits(**request["patch_limits"])
+    try:
+        disclosure_mode = DisclosureMode(
+            request.get("disclosure_mode", DisclosureMode.FULL.value)
+        )
+    except (TypeError, ValueError):
+        raise SandboxWriteError("invalid_sandbox_workspace_tool_operation") from None
     resolver = WorkspacePathResolver(
         root,
         hard_max_read_bytes=max(repository_limits.max_file_bytes, patch_limits.max_file_bytes),
@@ -68,7 +75,10 @@ def _repository_tool(root: Path, request: dict) -> dict:
         receipt = {"digest": result.patch_sha256, "paths": [item.path for item in result.files]}
 
     with RepositoryToolRegistry(resolver) as registry:
-        register_repository_tools(registry, resolver, limits=repository_limits)
+        register_repository_tools(
+            registry, resolver, limits=repository_limits,
+            disclosure_mode=disclosure_mode,
+        )
         register_repo_map_tool(registry, resolver)
         register_patch_tool(
             registry, root, resolver, limits=patch_limits,

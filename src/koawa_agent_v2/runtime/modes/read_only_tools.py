@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeAlias
 
+from ...disclosure import DisclosureMode, DisclosureRecipient
 from ...execution.loop import ToolExecutionResult
 from ...tools.errors import tool_error_result
 from ...tools.repository import (
@@ -41,6 +42,8 @@ def build_read_only_registry(
     scope: ReadScope,
     *,
     limits: RepositoryToolLimits | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> RepositoryToolRegistry:
     """为 ``read_only`` 档构建只含 ``read_file`` 的 Registry。
 
@@ -68,6 +71,8 @@ def build_read_only_registry(
             resolver,
             limits=limits,
             path_gate=_scope_gate(scope),
+            disclosure_mode=disclosure_mode,
+            recipient=recipient,
         )
         return registry
     except BaseException:
@@ -81,6 +86,8 @@ def register_read_only_tools(
     *,
     scope: ReadScope,
     limits: RepositoryToolLimits | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> None:
     """给已经持有 resolver 的调用方注册 ``read_only`` 的 ``read_file``。
 
@@ -96,6 +103,8 @@ def register_read_only_tools(
         resolver,
         limits=limits,
         path_gate=_scope_gate(scope),
+        disclosure_mode=disclosure_mode,
+        recipient=recipient,
     )
 
 

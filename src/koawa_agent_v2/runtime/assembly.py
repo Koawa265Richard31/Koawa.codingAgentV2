@@ -57,6 +57,7 @@ from ..mcp.transport import TransportError
 from ..model.openai_client import OpenAICompatibleChatClient
 from ..security import SecurityGate
 from .config import resolve_canary_key
+from ..disclosure import recipient_from_provider
 from ..model.protocol import ModelContextItem
 from ..model.stream import StreamLimits
 from ..authorization.policy import (
@@ -245,6 +246,8 @@ class AssembledRuntime:
             checkpoint_store=self.checkpoint_store,
             owner_id=self.config.owner_id,
             lease_seconds=self.config.lease_seconds,
+            disclosure_mode=self.config.disclosure_mode,
+            recipient=recipient_from_provider(self.config.provider),
         )
 
     def recover_child_turns(self, thread_id) -> tuple:
@@ -935,6 +938,8 @@ def _finish_execution_plane(
                 config.disclosure_mode, config.disclosure_recipient,
             )
         ),
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient_from_provider(config.provider),
     )
     loop = build_agent_loop(loop_factory)
     checkpoint_store = control.checkpoint_store
@@ -948,6 +953,8 @@ def _finish_execution_plane(
         checkpoint_store=checkpoint_store,
         owner_id=config.owner_id,
         lease_seconds=config.lease_seconds,
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient_from_provider(config.provider),
     )
     assembled = AssembledRuntime(
         config=config,
@@ -1005,7 +1012,10 @@ def _assemble_read_only_plane(
     mode = control.read_only_mode
     if mode is None:
         mode = _open_read_only_mode(config.repo)
-    registry = mode.build_tool_registry()
+    registry = mode.build_tool_registry(
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient_from_provider(config.provider),
+    )
     try:
         return _finish_execution_plane(
             control,
@@ -1102,6 +1112,8 @@ def _assemble_sandbox_write_plane(
             protected_patterns=tuple(config.policy.protected_paths),
             workspace_scope=workspace_scope(config.workspace_mode),
             delivery_status=lambda: model_delivery_status(control.approvals, mode),
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
         return _finish_execution_plane(
             control,
@@ -1263,6 +1275,8 @@ def _assemble_workspace_write_plane(
             protected_patterns=tuple(config.policy.protected_paths),
             write_gate=_workspace_write_path_gate(session),
             workspace_scope=workspace_scope(config.workspace_mode),
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
         mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
             control, granted_plan, launcher_builder=launcher_builder,
@@ -1392,6 +1406,8 @@ def _assemble_user_trust_plane(
         # 挂载 gate 只能约束显式路径参数；按仓库根工作的 git_status /
         # git_diff / repo_map 无法被挂载范围约束，user_trust 档一律不装配。
         include_repository_wide_tools=False,
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient_from_provider(config.provider),
     )
     mcp_sessions: tuple = ()
     try:
@@ -1592,6 +1608,8 @@ def assemble_execution_plane(
             # are refused at the patch-tool boundary.
             protected_patterns=config.policy.verification_protected_paths,
             dependency_scope=dependency_scope,
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
         mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
             control, granted_plan, launcher_builder=launcher_builder,
@@ -1654,7 +1672,11 @@ def refresh_read_only_mode(
     if not callable(build):
         raise RuntimeAssemblyError("invalid_read_only_mode")
     old_registry = assembled.registry
-    registry = build()
+    config = assembled.config
+    registry = build(
+        disclosure_mode=config.disclosure_mode,
+        recipient=recipient_from_provider(config.provider),
+    )
     try:
         executor = _bind_ledger_policy(
             assembled.config,
@@ -1666,7 +1688,6 @@ def refresh_read_only_mode(
             None,
             read_only=True,
         )
-        config = assembled.config
         loop_factory = AgentLoopFactory(
             client=assembled.client,
             tool_executor=executor,
@@ -1681,6 +1702,8 @@ def refresh_read_only_mode(
             trace_sink=assembled.trace_sink,
             correlation_id=assembled.correlation_id,
             result_projection_publisher=None,
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
         loop = build_agent_loop(loop_factory)
         worker = TurnWorker(
@@ -1693,6 +1716,8 @@ def refresh_read_only_mode(
             checkpoint_store=assembled.checkpoint_store,
             owner_id=config.owner_id,
             lease_seconds=config.lease_seconds,
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
     except BaseException:
         close = getattr(registry, "close", None)
