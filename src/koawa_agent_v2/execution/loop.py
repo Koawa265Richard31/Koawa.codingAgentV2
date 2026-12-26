@@ -83,6 +83,12 @@ class AgentLoopApprovalWaiting(AgentLoopError):
     """Policy durably suspended the Turn before any tool claim or side effect."""
 
 
+class AgentLoopDelegationWaiting(AgentLoopError):
+    """A delegated child is queued; the parent Turn waits for its result."""
+
+    delegation_waiting = True
+
+
 class ModelClient(Protocol):
     """Provider adapter 需要实现的同步 typed-stream 端口。"""
 
@@ -856,6 +862,10 @@ class AgentLoop:
                 )
             except AgentLoopCancelled: raise
             except Exception as exc:
+                if bool(getattr(exc, "delegation_waiting", False)):
+                    raise AgentLoopDelegationWaiting(
+                        getattr(exc, "code", "delegation_waiting")
+                    ) from None
                 if bool(getattr(exc, "recovery_blocked", False)):
                     raise AgentLoopRecoveryBlocked(
                         getattr(exc, "code", "tool_recovery_blocked")
@@ -1036,6 +1046,10 @@ class AgentLoop:
                 except AgentLoopCancelled:
                     raise
                 except Exception as exc:
+                    if bool(getattr(exc, "delegation_waiting", False)):
+                        raise AgentLoopDelegationWaiting(
+                            getattr(exc, "code", "delegation_waiting")
+                        ) from None
                     if bool(getattr(exc, "recovery_blocked", False)):
                         raise AgentLoopRecoveryBlocked(
                             getattr(exc, "code", "tool_recovery_blocked")

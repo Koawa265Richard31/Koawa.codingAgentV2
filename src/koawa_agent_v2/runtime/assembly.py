@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 from ..authorization.approval_service import ApprovalService
 from ..agents.control import AgentControlPlane
 from ..control.durable_json import CanonicalTextPolicy
+from ..control.models import TurnStatus
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
 from ..execution.loop import (
@@ -98,7 +99,11 @@ from .config import (
     WorkspaceMode,
     resolve_api_key,
 )
-from .modes.model_context import model_instructions, workspace_scope
+from .modes.model_context import (
+    model_instructions,
+    test_profiles_instruction,
+    workspace_scope,
+)
 from .loop_factory import AgentLoopFactory, build_agent_loop
 
 _logger = logging.getLogger(__name__)
@@ -248,6 +253,7 @@ class AssembledRuntime:
             lease_seconds=self.config.lease_seconds,
             disclosure_mode=self.config.disclosure_mode,
             recipient=recipient_from_provider(self.config.provider),
+            slot_gate=getattr(self.delegation, "slot_gate", None),
         )
 
     def recover_child_turns(self, thread_id) -> tuple:
@@ -257,6 +263,73 @@ class AssembledRuntime:
         if delegation is None:
             return ()
         return delegation.recover_thread(thread_id)
+
+    def resume_parent_turn(self, turn_id, *, chat: bool | None = None):
+        """Execute a resumed parent Turn with the standard worker settings.
+
+        The assembly-level, command-independent continuation entry: it uses
+        the same context, task/chat selection and claim gate as a fresh
+        command and drives waiting-child pauses until the Turn settles.  Chat
+        Turns are recognised from the durable thread workspace reference when
+        the caller has no in-process chat-turn set (fresh process).
+        """
+
+        resolved = UUID(str(turn_id))
+        current = self.runtime.get_turn(resolved)
+        if current.status is not TurnStatus.QUEUED:
+            return None
+        if chat is None:
+            chat = self._is_chat_turn(current)
+        instruction = test_profiles_instruction(self.config)
+        standing = () if instruction is None else (instruction,)
+        if chat:
+            build_worker = lambda: self.build_worker(
+                standing, task_mode=False, claim_gate=True,
+            )
+        else:
+            build_worker = lambda: self.build_worker(standing, task_mode=True)
+        current_id, current_version = current.turn_id, current.version
+        while True:
+            result = build_worker().execute(current_id, current_version)
+            turn = result.turn
+            if turn.status is not TurnStatus.PAUSED:
+                return result
+            status = self.advance_waiting_parent(turn.turn_id)
+            if status is not TurnStatus.QUEUED:
+                return result
+            queued = self.runtime.get_turn(turn.turn_id)
+            if queued.status is not TurnStatus.QUEUED:
+                return result
+            current_id, current_version = queued.turn_id, queued.version
+
+    def _is_chat_turn(self, turn) -> bool:
+        try:
+            thread = self.runtime.get_thread(turn.thread_id)
+        except Exception:
+            return False
+        ref = getattr(thread, "workspace_ref", "")
+        return isinstance(ref, str) and ref.startswith("chat-")
+
+    def advance_waiting_parent(self, turn_id):
+        """Drive queued children of a waiting parent Turn (#51)."""
+
+        delegation = self.delegation
+        if delegation is None:
+            return None
+        advance = getattr(delegation, "advance_waiting_parent", None)
+        if not callable(advance):
+            return None
+        return advance(turn_id)
+
+    def register_parent_runner(self, turn_id, runner) -> None:
+        """Register how to execute a paused delegation parent after resume."""
+
+        delegation = self.delegation
+        if delegation is None:
+            return
+        register = getattr(delegation, "register_parent_runner", None)
+        if callable(register):
+            register(turn_id, runner)
 
     def delegation_descriptor(self) -> dict[str, object] | None:
         """Return the mode-owned delegation descriptor, when the mode has one.
@@ -291,6 +364,18 @@ class AssembledRuntime:
         # delegation，因此无条件关闭（close 幂等）。
         delegation = self.delegation
         if delegation is not None:
+            # Let background parent continuations finish before the scheduler
+            # drops process-local slot leases and snapshots close.
+            wait_for_continuations = getattr(
+                delegation, "wait_for_continuations", None,
+            )
+            if callable(wait_for_continuations):
+                try:
+                    wait_for_continuations(timeout=10.0)
+                except Exception as exc:
+                    _logger.warning(
+                        "delegation continuation wait failed: %r", exc,
+                    )
             scheduler = getattr(delegation, "scheduler", None)
             close = getattr(scheduler, "close", None)
             if callable(close):
@@ -1499,6 +1584,9 @@ def _finish_delegation(assembled: AssembledRuntime, control: ControlPlaneRuntime
     delegation.attach(assembled)
     holder.attach(delegation)
     object.__setattr__(assembled, "delegation", delegation)
+    # Assembly-level, command-independent continuation for a parked parent;
+    # a fresh process can finish a recovered parent as soon as it is wired.
+    delegation.register_parent_executor(assembled.resume_parent_turn)
     return assembled
 
 

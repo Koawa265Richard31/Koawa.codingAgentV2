@@ -12,7 +12,7 @@ from uuid import UUID, uuid4, uuid5
 
 from ..authorization.approval_service import ApprovalService
 from ..errors import AgentError
-from ..control.models import TurnStatus
+from ..control.models import TERMINAL_TURN_STATUSES, TurnStatus
 from ..control.runtime import ThreadRuntime
 from ..control.sqlite_store import SqliteEventStore
 from ..execution.loop import AgentLoop, ToolExecutionContext, ToolExecutionResult
@@ -878,7 +878,14 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         disclosure_mode=config.disclosure_mode,
         recipient=recipient,
     )
+    loaded_active_turn_id = None
     if thread_id is not None:
+        try:
+            loaded_active_turn_id = app.assembled.runtime.get_thread(
+                thread_id
+            ).active_turn_id
+        except Exception:
+            loaded_active_turn_id = None
         try:
             history = SessionHistory.from_thread(
                 app.assembled.store,
@@ -894,6 +901,7 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             )
         except SessionHistoryError:
             thread_id = None
+            loaded_active_turn_id = None
     # D13-D23-005: replay persisted cross-turn summaries after a restart.
     if preloaded_summaries:
         history.preload_summaries(preloaded_summaries)
@@ -951,7 +959,115 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         f"  thread: {thread_id or 'new (created on first message)'}\n"
         f"type /help for commands"
     )
+    shown_turn_ids: set[_UUID] = set()
+    pending_turn_ids: set[_UUID] = set()
+    history_turn_ids: set[_UUID] = set()
+
+    def _remember_loaded_turns(loaded_history) -> None:
+        """Mark loaded Turns as projected into history and already shown.
+
+        A Turn still tracked as pending was answered after its command
+        returned and the user has never seen that answer; it stays pending so
+        the next prompt prints it once, even though the loaded history already
+        carries the Turn (show_resumed_turns then skips appending a copy).
+        """
+
+        history_turn_ids.clear()
+        for loaded in loaded_history.turns:
+            if loaded.turn_id is None:
+                continue
+            history_turn_ids.add(loaded.turn_id)
+            if loaded.turn_id in pending_turn_ids:
+                continue
+            shown_turn_ids.add(loaded.turn_id)
+
+    def _track_active_turn(active_turn_id) -> None:
+        """Track a loaded thread's active Turn as waiting to be shown.
+
+        A Turn parked on delegated children in a previous process is still
+        attached to its thread, but ``SessionHistory.from_thread`` only loads
+        terminal Turns.  Once a later slot release resumes and finishes it in
+        the background, the CLI must print its answer like any other resumed
+        Turn instead of only remembering Turns created by this process.
+
+        The Turn may also settle between the CLI reading ``active_turn_id``
+        and ``from_thread`` loading the thread; it is then already in the
+        loaded history, but the user has never seen it, so it stays pending
+        and prints once.  ``show_resumed_turns`` then skips appending a
+        duplicate history Turn because ``_remember_loaded_turns`` records the
+        already-projected id.  Calling this before ``_remember_loaded_turns``
+        keeps the loaded copy from being marked shown first.
+        """
+
+        if active_turn_id is None:
+            return
+        if active_turn_id in shown_turn_ids:
+            return
+        pending_turn_ids.add(active_turn_id)
+
+    def _track_pending_turn(payload: dict) -> None:
+        """Remember a Turn whose command returned before its answer existed."""
+
+        raw_turn_id = payload.get("turn_id")
+        if not raw_turn_id:
+            return
+        try:
+            turn_id = _UUID(str(raw_turn_id))
+        except (TypeError, ValueError):
+            return
+        if turn_id not in shown_turn_ids:
+            pending_turn_ids.add(turn_id)
+
+    def show_resumed_turns() -> None:
+        """Show final answers of this thread's Turns that settled unshown.
+
+        Turns parked on delegated children (or deferred for capacity) return
+        before their final answer exists and are tracked from the command
+        payload; the background continuation finishes them later.  Printing
+        them after each command (before the next prompt) keeps that answer
+        visible without reusing any command's event sink or rescanning the
+        event log on every prompt.
+        """
+
+        if thread_id is None:
+            return
+        for turn_id in tuple(pending_turn_ids):
+            try:
+                turn = app.assembled.runtime.get_turn(turn_id)
+            except Exception:
+                continue
+            if turn.thread_id != thread_id:
+                continue
+            if turn.status not in TERMINAL_TURN_STATUSES:
+                continue
+            pending_turn_ids.discard(turn_id)
+            shown_turn_ids.add(turn_id)
+            final_text = turn.outcome or ""
+            if final_text:
+                print(f"  [resumed turn {turn_id}]")
+                print(("agent> " + final_text).rstrip())
+            else:
+                print(f"  [resumed turn {turn_id}: {turn.status.value}]")
+            if turn_id not in history_turn_ids:
+                try:
+                    history.append(
+                        SessionTurn(
+                            user_input=turn.user_input,
+                            final_text=final_text or None,
+                            turn_id=turn_id,
+                            status=turn.status.value,
+                            error=turn.error,
+                        )
+                    )
+                    history_turn_ids.add(turn_id)
+                except Exception:
+                    pass
+
+    _track_active_turn(loaded_active_turn_id)
+    _remember_loaded_turns(history)
+
     while True:
+        show_resumed_turns()
         try:
             line = input("you> ")
         except EOFError:
@@ -1066,21 +1182,39 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             print("  usage: /resume <turn-id> (use /status to list turns)")
             continue
         if text.startswith("/resume "):
-            print(app.resume(text[8:].strip()).to_json())
+            raw_turn_id = text[8:].strip()
+            try:
+                resume_turn_id = _UUID(raw_turn_id)
+            except ValueError:
+                resume_turn_id = None
+            if resume_turn_id is not None and resume_turn_id not in shown_turn_ids:
+                pending_turn_ids.add(resume_turn_id)
+            print(app.resume(raw_turn_id).to_json())
             continue
         if text.startswith("/thread "):
             try:
-                thread_id = _UUID(text[8:].strip())
-                history = SessionHistory.from_thread(
+                candidate = _UUID(text[8:].strip())
+                active_turn_id = None
+                try:
+                    active_turn_id = app.assembled.runtime.get_thread(
+                        candidate
+                    ).active_turn_id
+                except Exception:
+                    active_turn_id = None
+                loaded = SessionHistory.from_thread(
                     app.assembled.store,
                     app.assembled.runtime,
-                    thread_id,
+                    candidate,
                     provider=config.provider.provider,
                     limits=limits,
                     summarize=summarize,
                     disclosure_mode=config.disclosure_mode,
                     recipient=recipient,
                 )
+                thread_id = candidate
+                history = loaded
+                _track_active_turn(active_turn_id)
+                _remember_loaded_turns(history)
                 print(f"switched to thread {thread_id}")
             except (ValueError, SessionHistoryError) as exc:
                 print(f"cannot switch thread: {getattr(exc, 'code', exc)}")
@@ -1108,16 +1242,46 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         thinking.finish()
         payload = outcome.payload
         final_text = payload.get("final_text") or ""
-        print(("agent> " + final_text).rstrip() if final_text else f"agent> [{outcome.code}] {payload.get('error')}")
+        waiting_for_child = (
+            outcome.code == "turn_waiting_for_child"
+            or (
+                payload.get("status") == "paused"
+                and payload.get("reason") == "waiting_for_child"
+            )
+        )
+        deferred = (
+            outcome.code == "turn_slot_unavailable"
+            or payload.get("deferred") is True
+        )
+        if waiting_for_child:
+            print(_waiting_for_child_line(payload))
+        elif deferred:
+            print(
+                "  [turn deferred: "
+                + str(payload.get("reason") or "slot_unavailable")
+                + "]"
+            )
+        else:
+            print(("agent> " + final_text).rstrip() if final_text else f"agent> [{outcome.code}] {payload.get('error')}")
         if thread_id is None and payload.get("thread_id"):
             thread_id = _UUID(payload["thread_id"])
             save_marker()
-        if outcome.ok and payload.get("turn_id"):
+        if waiting_for_child:
+            # Parked on delegated children, not failed: the final answer is
+            # printed by show_resumed_turns() once the continuation settles.
+            _track_pending_turn(payload)
+        elif deferred:
+            # Capacity refused admission before any execution: the Turn is
+            # still QUEUED, not failed.  A later /resume finishes it and
+            # show_resumed_turns() prints the answer.
+            _track_pending_turn(payload)
+        elif outcome.ok and payload.get("turn_id"):
+            turn_id = _UUID(payload["turn_id"])
             history.append(
                 SessionTurn(
                     user_input=text,
                     final_text=final_text or None,
-                    turn_id=_UUID(payload["turn_id"]),
+                    turn_id=turn_id,
                     status=payload.get("status"),
                     error=payload.get("error"),
                     changed_files=_turn_changed_files(app, before_position),
@@ -1125,24 +1289,35 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 disclosure_mode=config.disclosure_mode,
                 recipient=recipient,
             )
+            history_turn_ids.add(turn_id)
+            shown_turn_ids.add(turn_id)
+            pending_turn_ids.discard(turn_id)
             drain_approvals()
         elif payload.get("status") == "waiting_for_approval":
+            # Approval can resume the same Turn synchronously (drain_approvals
+            # or /approve); keep it tracked so the settled answer is shown and
+            # history is updated before the next prompt.
+            _track_pending_turn(payload)
             drain_approvals()
         else:
             # D13-D23-003: failed turns enter the same-process history so the
             # next round's context carries the failure echo like a restart would.
             if payload.get("turn_id"):
+                turn_id = _UUID(payload["turn_id"])
                 history.append(
                     SessionTurn(
                         user_input=text,
                         final_text=None,
-                        turn_id=_UUID(payload["turn_id"]),
+                        turn_id=turn_id,
                         status=payload.get("status"),
                         error=payload.get("error"),
                     ),
                     disclosure_mode=config.disclosure_mode,
                     recipient=recipient,
                 )
+                history_turn_ids.add(turn_id)
+                shown_turn_ids.add(turn_id)
+                pending_turn_ids.discard(turn_id)
             error_text = payload.get("error") or ""
             print(f"  [turn failed: {outcome.code}]")
             if "resource_budget_exceeded" in error_text:
@@ -1160,6 +1335,26 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             f"  [ctx] history_turns={history.turn_count} "
             f"projected_items={len(history.context_items())}"
         )
+
+
+def _waiting_for_child_line(payload) -> str:
+    """One-line operator message naming the children a parent Turn waits on."""
+
+    children = payload.get("children")
+    labels: list[str] = []
+    if isinstance(children, list):
+        for child in children:
+            if not isinstance(child, dict):
+                continue
+            agent = child.get("child_agent_id")
+            turn = child.get("child_turn_id")
+            text = str(agent) if agent else ""
+            if turn:
+                text = (text + " " if text else "") + f"(turn {turn})"
+            if text:
+                labels.append(text)
+    detail = ", ".join(labels) if labels else "unknown child"
+    return f"  [waiting for child: {detail}]"
 
 
 def _store_position(app) -> int:

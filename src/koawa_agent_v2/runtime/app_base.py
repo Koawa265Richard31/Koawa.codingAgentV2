@@ -114,7 +114,13 @@ class AppRuntimeBase:
             ),
         )
         self._execution_plane = execution
+        self._on_execution_plane_assembled(execution)
         return execution
+
+    def _on_execution_plane_assembled(self, execution: AssembledRuntime) -> None:
+        """Hook for command groups to wire assembly-level executors."""
+
+        return None
 
     def _mode_facade(self, unavailable_code: str) -> object:
         execution = self._ensure_execution_plane()

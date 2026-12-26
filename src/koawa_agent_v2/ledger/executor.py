@@ -514,7 +514,17 @@ class LedgerExecutor:
                 self._fault("after_handler", claimed)
             except AgentLoopCancelled:
                 raise
-            except Exception:
+            except Exception as exc:
+                if bool(getattr(exc, "delegation_waiting", False)):
+                    # The handler only queued a child task and left the parent
+                    # Turn to wait; no external side effect was committed by
+                    # this tool, so release the claim back to PREPARED for the
+                    # resumed replay of the exact call.
+                    try:
+                        self._ledger.release_not_applied(claimed, actor="ledger")
+                    finally:
+                        self._release_active_claim(authorization)
+                    raise
                 if claimed.profile.recovery_mode is RecoveryMode.RETRY:
                     raise ToolOutcomeBlocked("tool_retry_required") from None
                 try:
