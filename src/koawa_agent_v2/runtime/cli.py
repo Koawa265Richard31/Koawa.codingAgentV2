@@ -982,20 +982,26 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             shown_turn_ids.add(loaded.turn_id)
 
     def _track_active_turn(active_turn_id) -> None:
-        """Track a loaded thread's still-active Turn as waiting to be shown.
+        """Track a loaded thread's active Turn as waiting to be shown.
 
         A Turn parked on delegated children in a previous process is still
         attached to its thread, but ``SessionHistory.from_thread`` only loads
         terminal Turns.  Once a later slot release resumes and finishes it in
         the background, the CLI must print its answer like any other resumed
         Turn instead of only remembering Turns created by this process.
+
+        The Turn may also settle between the CLI reading ``active_turn_id``
+        and ``from_thread`` loading the thread; it is then already in the
+        loaded history, but the user has never seen it, so it stays pending
+        and prints once.  ``show_resumed_turns`` then skips appending a
+        duplicate history Turn because ``_remember_loaded_turns`` records the
+        already-projected id.  Calling this before ``_remember_loaded_turns``
+        keeps the loaded copy from being marked shown first.
         """
 
         if active_turn_id is None:
             return
         if active_turn_id in shown_turn_ids:
-            return
-        if active_turn_id in history_turn_ids:
             return
         pending_turn_ids.add(active_turn_id)
 
@@ -1057,8 +1063,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 except Exception:
                     pass
 
-    _remember_loaded_turns(history)
     _track_active_turn(loaded_active_turn_id)
+    _remember_loaded_turns(history)
 
     while True:
         show_resumed_turns()
@@ -1207,8 +1213,8 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 )
                 thread_id = candidate
                 history = loaded
-                _remember_loaded_turns(history)
                 _track_active_turn(active_turn_id)
+                _remember_loaded_turns(history)
                 print(f"switched to thread {thread_id}")
             except (ValueError, SessionHistoryError) as exc:
                 print(f"cannot switch thread: {getattr(exc, 'code', exc)}")

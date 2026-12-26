@@ -79,8 +79,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from ..agents.control import Principal, terminal_result_identity
 from ..agents.graph import (
     TERMINAL_AGENT_STATES,
     AgentError,
@@ -1026,6 +1027,13 @@ class ThreadDelegationRuntime:
         # 由当前推进者结束前再跑一轮，不另起线程、也不 join 命令线程。
         self._parent_drivers: dict[UUID, threading.Thread] = {}
         self._parent_redrive: set[UUID] = set()
+        # 每个父回合的驱动登记代次：每次有新驱动登记(持久推进信号与登记在
+        # 同一临界区完成)就加一。失败驱动在读取等待流头做取消栅栏前后比对这个
+        # 代次，保证任何接管都让它放弃取消、交给新驱动继续。
+        self._parent_generation: dict[UUID, int] = {}
+        # 失败驱动交接时，若当前驱动是命令线程，命令线程离开前要替后台续跑
+        # 把刚恢复为 QUEUED 的父回合执行到终态；后台驱动自己会处理，不需要。
+        self._parent_handoff: set[UUID] = set()
         # 装配层登记、与命令闭包无关的父回合执行者；进程重启装配好即可用。
         self._parent_executor: Callable[[UUID], object] | None = None
         # 显式登记的按回合执行者（嵌入方可覆盖默认执行者）；生产命令路径
@@ -1617,6 +1625,17 @@ class ThreadDelegationRuntime:
                 with self._continuations_lock:
                     holder = self._parent_drivers.get(resolved_parent)
                     if holder is None:
+                        if not owned:
+                            # The command thread takes over just like a
+                            # background driver: the advance request is made
+                            # durable before the registration becomes visible,
+                            # so a closing driver's cancel loses against it.
+                            self._mark_parent_advance(resolved_parent)
+                        self._parent_generation[resolved_parent] = (
+                            self._parent_generation.get(
+                                resolved_parent, 0,
+                            ) + 1
+                        )
                         self._parent_drivers[resolved_parent] = current
                         owned = True
                     elif holder is not current:
@@ -1626,18 +1645,55 @@ class ThreadDelegationRuntime:
                         return self._parent_turn_status(resolved_parent)
                     self._parent_redrive.discard(resolved_parent)
                 status = self._advance_waiting_parent_pass(resolved_parent)
+                drive_handoff = False
                 with self._continuations_lock:
                     if resolved_parent in self._parent_redrive:
                         continue
-                    if owned and self._parent_drivers.get(
+                    if (
+                        resolved_parent in self._parent_handoff
+                        and status is TurnStatus.QUEUED
+                    ):
+                        # A failed driver handed this parent over to the
+                        # command thread, which is standing in for the
+                        # background continuation and must finish resuming it.
+                        self._parent_handoff.discard(resolved_parent)
+                        drive_handoff = True
+                    elif owned and self._parent_drivers.get(
                         resolved_parent
                     ) is current:
                         self._parent_drivers.pop(resolved_parent, None)
                         owned = False
+                        self._parent_handoff.discard(resolved_parent)
+                    else:
+                        self._parent_handoff.discard(resolved_parent)
+                        return status
+                if drive_handoff:
+                    self._drive_resumed_parent(resolved_parent, inline=True)
+                    status = self._parent_turn_status(resolved_parent)
+                    pending = False
+                    with self._continuations_lock:
+                        if owned and self._parent_drivers.get(
+                            resolved_parent
+                        ) is current:
+                            self._parent_drivers.pop(resolved_parent, None)
+                            owned = False
+                        if resolved_parent in self._parent_redrive:
+                            self._parent_redrive.discard(resolved_parent)
+                            pending = True
+                    if pending:
+                        try:
+                            self._schedule_parent_advance(resolved_parent)
+                        except Exception as exc:  # noqa: BLE001
+                            _logger.warning(
+                                "delegation handoff reschedule failed for %s: %r",
+                                resolved_parent, exc,
+                            )
                     return status
+                return status
         except BaseException:
             pending = False
             with self._continuations_lock:
+                self._parent_handoff.discard(resolved_parent)
                 if owned and self._parent_drivers.get(
                     resolved_parent
                 ) is current:
@@ -1645,7 +1701,13 @@ class ThreadDelegationRuntime:
                     pending = resolved_parent in self._parent_redrive
                     self._parent_redrive.discard(resolved_parent)
             if pending:
-                self._schedule_parent_advance(resolved_parent)
+                try:
+                    self._schedule_parent_advance(resolved_parent)
+                except Exception as exc:  # noqa: BLE001 - keep original error
+                    _logger.warning(
+                        "delegation advance reschedule failed for %s: %r",
+                        resolved_parent, exc,
+                    )
             raise
 
     def _parent_turn_status(self, parent_turn_id: UUID):
@@ -1802,48 +1864,67 @@ class ThreadDelegationRuntime:
         resumed: list[UUID] = []
         for parent_turn_id in self._waiting_parent_ids():
             try:
-                turn = self._runtime.get_turn(parent_turn_id)
-            except AggregateNotFound:
-                self._forget_waiting_parent(parent_turn_id)
-                continue
-            if turn.status is not TurnStatus.PAUSED:
-                # A scan can run between begin_child_wait and the worker
-                # persisting PAUSED: a non-terminal Turn is still in flight,
-                # so keep it in the index until it pauses or terminates.
-                if turn.is_terminal:
-                    self._forget_waiting_parent(parent_turn_id)
-                continue
-            if self._pause_reason(parent_turn_id) != "waiting_for_child":
-                self._forget_waiting_parent(parent_turn_id)
-                continue
-            wait = self.waits.load_latest(parent_turn_id)
-            if wait is None:
-                self._forget_waiting_parent(parent_turn_id)
-                continue
-            own_keys = {str(parent_turn_id)}
-            own_keys.update(
-                str(child_turn_id(entry.child_message_id))
-                for entry in wait.entries
-            )
-            drive = any(key not in own_keys for key in keys)
-            trigger = self._fresh_ready_trigger(wait)
-            if (
-                trigger is not None
-                or wait.ready_at is not None
-                or self._wait_complete(wait)
-            ):
-                if self._resume_paused_parent(
-                    parent_turn_id, wait, trigger, drive=drive,
-                ):
-                    resumed.append(parent_turn_id)
-                continue
-            if drive and self._queued_children(wait):
-                # A child that never started (its mailbox message is still
-                # QUEUED) is only reachable through a capacity signal; hand its
-                # execution to the background executor and let the normal
-                # child-settled path resume and drive the parent afterwards.
-                self._schedule_parent_advance(parent_turn_id)
+                self._retry_waiting_parent(parent_turn_id, keys, resumed)
+            except Exception as exc:  # noqa: BLE001 - other parents keep going
+                # One parent's wait-stream/fence failure must not abort the
+                # whole release scan: pending release keys are already cleared,
+                # so other parked parents would miss this wakeup entirely.
+                _logger.warning(
+                    "delegation waiting-parent scan failed for %s: %r",
+                    parent_turn_id, exc,
+                )
         return tuple(resumed)
+
+    def _retry_waiting_parent(
+        self,
+        parent_turn_id: UUID,
+        keys: set[str],
+        resumed: list[UUID],
+    ) -> None:
+        """Retry one parked parent; exceptions are isolated by the scan loop."""
+
+        try:
+            turn = self._runtime.get_turn(parent_turn_id)
+        except AggregateNotFound:
+            self._forget_waiting_parent(parent_turn_id)
+            return
+        if turn.status is not TurnStatus.PAUSED:
+            # A scan can run between begin_child_wait and the worker
+            # persisting PAUSED: a non-terminal Turn is still in flight,
+            # so keep it in the index until it pauses or terminates.
+            if turn.is_terminal:
+                self._forget_waiting_parent(parent_turn_id)
+            return
+        if self._pause_reason(parent_turn_id) != "waiting_for_child":
+            self._forget_waiting_parent(parent_turn_id)
+            return
+        wait = self.waits.load_latest(parent_turn_id)
+        if wait is None:
+            self._forget_waiting_parent(parent_turn_id)
+            return
+        own_keys = {str(parent_turn_id)}
+        own_keys.update(
+            str(child_turn_id(entry.child_message_id))
+            for entry in wait.entries
+        )
+        drive = any(key not in own_keys for key in keys)
+        trigger = self._fresh_ready_trigger(wait)
+        if (
+            trigger is not None
+            or wait.ready_at is not None
+            or self._wait_complete(wait)
+        ):
+            if self._resume_paused_parent(
+                parent_turn_id, wait, trigger, drive=drive,
+            ):
+                resumed.append(parent_turn_id)
+            return
+        if drive and self._queued_children(wait):
+            # A child that never started (its mailbox message is still
+            # QUEUED) is only reachable through a capacity signal; hand its
+            # execution to the background executor and let the normal
+            # child-settled path resume and drive the parent afterwards.
+            self._schedule_parent_advance(parent_turn_id)
 
     def _waiting_parent_ids(self) -> tuple[UUID, ...]:
         with self._waiting_parents_lock:
@@ -2051,7 +2132,6 @@ class ThreadDelegationRuntime:
             )
 
     def _schedule_parent_advance(self, parent_turn_id: UUID) -> bool:
-        self._mark_parent_advance(parent_turn_id)
         return self._schedule_parent_work(
             parent_turn_id, "advance",
             lambda: self._drive_parent_background(parent_turn_id),
@@ -2089,13 +2169,32 @@ class ThreadDelegationRuntime:
         parent_turn_id: UUID,
         label: str,
         task: Callable[[], None],
+        *,
+        handoff_from_failure: bool = False,
     ) -> bool:
         with self._continuations_lock:
             if parent_turn_id in self._parent_drivers:
                 # A request arriving while a driver is active is remembered
                 # instead of spawning a concurrent advancer.
                 self._parent_redrive.add(parent_turn_id)
+                holder = self._parent_drivers[parent_turn_id]
+                if (
+                    handoff_from_failure
+                    and holder not in self._continuation_started
+                ):
+                    # The active driver is a command thread, which would
+                    # otherwise return with the parent QUEUED; tell it to run
+                    # the resumed parent like a background continuation does.
+                    self._parent_handoff.add(parent_turn_id)
                 return False
+            self._parent_handoff.discard(parent_turn_id)
+            if label == "advance":
+                # The durable advance request and the driver registration share
+                # this critical section: a failing driver either sees this new
+                # driver when it rechecks, or its cancel loses the wait-stream
+                # version precondition.  A failure to persist the fence refuses
+                # the takeover instead of registering an invisible driver.
+                self._mark_parent_advance(parent_turn_id)
             started = threading.Event()
 
             def target() -> None:
@@ -2158,7 +2257,30 @@ class ThreadDelegationRuntime:
                         try:
                             self._schedule_parent_work(
                                 parent_turn_id, label, task,
+                                handoff_from_failure=True,
                             )
+                        except Exception as exc:  # noqa: BLE001 - fence failed
+                            # The takeover could not be fenced and was refused.
+                            # Close the parent rather than leaving it parked with
+                            # no driver; if it was already resumed to QUEUED, a
+                            # continue driver needs no wait-stream fence.
+                            _logger.warning(
+                                "delegation background %s handoff failed: %r",
+                                label, exc,
+                            )
+                            try:
+                                queued = self._terminalize_failed_parent(
+                                    parent_turn_id, current,
+                                )
+                                if queued:
+                                    self._schedule_parent_work(
+                                        parent_turn_id, "continue", task,
+                                    )
+                            except Exception as close_exc:  # noqa: BLE001
+                                _logger.warning(
+                                    "delegation parent handoff cleanup failed "
+                                    "for %s: %r", parent_turn_id, close_exc,
+                                )
                         finally:
                             with self._continuations_lock:
                                 self._continuations.discard(current)
@@ -2178,6 +2300,9 @@ class ThreadDelegationRuntime:
                 daemon=True,
             )
             self._parent_drivers[parent_turn_id] = thread
+            self._parent_generation[parent_turn_id] = (
+                self._parent_generation.get(parent_turn_id, 0) + 1
+            )
             self._continuations.add(thread)
             self._continuation_started[thread] = started
         try:
@@ -2196,13 +2321,17 @@ class ThreadDelegationRuntime:
         # a failing driver closing this parent fences its cancel_turn on the
         # wait stream, so a release arriving late makes that cancel lose
         # atomically instead of cancelling a parent being driven again.
+        #
+        # Must be called under ``_continuations_lock``.  A failure propagates
+        # to the caller, which must not register an unfenced driver.
         try:
             self.waits.mark_advance(parent_turn_id)
-        except Exception as exc:  # noqa: BLE001 - scheduling still proceeds
+        except Exception as exc:  # noqa: BLE001 - fence failure is reported
             _logger.warning(
                 "delegation advance signal failed for %s: %r",
                 parent_turn_id, exc,
             )
+            raise
 
     def _terminalize_failed_parent(
         self, parent_turn_id: UUID, current: threading.Thread,
@@ -2218,24 +2347,28 @@ class ThreadDelegationRuntime:
         while the failing driver was reading the Turn; the caller then
         schedules the normal driver path instead of cancelling a parent that
         someone else now owns.
+
+        Takeover detection combines the driver registry with a per-parent
+        generation that is bumped atomically with every driver registration
+        (and the durable advance signal).  The generation is compared again
+        after reading the wait head: a takeover that landed before the read
+        makes the failing driver hand off, and one landing after it appends
+        to the wait stream so the cancel loses its version precondition.
         """
 
         with self._continuations_lock:
-            holder = self._parent_drivers.get(parent_turn_id)
-            if (
-                holder is not None and holder is not current
-            ) or parent_turn_id in self._parent_redrive:
+            if self._parent_taken_over_lock(parent_turn_id, current):
                 return True
+            generation = self._parent_generation.get(parent_turn_id, 0)
         try:
             turn = self._runtime.get_turn(parent_turn_id)
         except AggregateNotFound:
             self._forget_waiting_parent(parent_turn_id)
             return False
         with self._continuations_lock:
-            holder = self._parent_drivers.get(parent_turn_id)
-            if (
-                holder is not None and holder is not current
-            ) or parent_turn_id in self._parent_redrive:
+            if self._parent_taken_over_lock(parent_turn_id, current) or (
+                generation != self._parent_generation.get(parent_turn_id, 0)
+            ):
                 # A slot release arriving during the read registered a new
                 # driver (or a pending pass); never cancel from the stale
                 # PAUSED snapshot.
@@ -2248,6 +2381,14 @@ class ThreadDelegationRuntime:
             # driver continue it rather than cancelling live work.
             return True
         wait = self.waits.load_latest(parent_turn_id)
+        with self._continuations_lock:
+            if self._parent_taken_over_lock(parent_turn_id, current) or (
+                generation != self._parent_generation.get(parent_turn_id, 0)
+            ):
+                # The wait head read may have raced a takeover whose advance
+                # event is now the head this driver just read; hand off instead
+                # of cancelling a parent the new driver now owns.
+                return True
         preconditions: tuple[StreamPrecondition, ...] = ()
         if wait is not None:
             from ..agents.turn_wait import wait_stream_id
@@ -2280,7 +2421,177 @@ class ThreadDelegationRuntime:
             # hand it to a fresh driver instead of leaving it with no driver.
             return True
         self._forget_waiting_parent(parent_turn_id)
+        try:
+            self._close_wait_children(parent_turn_id, reason="delegation_driver_failed")
+        except Exception as exc:  # noqa: BLE001 - parent already terminal
+            _logger.warning(
+                "delegation failed-parent child cleanup failed for %s: %r",
+                parent_turn_id, exc,
+            )
         return False
+
+    def _parent_taken_over_lock(
+        self, parent_turn_id: UUID, current: threading.Thread,
+    ) -> bool:
+        """Whether another driver or a pending pass owns the parent now.
+
+        Caller holds ``_continuations_lock``.
+        """
+
+        holder = self._parent_drivers.get(parent_turn_id)
+        return (
+            holder is not None and holder is not current
+        ) or parent_turn_id in self._parent_redrive
+
+    def _close_wait_children(self, parent_turn_id: UUID, *, reason: str) -> None:
+        """Cancel children still pending when their parent was closed.
+
+        A failing driver terminalizes its parked parent with ``cancel_turn``;
+        children in that parent's wait set would otherwise stay CREATED (or
+        keep a QUEUED TASK forever) with nobody left to drive them.  Each child
+        is cancelled through the normal control-plane message commands and
+        settled as CANCELLED with ``reason``; a failure on one child is logged
+        so it never blocks closing the others.
+        """
+
+        wait = self.waits.load_latest(parent_turn_id)
+        if wait is None:
+            return
+        for entry in wait.entries:
+            try:
+                self._close_wait_child(parent_turn_id, entry, reason=reason)
+            except Exception as exc:  # noqa: BLE001 - best effort per child
+                _logger.warning(
+                    "delegation child cleanup failed for %s: %r",
+                    entry.child_agent_id, exc,
+                )
+
+    def _close_wait_child(
+        self, parent_turn_id: UUID, entry: WaitEntry, *, reason: str,
+    ) -> None:
+        agent_id = entry.child_agent_id
+        record = self._control.graph.load(agent_id)
+        if record is not None and record.state not in TERMINAL_AGENT_STATES:
+            self._cancel_child_messages(parent_turn_id, record, reason=reason)
+            current = self._control.graph.load(agent_id)
+            if current is not None and current.state not in TERMINAL_AGENT_STATES:
+                self._settle_cancelled_child(current, reason=reason)
+        self._cancel_child_turn(entry, reason=reason)
+
+    def _cancel_child_messages(
+        self, parent_turn_id: UUID, record: AgentRecord, *, reason: str,
+    ) -> None:
+        agent_id = record.agent_id
+        actor = Principal(record.principal_id, ("agents.resolve",))
+        for message in self._control.mailbox.load(agent_id):
+            if message.status in (MessageStatus.ACKED, MessageStatus.CANCELLED):
+                continue
+            try:
+                if message.status in (
+                    MessageStatus.QUEUED, MessageStatus.UNRESOLVED,
+                ):
+                    decision_id = uuid5(
+                        NAMESPACE_URL,
+                        "koawa-v2:delegation-cancel-child:"
+                        + str(parent_turn_id)
+                        + ":"
+                        + str(message.message_id),
+                    )
+                    self._control.cancel_message(
+                        agent_id,
+                        message.message_id,
+                        expected_delivery_attempt=message.delivery_attempt,
+                        decision_id=decision_id,
+                        actor=actor,
+                        approval_id=None,
+                        reason=reason,
+                    )
+                elif record.state is AgentState.RUNNING and record.run_id is not None:
+                    if message.status is MessageStatus.DELIVERED:
+                        self._control.record_message_result(
+                            agent_id,
+                            message.message_id,
+                            run_id=record.run_id,
+                            expected_delivery_attempt=message.delivery_attempt,
+                            outcome="cancelled",
+                        )
+                    self._control.ack_message(
+                        agent_id, message.message_id, run_id=record.run_id,
+                    )
+            except AgentError as error:
+                _logger.warning(
+                    "delegation child message cleanup failed for %s/%s: %s",
+                    agent_id, message.message_id, error.code,
+                )
+
+    def _settle_cancelled_child(
+        self, record: AgentRecord, *, reason: str,
+    ) -> None:
+        agent_id = record.agent_id
+        snapshot = self._control.mailbox.snapshot(agent_id)
+        if snapshot.unfinished():
+            _logger.warning(
+                "delegation child %s left unfinished messages: %s",
+                agent_id,
+                [message.status.value for message in snapshot.unfinished()],
+            )
+            return
+        if record.state in (AgentState.CREATED, AgentState.WAITING):
+            record = self._control.start_attempt(
+                agent_id,
+                expected_version=record.version,
+                lease_seconds=3600,
+            )
+        if record.state is not AgentState.RUNNING or record.run_id is None:
+            _logger.warning(
+                "delegation child %s not terminal after cleanup: %s",
+                agent_id, record.state.value,
+            )
+            return
+        result_ref, result_digest = terminal_result_identity(
+            agent_id,
+            record.run_id,
+            AgentState.CANCELLED,
+            reason,
+            snapshot.messages,
+        )
+        self._control.terminal(
+            agent_id,
+            run_id=record.run_id,
+            expected_attempt=record.attempt,
+            state=AgentState.CANCELLED,
+            reason=reason,
+            result_ref=result_ref,
+            result_digest=result_digest,
+            source_message_ids=tuple(
+                message.message_id
+                for message in snapshot.messages
+                if message.status is MessageStatus.ACKED
+            ),
+        )
+
+    def _cancel_child_turn(self, entry: WaitEntry, *, reason: str) -> None:
+        try:
+            turn = self._runtime.get_turn(child_turn_id(entry.child_message_id))
+        except AggregateNotFound:
+            return
+        if turn.is_terminal:
+            return
+        try:
+            cancelled = self._runtime.cancel_turn(
+                turn.turn_id, reason, expected_version=turn.version,
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort per child
+            _logger.warning(
+                "delegation child turn cleanup failed for %s: %r",
+                turn.turn_id, exc,
+            )
+            return
+        if not cancelled.is_terminal:
+            _logger.warning(
+                "delegation child turn %s not terminal after cleanup: %s",
+                turn.turn_id, cancelled.status.value,
+            )
 
     def wait_for_continuations(self, timeout: float | None = None) -> bool:
         """Wait until all background parent continuations finish.

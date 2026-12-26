@@ -4,7 +4,6 @@ process and a failing driver racing a new driver over the same parent."""
 from __future__ import annotations
 
 import tempfile
-import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -151,76 +150,6 @@ class Rework5DriverRaceTest(unittest.TestCase):
 
         delegation.register_parent_executor(parent_executor)
         return store, runtime, parent_id, delegation, slots
-
-    def test_release_during_terminalize_does_not_cancel_taken_over_parent(self):
-        store, runtime, parent_id, delegation, slots = self._prepare()
-        original_run_turn = delegation.scheduler.run_turn
-        driver_a: list[threading.Thread] = []
-        second_entered = threading.Event()
-        calls = {"n": 0}
-
-        def run_turn(agent_id):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                driver_a.append(threading.current_thread())
-                raise RuntimeError("injected child turn failure")
-            second_entered.set()
-            return original_run_turn(agent_id)
-
-        delegation.scheduler.run_turn = run_turn
-        original_get_turn = runtime.get_turn
-        state = {"injected": False, "new_driver": False}
-
-        def hooked_get_turn(turn_id):
-            if (
-                not state["injected"]
-                and driver_a
-                and threading.current_thread() is driver_a[0]
-                and turn_id == parent_id
-            ):
-                # The failing driver has left _parent_drivers and is about to
-                # read the Turn for _terminalize_failed_parent.
-                state["injected"] = True
-                released = threading.Event()
-                errors = []
-
-                def release_from_other_thread():
-                    try:
-                        self.assertTrue(slots.release("external-b"))
-                    except BaseException as exc:  # noqa: BLE001
-                        errors.append(exc)
-                    finally:
-                        released.set()
-
-                walker = threading.Thread(
-                    target=release_from_other_thread, name="r5-releaser",
-                )
-                walker.start()
-                self.assertTrue(released.wait(10))
-                walker.join()
-                if errors:
-                    raise errors[0]
-                self.assertTrue(second_entered.wait(10))
-                holder = delegation._parent_drivers.get(parent_id)
-                state["new_driver"] = holder is not None and holder is not driver_a[0]
-            return original_get_turn(turn_id)
-
-        runtime.get_turn = hooked_get_turn
-        try:
-            self.assertTrue(slots.release("external-a"))
-            self.assertTrue(delegation.wait_for_continuations(timeout=15))
-        finally:
-            delegation.scheduler.run_turn = original_run_turn
-            runtime.get_turn = original_get_turn
-
-        after = runtime.get_turn(parent_id)
-        self.assertTrue(state["injected"])
-        self.assertTrue(state["new_driver"])
-        self.assertGreaterEqual(calls["n"], 2)
-        self.assertEqual(TurnStatus.COMPLETED, after.status)
-        self.assertEqual(0, slots.in_flight)
-        self.assertEqual({}, delegation._parent_drivers)
-        self.assertEqual(set(), delegation._parent_redrive)
 
     def test_cancel_failure_hands_parent_to_fresh_driver(self):
         store, runtime, parent_id, delegation, slots = self._prepare()

@@ -1606,14 +1606,22 @@ class ThreadRuntime:
             "reason",
         )
         resolved_command_id = _optional_uuid(command_id) or uuid4()
+        fingerprint_arguments: dict[str, Any] = {
+            "turn_id": resolved_turn_id,
+            "expected_version": expected_version,
+            "reason": canonical_reason.value,
+            **_canonical_args(canonical_reason),
+        }
+        # Only commands carrying stream fences add the field, so legacy
+        # operator commands keep their original idempotency fingerprints.  A
+        # retry with the same command_id but a different fence must conflict
+        # instead of silently replaying the old receipt.
+        if stream_preconditions:
+            fingerprint_arguments["stream_preconditions"] = (
+                _stream_precondition_documents(stream_preconditions)
+            )
         fingerprint = self._fingerprint(
-            f"{terminal_status.value}_turn",
-            {
-                "turn_id": resolved_turn_id,
-                "expected_version": expected_version,
-                "reason": canonical_reason.value,
-                **_canonical_args(canonical_reason),
-            },
+            f"{terminal_status.value}_turn", fingerprint_arguments,
         )
         if receipt := self._committed_receipt(
             resolved_command_id,
@@ -1641,7 +1649,9 @@ class ThreadRuntime:
                     run_id=turn.current_run_id,
                     run_terminal_event_type=RUN_OUTCOME_UNKNOWN,
                     run_detail="open_run_effects",
-                    preconditions=effect_inspection.preconditions,
+                    preconditions=(
+                        effect_inspection.preconditions + stream_preconditions
+                    ),
                 )
             effect_preconditions = effect_inspection.preconditions
         return self._terminate_turn(
@@ -2108,6 +2118,42 @@ def _receipt_version(receipt: AppendReceipt, stream_id: StreamId) -> int:
 def _derived_id(command_id: UUID, slot: str) -> UUID:
     """用 UUIDv5 从命令与用途槽位派生可重复、互不混淆的稳定 ID。"""
     return uuid5(NAMESPACE_URL, f"koawa-agent-v2:{command_id}:{slot}")
+
+
+def _stream_precondition_documents(
+    preconditions: Sequence[StreamPrecondition],
+) -> list[dict[str, Any]]:
+    """Canonical fingerprint entries for read-only stream fences.
+
+    Ordering is normalized so the same fence set yields the same idempotency
+    fingerprint regardless of the order the caller listed it in.
+    """
+
+    documents: list[dict[str, Any]] = [
+        {
+            "stream_kind": item.stream_id.category,
+            "stream_id": str(item.stream_id.aggregate_id),
+            "expected_version": item.expected_version,
+            "required_event_type": item.required_event_type,
+            "required_payload": item.required_payload,
+        }
+        for item in preconditions
+    ]
+    documents.sort(
+        key=lambda document: (
+            document["stream_kind"],
+            document["stream_id"],
+            document["expected_version"],
+            document["required_event_type"] or "",
+            json.dumps(
+                _semantic_json(document["required_payload"]),
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+    )
+    return documents
 
 
 def _semantic_json(value: Any) -> Any:

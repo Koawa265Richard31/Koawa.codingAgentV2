@@ -61,8 +61,12 @@ class TurnCommands:
         )
         if result is None or result.deferred:
             return
-        self._record_turn_conclusion(result.turn)
-        self._publish_result_projections(result.turn)
+        try:
+            turn = self.assembled.runtime.get_turn(current.turn_id)
+        except Exception:
+            turn = result.turn
+        self._record_turn_conclusion(turn)
+        self._publish_result_projections(turn)
 
     def _is_chat_turn(self, turn) -> bool:
         """Whether this Turn belongs to an interactive conversation."""
@@ -337,6 +341,18 @@ class TurnCommands:
                 return result
             status = advance(turn.turn_id)
             if status is not TurnStatus.QUEUED:
+                if status is not None:
+                    # The driver may already have resumed and finished the
+                    # parent inline; return its latest Turn instead of the
+                    # stale paused snapshot.
+                    try:
+                        latest = execution.runtime.get_turn(turn.turn_id)
+                    except Exception:
+                        latest = result.turn
+                    if latest is not result.turn:
+                        result = TurnWorkerResult(
+                            latest, result.loop_result, result.deferred,
+                        )
                 return result
             queued = execution.runtime.get_turn(turn.turn_id)
             if queued.status is not TurnStatus.QUEUED:
